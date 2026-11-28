@@ -1302,7 +1302,7 @@ export function PosInvoicePage() {
           rep_id: effectiveSalesRepId || undefined,
           notes: paymentNote || entryNote || undefined,
           internal_reference: refNo || poNo || undefined,
-        },
+        } as any,
         cart.map(l => ({
           product_variant_id: l.product_variant_id,
           quantity: l.quantity,
@@ -2460,7 +2460,6 @@ export function PosInvoicePage() {
                     onClick={() => {
                       setModalPaidAmount(0)
                       setSplitPayments([])
-                      setCardAmount(0)
                       setChequeAmount(0)
                       postInvoiceMutation.mutate({ forceCredit: true })
                     }}
@@ -2555,7 +2554,6 @@ export function PosInvoicePage() {
                     onClick={() => {
                       setModalPaidAmount(0)
                       setSplitPayments([])
-                      setCardAmount(0)
                       setChequeAmount(0)
                     }}
                     className="bg-amber-700/80 hover:bg-amber-600 border border-amber-500/70 text-amber-100 font-black py-1.5 rounded transition text-xs cursor-pointer"

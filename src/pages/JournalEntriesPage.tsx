@@ -1276,12 +1276,10 @@ export const JournalEntriesPage: React.FC = () => {
                       : vendors.find((v) => v.value === entityId)?.label || 'Supplier'
 
                   createNoteMutation.mutate({
-                    company_id: 'company-babybloom',
                     branch_id: branchId || branches[0]?.value || 'b1111111-1111-1111-1111-111111111111',
                     note_type: noteType,
                     entity_type: entityType,
                     entity_id: entityId,
-                    entity_name: selectedName,
                     amount: noteAmount,
                     reason: noteReason,
                   })

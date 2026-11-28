@@ -348,9 +348,11 @@ export async function postPettyCashVoucher(
     recordActiveShiftTransactionIfCash({
       payment_method: 'cash',
       amount: voucher.amount,
-      reference_number: voucher.voucher_number,
+      reason: `Petty Cash - ${voucher.voucher_number}`,
+      reference_type: 'petty_cash',
+      reference_id: voucher.id,
       notes: `Petty Cash Voucher Disbursement: ${voucher.payee} - ${voucher.description}`,
-      transaction_type: 'payout',
+      transaction_type: 'cash_out',
       direction: 'out',
     })
   }

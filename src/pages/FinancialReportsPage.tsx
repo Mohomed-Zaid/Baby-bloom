@@ -83,15 +83,18 @@ export const FinancialReportsPage: React.FC = () => {
       ])
 
       if (viewRows.length > 0) {
-        return viewRows.map((r) => ({
-          id: `${r.journal_entry_id}-${r.account_code}`,
-          date: (r.entry_date || '').slice(0, 10),
-          entryNumber: r.journal_number || r.journal_entry_id,
-          accountLabel: `${r.account_code} - ${r.account_name}`,
-          particulars: r.narration || r.source_type || 'Journal Entry',
-          debit: Number(r.debit || 0),
-          credit: Number(r.credit || 0),
-        }))
+        return viewRows.map((raw) => {
+          const r = raw as unknown as Record<string, any>
+          return {
+            id: `${r.journal_entry_id || r.id || ''}-${r.account_code}`,
+            date: String(r.entry_date || '').slice(0, 10),
+            entryNumber: String(r.journal_number || r.journal_entry_id || r.entry_number || ''),
+            accountLabel: `${r.account_code} - ${r.account_name}`,
+            particulars: String(r.narration || r.source_type || r.description || 'Journal Entry'),
+            debit: Number(r.debit || 0),
+            credit: Number(r.credit || 0),
+          }
+        })
       }
 
       const combined: Array<{
@@ -105,17 +108,21 @@ export const FinancialReportsPage: React.FC = () => {
       }> = []
 
       for (const j of journals) {
+        const jAny = j as unknown as Record<string, any>
         const jDate = (j.entry_date || '').slice(0, 10)
         if (jDate < dateFrom || jDate > dateTo) continue
         for (const l of j.lines || []) {
+          const lAny = l as unknown as Record<string, any>
           combined.push({
             id: `${j.id}-${l.id || l.account_id}`,
             date: jDate,
-            entryNumber: j.journal_number,
-            accountLabel: l.account?.account_code
-              ? `${l.account.account_code} - ${l.account.account_name}`
+            entryNumber: j.entry_number || jAny.journal_number || j.id,
+            accountLabel: lAny.account?.account_code
+              ? `${lAny.account.account_code} - ${lAny.account.account_name}`
+              : l.account_code
+              ? `${l.account_code} - ${l.account_name || ''}`
               : l.account_id,
-            particulars: l.description || j.narration || j.source_type,
+            particulars: l.description || j.description || jAny.narration || jAny.source_type || 'Journal Entry',
             debit: Number(l.debit || 0),
             credit: Number(l.credit || 0),
           })
@@ -139,17 +146,18 @@ export const FinancialReportsPage: React.FC = () => {
       }
 
       for (const ie of ieRows) {
+        const ieAny = ie as unknown as Record<string, any>
         const ieDate = (ie.entry_date || '').slice(0, 10)
         if (ieDate < dateFrom || ieDate > dateTo) continue
         if (branchFilter !== 'all' && ie.branch_id && ie.branch_id !== branchFilter) continue
-        const isInc = ie.entry_type === 'income'
+        const isInc = (ie.transaction_type || ieAny.entry_type) === 'income'
         const amt = Number(ie.amount || 0)
         combined.push({
           id: `ie-${ie.id}`,
           date: ieDate,
-          entryNumber: ie.voucher_number || ie.id,
-          accountLabel: ie.account?.account_name || (isInc ? '4100 - Other Income' : '6000 - Operating Expense'),
-          particulars: ie.description || ie.payee_or_payer || 'Direct Voucher',
+          entryNumber: ie.entry_number || ieAny.voucher_number || ie.id,
+          accountLabel: ie.category_account?.account_name || ieAny.account?.account_name || (isInc ? '4100 - Other Income' : '6000 - Operating Expense'),
+          particulars: ie.notes || ieAny.description || ie.payee_or_payer || 'Direct Voucher',
           debit: isInc ? 0 : amt,
           credit: isInc ? amt : 0,
         })
@@ -210,7 +218,7 @@ export const FinancialReportsPage: React.FC = () => {
         }
 
         const otherInc = (ieRows || [])
-          .filter((e) => e.entry_type === 'income' && (e.entry_date || '').slice(0, 10) >= dateFrom && (e.entry_date || '').slice(0, 10) <= dateTo)
+          .filter((e) => (e.transaction_type || (e as any).entry_type) === 'income' && (e.entry_date || '').slice(0, 10) >= dateFrom && (e.entry_date || '').slice(0, 10) <= dateTo)
           .reduce((s, e) => s + Number(e.amount || 0), 0)
         if (otherInc > 0) {
           items.push({
@@ -224,8 +232,8 @@ export const FinancialReportsPage: React.FC = () => {
         const expMap = new Map<string, number>()
         for (const e of ieRows || []) {
           const d = (e.entry_date || '').slice(0, 10)
-          if (e.entry_type !== 'expense' || d < dateFrom || d > dateTo) continue
-          const name = e.account?.account_name || 'Operating Expenses'
+          if ((e.transaction_type || (e as any).entry_type) !== 'expense' || d < dateFrom || d > dateTo) continue
+          const name = e.category_account?.account_name || (e as any).account?.account_name || 'Operating Expenses'
           expMap.set(name, (expMap.get(name) || 0) + Number(e.amount || 0))
         }
         let expIdx = 1
@@ -260,8 +268,8 @@ export const FinancialReportsPage: React.FC = () => {
         if (d < dateFrom || d > dateTo) continue
         if (branchFilter !== 'all' && e.branch_id && e.branch_id !== branchFilter) continue
         const bName = e.branch?.name || 'Main Flagship Store - Colombo 03'
-        const aCode = e.account?.account_code || '6000'
-        const aName = e.account?.account_name || 'Store Operating Expense'
+        const aCode = e.category_account?.account_code || (e as any).account?.account_code || '6000'
+        const aName = e.category_account?.account_name || (e as any).account?.account_name || 'Store Operating Expense'
         const key = `${bName}|${aCode}|${aName}`
         const cur = grouped.get(key)
         if (cur) {

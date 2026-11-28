@@ -79,7 +79,7 @@ export const DayBookBalanceReportPage: React.FC = () => {
   const staffNameMap = useMemo(() => {
     const map = new Map<string, string>()
     for (const s of staffList) {
-      map.set(s.id, s.full_name)
+      map.set(s.value, s.label)
     }
     return map
   }, [staffList])

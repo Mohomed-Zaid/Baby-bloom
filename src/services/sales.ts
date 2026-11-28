@@ -1757,7 +1757,7 @@ export interface CustomerLedgerAdjustment {
   id: string
   customer_id: string
   entry_date: string
-  entry_type: 'adjustment' | 'return' | 'cheque_return' | 'opening'
+  entry_type: 'adjustment' | 'return' | 'cheque_return' | 'opening' | 'credit_note' | 'debit_note'
   direction: 'debit' | 'credit'
   reference_number: string
   amount: number
@@ -2352,7 +2352,7 @@ export async function updateCustomerCreditProfile(input: {
 export async function postCustomerLedgerAdjustment(input: {
   customer_id: string
   entry_date: string
-  entry_type: 'adjustment' | 'return' | 'cheque_return' | 'opening'
+  entry_type: 'adjustment' | 'return' | 'cheque_return' | 'opening' | 'credit_note' | 'debit_note'
   direction: 'debit' | 'credit'
   amount: number
   reference_number?: string

@@ -1,11 +1,13 @@
 import type { UUID, ISODateTime } from './domain'
 
-export type AuditSeverity = 'info' | 'warning' | 'critical'
+export type AuditSeverity = 'info' | 'warning' | 'critical' | 'medium' | 'high'
 
 export type AuditEventType =
   | 'login'
   | 'session_open'
   | 'session_close'
+  | 'shift_open'
+  | 'shift_close'
   | 'invoice_void'
   | 'price_override'
   | 'manual_journal'
@@ -14,6 +16,7 @@ export type AuditEventType =
   | 'cash_movement'
   | 'petty_cash_post'
   | 'user_privilege_change'
+  | 'permission_change'
   | 'other'
 
 export interface SystemAuditLogEntry {

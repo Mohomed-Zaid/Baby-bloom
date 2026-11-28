@@ -536,7 +536,7 @@ function resolveCoa(
     code: preferredCodes[0] || '0000',
     name: fallbackName,
     type: fallbackType,
-    normal: fallbackType === 'asset' || fallbackType === 'expense' || fallbackType === 'cost_of_goods_sold' ? 'debit' : 'credit',
+    normal: fallbackType === 'asset' || fallbackType === 'expense' || fallbackType === 'cost_of_sales' ? 'debit' : 'credit',
   }
 }
 
@@ -550,8 +550,8 @@ function buildLiveDoubleEntryGlLines(accounts: ChartOfAccount[]): typeof DEFAULT
   const arAcc = resolveCoa(accounts, ['1200', '1100'], 'asset', 'Accounts Receivable')
   const invAcc = resolveCoa(accounts, ['1300', '1200'], 'asset', 'Inventory Asset')
   const apAcc = resolveCoa(accounts, ['2000'], 'liability', 'Accounts Payable')
-  const revAcc = resolveCoa(accounts, ['4000'], 'revenue', 'Sales Revenue')
-  const incAcc = resolveCoa(accounts, ['4100', '4000'], 'other_income', 'Other Income')
+  const revAcc = resolveCoa(accounts, ['4000'], 'income', 'Sales Revenue')
+  const incAcc = resolveCoa(accounts, ['4100', '4000'], 'income', 'Other Income')
   const expAcc = resolveCoa(accounts, ['6000', '6100'], 'expense', 'Operating Expenses')
 
   const pushLine = (entry: typeof DEFAULT_GL_ENTRIES[number]) => {

@@ -757,13 +757,14 @@ export async function fetchPosRegisters(branchId?: string): Promise<PosRegister[
   }
 
   // Populate branch and cashier names from live store & local references
-  const storeBranches = useBranchStore.getState().branches
+  const branchState = useBranchStore.getState()
   const enriched = localList.map((r) => {
-    const branch = storeBranches.find((b) => b.id === r.branch_id) || MOCK_BRANCHES.find((b) => b.id === r.branch_id)
+    const branch = MOCK_BRANCHES.find((b) => b.id === r.branch_id)
+    const activeBranchName = branchState.branchId === r.branch_id ? branchState.branchName : null
     const cashier = staff.find((s) => s.user_id === r.current_cashier_id || s.id === r.current_cashier_id)
     return {
       ...r,
-      branch_name: r.branch_name || branch?.name || 'Main Store',
+      branch_name: r.branch_name || activeBranchName || branch?.name || 'Main Store',
       cashier_name: r.cashier_name || (cashier ? `${cashier.first_name} ${cashier.last_name || ''}`.trim() : undefined),
     }
   })
@@ -774,9 +775,10 @@ export async function fetchPosRegisters(branchId?: string): Promise<PosRegister[
 export async function createPosRegister(payload: z.infer<typeof PosRegisterSchema>): Promise<PosRegister> {
   const valid = PosRegisterSchema.parse(payload)
   const companyId = await currentCompanyId()
-  const branch =
-    useBranchStore.getState().branches.find((b) => b.id === valid.branch_id) ||
-    MOCK_BRANCHES.find((b) => b.id === valid.branch_id)
+  const branchState = useBranchStore.getState()
+  const branch = MOCK_BRANCHES.find((b) => b.id === valid.branch_id)
+  const resolvedBranchName =
+    (branchState.branchId === valid.branch_id ? branchState.branchName : null) || branch?.name || 'Main Store'
 
   const newReg: PosRegister = {
     id: `reg-${Date.now()}`,
@@ -789,7 +791,7 @@ export async function createPosRegister(payload: z.infer<typeof PosRegisterSchem
     current_cashier_id: null,
     created_at: new Date().toISOString(),
     updated_at: new Date().toISOString(),
-    branch_name: branch?.name || 'Main Store',
+    branch_name: resolvedBranchName,
   }
 
   // Save to local storage immediately

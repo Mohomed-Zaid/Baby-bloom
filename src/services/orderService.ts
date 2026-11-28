@@ -548,9 +548,10 @@ function adjustReservedAndOnHandStock(
 
     const key = `${locId}:${item.product_variant_id}`
     const existing = overrides[key] || overrides[item.product_variant_id]
-    const mockProd =
+    const mockProd = (
       storedProducts.find((p) => p.id === item.product_variant_id) ||
       MOCK_PRODUCTS.find((p) => p.id === item.product_variant_id)
+    ) as any
 
     const currentOnHand = existing?.quantity_on_hand ?? mockProd?.available_quantity ?? 50
     const currentReserved = existing?.reserved_quantity ?? 0
@@ -1488,7 +1489,8 @@ export async function fetchVariantsLookup(
   const storedProducts = getStoredProductsList()
   const baseProducts = storedProducts.length > 0 ? storedProducts : MOCK_PRODUCTS
 
-  return baseProducts.map((p, idx) => {
+  return baseProducts.map((rawP, idx) => {
+    const p = rawP as any
     const ov = overrides[`${locId}:${p.id}`] || overrides[p.id]
     const retail = ov?.retail_price ?? p.retail_price
     const wholesale = ov?.wholesale_price ?? Math.round(retail * 0.88)

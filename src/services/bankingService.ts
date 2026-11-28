@@ -326,7 +326,7 @@ export async function createChequeBook(payload: z.infer<typeof ChequeBookSchema>
   const valid = ChequeBookSchema.parse(payload)
   const companyId = await currentCompanyId()
   const bankAccounts = await listLookup('bank_accounts', 'account_name').catch(() => [])
-  const matchedBank = bankAccounts.find((b) => b.id === valid.bank_account_id)
+  const matchedBank = bankAccounts.find((b) => b.value === valid.bank_account_id)
 
   const newBook: ChequeBook = {
     id: `cb-${Date.now()}`,
@@ -461,7 +461,7 @@ export async function createCheque(payload: z.infer<typeof ChequeSchema>): Promi
   const valid = ChequeSchema.parse(payload)
   const companyId = await currentCompanyId()
   const bankAccounts = await listLookup('bank_accounts', 'account_name').catch(() => [])
-  const matchedBank = bankAccounts.find((b) => b.id === valid.bank_account_id)
+  const matchedBank = bankAccounts.find((b) => b.value === valid.bank_account_id)
 
   const newCheque: Cheque = {
     id: `chq-${Date.now()}`,
@@ -604,8 +604,9 @@ export async function transitionCheque(
   // Sync to GL, Chart of Accounts & Audit Trail
   if (targetCheque) {
     const chq = targetCheque
+    const branchState = useBranchStore.getState()
     const branchName =
-      useBranchStore.getState().branches.find((b) => b.id === chq.branch_id)?.name || 'Main Store'
+      (branchState.branchId === chq.branch_id ? branchState.branchName : null) || 'Main Store'
     const entryDate =
       (newStatus === 'cleared' ? details?.clearDate : details?.depositDate) ||
       new Date().toISOString().split('T')[0] ||
@@ -697,6 +698,8 @@ export async function transitionCheque(
           direction: 'debit',
           amount: Number(chq.amount) || 0,
           notes: details?.returnReason || 'Cheque bounced / returned',
+          branch_name: branchName,
+          created_user: useAuthStore.getState().user?.displayName || 'Administrator',
           created_at: new Date().toISOString(),
         },
         ...existingAdj,
@@ -772,7 +775,7 @@ export async function createBankCard(payload: z.infer<typeof BankCardSchema>): P
   const valid = BankCardSchema.parse(payload)
   const companyId = await currentCompanyId()
   const bankAccounts = await listLookup('bank_accounts', 'account_name').catch(() => [])
-  const matchedBank = bankAccounts.find((b) => b.id === valid.bank_account_id)
+  const matchedBank = bankAccounts.find((b) => b.value === valid.bank_account_id)
 
   const newCard: BankCard = {
     id: `card-${Date.now()}`,

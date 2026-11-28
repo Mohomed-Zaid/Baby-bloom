@@ -376,8 +376,9 @@ export async function postJournalEntryService(journalEntryId: string, userId: st
     try {
       const coaList = getStoredChartAccountsList()
       const coaMap = new Map(coaList.map((a) => [a.id, a]))
+      const branchState = useBranchStore.getState()
       const branchName =
-        useBranchStore.getState().branches.find((b) => b.id === je.branch_id)?.name || 'Main Store'
+        (branchState.branchId === je.branch_id ? branchState.branchName : null) || 'Main Store'
 
       const existingGl = getStoredGlEntries().filter(
         (g) => !(g.reference_type === 'journal_entry' && g.reference_id === je.id)

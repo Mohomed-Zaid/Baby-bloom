@@ -554,7 +554,7 @@ export function PurchaseEntryPage() {
   // Auto-Fill Low Stock Items
   const handleAutoFillLowStock = () => {
     const lowStockItems = allProducts.filter(
-      (p) => p.available_quantity <= Math.max(p.reorder_level || 10, 12)
+      (p) => (p.available_quantity ?? 0) <= Math.max(p.reorder_level || 10, 12)
     )
     const targetList = lowStockItems.length > 0 ? lowStockItems : allProducts.slice(0, 4)
 
@@ -568,7 +568,7 @@ export function PurchaseEntryPage() {
       const next = [...prev]
       for (const prod of targetList) {
         if (next.some((l) => l.product_variant_id === prod.product_variant_id)) continue
-        const reorderQty = Math.max(10, (prod.reorder_level || 10) * 2 - prod.available_quantity)
+        const reorderQty = Math.max(10, (prod.reorder_level || 10) * 2 - (prod.available_quantity ?? 0))
         next.push({
           product_variant_id: prod.product_variant_id,
           product_code: prod.product_code,
@@ -780,7 +780,7 @@ export function PurchaseEntryPage() {
         setPostedSuccessModal({
           id: draftRes.id,
           docNumber: draftRes.document_number,
-          grandTotal: draftRes.grand_total,
+          grandTotal: draftRes.grand_total ?? 0,
           itemCount: lines.length,
           totalUnits: calculations.totalQty + calculations.totalFree,
           status: 'draft',

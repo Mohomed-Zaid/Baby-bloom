@@ -1055,7 +1055,7 @@ export const GeneralLedgerPage: React.FC = () => {
             </div>
 
             <div style={{ marginTop: '20px', padding: '10px', background: '#f9f9f9', border: '1px solid #ddd' }}>
-              <div><strong>Account:</strong> {voucherToPrint.account_code} - {voucherToPrint.account_name} ({voucherToPrint.account_type.toUpperCase()})</div>
+              <div><strong>Account:</strong> {voucherToPrint.account_code} - {voucherToPrint.account_name} ({(voucherToPrint.account_type || 'general').toUpperCase()})</div>
               <div style={{ marginTop: '5px' }}><strong>Branch:</strong> {voucherToPrint.branch_name || 'Flagship Store'}</div>
               <div style={{ marginTop: '5px' }}><strong>Narration:</strong> {voucherToPrint.narration}</div>
             </div>

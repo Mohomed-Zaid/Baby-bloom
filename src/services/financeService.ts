@@ -325,7 +325,7 @@ export async function createAndPostCustomerReceipt(
     },
     allocations: resolvedAllocations,
   }
-  saveStoredCustomerReceipts([newStoredReceipt, ...existingReceipts])
+  saveStoredCustomerReceipts([newStoredReceipt as any, ...existingReceipts])
 
   if (receiptData.payment_method === 'cash' && receiptData.amount > 0) {
     try {
@@ -400,8 +400,9 @@ export async function createAndPostCustomerReceipt(
       const crAcc = arCoa
 
       if (drAcc && crAcc && drAcc.id !== crAcc.id) {
+        const branchState = useBranchStore.getState()
         const branchName =
-          useBranchStore.getState().branches.find((b) => b.id === receiptData.branch_id)?.name || 'Main Store'
+          (branchState.branchId === receiptData.branch_id ? branchState.branchName : null) || 'Main Store'
         const narration = `Customer Receipt ${fallbackReceiptNum} (${custProfile?.customer_name || 'Customer'}) via ${receiptData.payment_method}`
         const existingGl = getStoredGlEntries().filter(
           (g) => !(g.reference_type === 'customer_receipt' && g.reference_id === newReceiptId)
@@ -669,9 +670,10 @@ export async function createAndPostSupplierPayment(payload: {
   const fallbackVendor = MOCK_VENDORS.find((v) => v.id === payload.vendor_id)
   const resolvedVendorName = matchedVendor?.label || matchedVendor?.name || fallbackVendor?.name || 'Supplier'
   const resolvedVendorCode = matchedVendor?.code || fallbackVendor?.vendor_code || 'VEND'
+  const branchState = useBranchStore.getState()
   const branchName =
-    useBranchStore.getState().branches.find((b) => b.id === payload.branch_id)?.name || 'Main Store'
-  const actorName = useAuthStore.getState().user?.full_name || useAuthStore.getState().user?.email || 'Administrator'
+    (branchState.branchId === payload.branch_id ? branchState.branchName : null) || 'Main Store'
+  const actorName = useAuthStore.getState().user?.displayName || useAuthStore.getState().user?.email || 'Administrator'
 
   // 1. Record in local persistent storage so offline & demo modes update immediately
   try {
@@ -807,7 +809,7 @@ export async function createAndPostSupplierPayment(payload: {
     try {
       await recordActiveShiftTransactionIfCash({
         branch_id: payload.branch_id,
-        transaction_type: 'payout',
+        transaction_type: 'cash_out',
         direction: 'out',
         amount: payload.amount,
         reason: `Supplier Payment - ${fallbackNum}`,
@@ -878,7 +880,7 @@ export async function fetchSupplierPaymentsHistory(limit = 100) {
       vendor_code: p.vendor_code || 'VEND',
     },
     branch: {
-      id: p.branch_id,
+      id: (p as any).branch_id || 'branch-colombo',
       name: p.branch_name || 'Main Store',
     },
     purchase: p.purchase_id
@@ -1005,8 +1007,9 @@ export async function createAndPostIncomeExpense(payload: {
   const coaList = getStoredChartAccountsList()
   const catAcc = coaList.find((a) => a.id === payload.category_account_id)
   const paidAcc = coaList.find((a) => a.id === payload.paid_through_account_id)
+  const branchState = useBranchStore.getState()
   const branchName =
-    useBranchStore.getState().branches.find((b) => b.id === payload.branch_id)?.name || 'Main Store'
+    (branchState.branchId === payload.branch_id ? branchState.branchName : null) || 'Main Store'
 
   const localEntry: IncomeAndExpenseEntry = {
     id: newId,
@@ -1573,7 +1576,7 @@ export async function fetchCashBankLedger(
       if (sp.status !== 'posted') continue
       const sDate = (sp.payment_date || '').slice(0, 10)
       if (!inDateRange(sDate)) continue
-      if (branchId && branchId !== 'all' && sp.branch_id && sp.branch_id !== branchId) continue
+      if (branchId && branchId !== 'all' && (sp as any).branch_id && (sp as any).branch_id !== branchId) continue
       const pm = String(sp.payment_method || '').toLowerCase()
       const matchesBook = isCash ? pm === 'cash' : (pm === 'bank_transfer' || pm === 'bank' || pm === 'card' || pm === 'online')
       if (!matchesBook) continue
@@ -1631,15 +1634,16 @@ export async function fetchCashBankLedger(
       const ieDate = (ie.entry_date || ie.created_at || '').slice(0, 10)
       if (!inDateRange(ieDate)) continue
       if (branchId && branchId !== 'all' && ie.branch_id && ie.branch_id !== branchId) continue
-      const pm = String(ie.payment_mode || ie.payment_method || 'cash').toLowerCase()
+      const ieAny = ie as any
+      const pm = String(ie.payment_mode || ieAny.payment_method || 'cash').toLowerCase()
       const matchesBook = isCash ? pm === 'cash' : (pm === 'bank_transfer' || pm === 'bank' || pm === 'card')
       if (!matchesBook) continue
-      const ref = ie.entry_number || ie.voucher_number || ie.id
+      const ref = ie.entry_number || ieAny.voucher_number || ie.id
       const refKey = `ie-${ref}`
       if (seenRefs.has(refKey)) continue
       seenRefs.add(refKey)
 
-      const isInc = (ie.transaction_type || ie.entry_type) === 'income'
+      const isInc = (ie.transaction_type || ieAny.entry_type) === 'income'
       baseTxList.push({
         id: `tx-ie-${ie.id}`,
         entry_date: ieDate,
@@ -1648,7 +1652,7 @@ export async function fetchCashBankLedger(
         reference_number: ref,
         inflow: isInc ? Number(ie.amount || 0) : 0,
         outflow: !isInc ? Number(ie.amount || 0) : 0,
-        narration: ie.notes || ie.description || `${ie.payee_or_payer || ''} (${ie.category_account?.account_name || ie.account?.account_name || (isInc ? 'Direct Income' : 'Direct Expense')})`.trim(),
+        narration: ie.notes || ieAny.description || `${ie.payee_or_payer || ''} (${ie.category_account?.account_name || ieAny.account?.account_name || (isInc ? 'Direct Income' : 'Direct Expense')})`.trim(),
         branch_name: ie.branch?.name || 'Main Flagship Store - Colombo 03',
         running_balance: 0,
       })

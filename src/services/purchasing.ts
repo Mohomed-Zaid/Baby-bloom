@@ -1115,7 +1115,7 @@ export async function createPurchaseDraft(header:Record<string,unknown>,items:Re
 
   const shippingCost = Number(header.shipping_cost || 0)
   const otherCost = Number(header.other_cost || 0)
-  const taxTotal = mappedItems.reduce((s, i) => s + i.tax_amount, 0)
+  const taxTotal = mappedItems.reduce((s, i) => s + (i.tax_amount ?? 0), 0)
   const grandTotal = Math.max(0, netAfterItemDisc - billDiscAmt + taxTotal + shippingCost + otherCost)
 
   const mappedPayments: PurchasePayment[] = (payments || []).map((pm, idx) => ({
@@ -1130,8 +1130,8 @@ export async function createPurchaseDraft(header:Record<string,unknown>,items:Re
     cheque_id: (pm.cheque_id as string) || null,
     reference_number: (pm.reference_number as string) || `REF-${Date.now().toString().slice(-5)}`,
     notes: (pm.notes as string) || 'Initial settlement on GRN',
-    status: 'posted',
-    clearing_status: 'cleared',
+    status: 'posted' as const,
+    clearing_status: 'cleared' as const,
     vendor_code: vendor.vendor_code,
     vendor_name: vendor.name,
     branch_name: branch.name,
@@ -1887,10 +1887,10 @@ export async function fetchPurchaseReturnDetails(returnId: string): Promise<{
 }> {
   if (!isBackendOffline() && isUuid(returnId)) {
     try {
-      const [headerRes, itemsRes] = await Promise.all([
+      const [headerRes, itemsRes] = (await Promise.all([
         requireSupabase().from('purchase_return_history').select('*').eq('id', returnId).single(),
         requireSupabase().from('purchase_return_item_details').select('*').eq('purchase_return_id', returnId).order('id')
-      ])
+      ])) as any
       if (!headerRes.error && headerRes.data) {
         return {
           header: headerRes.data as unknown as PurchaseReturnRow,
@@ -2192,7 +2192,7 @@ export function getStoredSupplierPayments(): PurchasePayment[] {
     {
       id: 'sp-mock-01',
       payment_number: 'SP-2026-0012',
-      payment_date: new Date(Date.now() - 24 * 3600 * 1000).toISOString().split('T')[0],
+      payment_date: new Date(Date.now() - 24 * 3600 * 1000).toISOString().split('T')[0] || '',
       payment_method: 'bank',
       amount: 125000,
       status: 'posted',
@@ -2213,7 +2213,7 @@ export function getStoredSupplierPayments(): PurchasePayment[] {
     {
       id: 'sp-mock-02',
       payment_number: 'SP-2026-0011',
-      payment_date: new Date(Date.now() - 3 * 24 * 3600 * 1000).toISOString().split('T')[0],
+      payment_date: new Date(Date.now() - 3 * 24 * 3600 * 1000).toISOString().split('T')[0] || '',
       payment_method: 'cheque',
       amount: 85000,
       status: 'posted',
@@ -2587,6 +2587,10 @@ export async function listSupplierStatement(vendorId:string,dateFrom?:string,dat
     running += item.credit_amount - item.debit_amount
     return {
       ...item,
+      due_date: (item as any).due_date ?? null,
+      notes: (item as any).notes ?? null,
+      branch_name: (item as any).branch_name || 'Main Store',
+      created_user: (item as any).created_user ?? null,
       running_balance: running,
     }
   })
@@ -2639,15 +2643,15 @@ export async function createSupplierPayment(input:Record<string,unknown>){
     payment_method: (input.payment_method as any) || 'cash',
     amount: Number(input.amount || 0),
     status: 'posted',
-    reference_number: (input.reference_number as string) || undefined,
-    notes: (input.notes as string) || undefined,
+    reference_number: (input.reference_number as string) || null,
+    notes: (input.notes as string) || null,
     vendor_id: vendorId,
     vendor_name: vendor?.name || 'Supplier',
     vendor_code: vendor?.vendor_code || 'VEND',
     branch_id: branchId,
     branch_name: branch?.name || 'Main Flagship Store - Colombo 03',
-    purchase_id: (input.purchase_id as string) || undefined,
-    bank_account_id: (input.bank_account_id as string) || undefined,
+    purchase_id: (input.purchase_id as string) || null,
+    bank_account_id: (input.bank_account_id as string) || null,
     clearing_status: 'cleared',
     created_user: 'Zaid (System Administrator)',
     created_at: new Date().toISOString(),

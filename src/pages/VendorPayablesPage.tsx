@@ -1182,7 +1182,7 @@ export function VendorPayablesPage() {
                           <td className="py-3.5 px-4 text-right">
                             <button
                               type="button"
-                              onClick={() => setPrintedVoucher(p)}
+                              onClick={() => setPrintedVoucher(p as unknown as SupplierPaymentHistoryItem)}
                               className="px-2.5 py-1 bg-[#0c2e2a] hover:bg-[#12423c] border border-[#164e48] text-[#38d4c5] rounded-lg text-xs font-semibold transition inline-flex items-center gap-1 shadow-sm cursor-pointer"
                               title="Print Payment Voucher"
                             >

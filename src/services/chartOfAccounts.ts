@@ -653,11 +653,7 @@ export async function listChartOfAccounts(
     const todayStr = new Date().toISOString().slice(0, 10)
     const summary = await fetchLedgerSummaryByAccount('2000-01-01', todayStr)
     for (const s of summary) {
-      const signed =
-        s.normal_balance === 'debit'
-          ? Number(s.closing_debit || 0) - Number(s.closing_credit || 0)
-          : Number(s.closing_credit || 0) - Number(s.closing_debit || 0)
-      liveBalanceMap.set(s.account_id, signed)
+      liveBalanceMap.set(s.id, Number(s.closing_balance || 0))
     }
   } catch {}
 
@@ -1173,7 +1169,7 @@ export async function fetchAccountLedgerDetails(
       dateFrom: '2000-01-01',
       dateTo: todayStr,
     })
-    return (report.transactions || [])
+    return (report.lines || [])
       .filter((tx) => !accountCode || !tx.account_code || tx.account_code === accountCode || tx.account_id === accountId)
       .map((tx) => ({
         id: tx.id,

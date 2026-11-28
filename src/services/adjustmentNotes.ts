@@ -242,11 +242,11 @@ export async function fetchAdjustmentNotes(
     listLookup('customers').catch(() => []),
     listLookup('vendors').catch(() => []),
   ])
-  const localBranches = useBranchStore.getState().branches
+  const localBranches = await listLookup('branches', 'name').catch(() => [])
 
-  let customerMap = new Map<string, any>(localCustomers.map((c: any) => [c.id, { id: c.id, name: c.label || c.name, code: c.code || '', mobile: c.phone || '' }]))
-  let vendorMap = new Map<string, any>(localVendors.map((v: any) => [v.id, { id: v.id, name: v.label || v.name, code: v.code || '', phone: v.phone || '' }]))
-  let branchMap = new Map<string, string>(localBranches.map((b) => [b.id, b.name]))
+  let customerMap = new Map<string, any>(localCustomers.map((c: any) => [c.value || c.id, { id: c.value || c.id, name: c.label || c.name, code: c.code || '', mobile: c.phone || '' }]))
+  let vendorMap = new Map<string, any>(localVendors.map((v: any) => [v.value || v.id, { id: v.value || v.id, name: v.label || v.name, code: v.code || '', phone: v.phone || '' }]))
+  let branchMap = new Map<string, string>(localBranches.map((b) => [b.value, b.label]))
 
   const customerIds = Array.from(new Set(notes.filter((n) => n.entity_type === 'customer').map((n) => n.entity_id))).filter(isUuid)
   const vendorIds = Array.from(new Set(notes.filter((n) => n.entity_type === 'vendor').map((n) => n.entity_id))).filter(isUuid)
@@ -356,8 +356,9 @@ export async function createAdjustmentNote(
   const [lookupList] = await Promise.all([
     listLookup(validated.entity_type === 'customer' ? 'customers' : 'vendors').catch(() => []),
   ])
-  const matchedParty = lookupList.find((p: any) => p.id === validated.entity_id) as any
-  const matchedBranch = useBranchStore.getState().branches.find((b) => b.id === validated.branch_id)
+  const matchedParty = lookupList.find((p: any) => (p.value || p.id) === validated.entity_id) as any
+  const branchState = useBranchStore.getState()
+  const matchedBranchName = branchState.branchId === validated.branch_id ? branchState.branchName : null
 
   const initialStatus: NoteStatus = validated.auto_post ? 'posted' : 'draft'
 
@@ -378,7 +379,7 @@ export async function createAdjustmentNote(
     posted_at: validated.auto_post ? new Date().toISOString() : null,
     posted_by: validated.auto_post ? currentUserId : null,
     entity_name: matchedParty?.label || matchedParty?.name,
-    branch_name: matchedBranch?.name || 'Main Store',
+    branch_name: matchedBranchName || 'Main Store',
   }
 
   const existingNotes = getStoredDebitCreditNotes()
@@ -636,8 +637,9 @@ async function syncPostedNoteEffects(note: any): Promise<void> {
   const userId = useAuthStore.getState().user?.id || null
   const jeNumber = `JV-${note.note_number}`
   const description = `${note.note_type === 'credit_note' ? 'Credit Note' : 'Debit Note'} ${note.note_number}: ${note.reason}`
+  const branchState = useBranchStore.getState()
   const branchName =
-    useBranchStore.getState().branches.find((b) => b.id === note.branch_id)?.name ||
+    (branchState.branchId === note.branch_id ? branchState.branchName : null) ||
     note.branch_name ||
     'Main Store'
 
@@ -824,6 +826,8 @@ async function syncPostedNoteEffects(note: any): Promise<void> {
         direction: note.note_type === 'credit_note' ? 'credit' : 'debit',
         amount,
         notes: note.reason,
+        branch_name: branchName,
+        created_user: useAuthStore.getState().user?.displayName || 'Administrator',
         created_at: new Date().toISOString(),
       },
       ...existingAdj,
