@@ -1,6 +1,7 @@
 import { requireSupabase } from './client'
 import { isBackendOffline } from '../lib/supabase'
 import { currentCompanyId } from './masterData'
+import { logSystemAction } from './auditService'
 import type { CreateStaffInput, StaffProfile, UpdateStaffInput } from '../types/staff'
 
 const safe = (v: string) => v.replaceAll(',', ' ').replaceAll('%', '\\%')
@@ -126,10 +127,10 @@ export function getStoredStaffList(): StaffProfile[] {
     const raw = localStorage.getItem(STORAGE_KEY)
     if (raw) {
       const parsed = JSON.parse(raw)
-      if (Array.isArray(parsed) && parsed.length > 0) return parsed as StaffProfile[]
+      if (Array.isArray(parsed)) return parsed as StaffProfile[]
     }
   } catch { }
-  return [...DEFAULT_MOCK_STAFF]
+  return []
 }
 
 function saveStoredStaffList(list: StaffProfile[]) {
@@ -243,8 +244,31 @@ export async function listStaff(filters: {
     }
 
     const { data, error } = await query
-    if (!error && data && Array.isArray(data)) {
-      return (data as Array<Record<string, unknown>>).map(mapStaffRow)
+    if (!error && data && Array.isArray(data) && data.length > 0) {
+      const remoteRows = (data as Array<Record<string, unknown>>).map(mapStaffRow)
+      const remoteIds = new Set(remoteRows.map((r) => r.id))
+      const remoteCodes = new Set(remoteRows.map((r) => r.staff_code))
+      const localOnly = localList.filter((l) => !remoteIds.has(l.id) && !remoteCodes.has(l.staff_code))
+      const merged = [...remoteRows, ...localOnly]
+      saveStoredStaffList(merged)
+      let result = [...merged]
+      if (filters.status === 'active' || filters.activeOnly) result = result.filter((s) => s.is_active)
+      else if (filters.status === 'inactive') result = result.filter((s) => !s.is_active)
+      if (filters.branchId && filters.branchId !== 'all') result = result.filter((s) => !s.branch_id || s.branch_id === filters.branchId)
+      if (filters.roleLevel) result = result.filter((s) => s.role_level === filters.roleLevel)
+      if (filters.search?.trim()) {
+        const q = filters.search.trim().toLowerCase()
+        result = result.filter(
+          (s) =>
+            s.staff_code.toLowerCase().includes(q) ||
+            s.first_name.toLowerCase().includes(q) ||
+            (s.last_name && s.last_name.toLowerCase().includes(q)) ||
+            s.mobile_number.toLowerCase().includes(q) ||
+            (s.nick_name && s.nick_name.toLowerCase().includes(q)) ||
+            (s.area && s.area.toLowerCase().includes(q))
+        )
+      }
+      return result
     }
   } catch {
     // fallback
@@ -301,7 +325,7 @@ export async function createStaff(input: CreateStaffInput): Promise<StaffProfile
   const newStaff: StaffProfile = {
     id: `staff-${Date.now()}`,
     company_id: companyId,
-    user_id: currentUserId,
+    user_id: null,
     staff_code: code,
     first_name: input.first_name.trim(),
     last_name: input.last_name?.trim() || null,
@@ -377,6 +401,16 @@ export async function createStaff(input: CreateStaffInput): Promise<StaffProfile
       if (!error && data) {
         const created = mapStaffRow(data as Record<string, unknown>)
         saveStoredStaffList([created, ...localList.filter((s) => s.id !== created.id)])
+        await logSystemAction({
+          branchId: created.branch_id || null,
+          eventType: 'other',
+          severity: 'info',
+          targetTable: 'staff_profiles',
+          targetId: created.id,
+          action: 'staff_created',
+          title: `Registered Staff ${created.staff_code} — ${created.full_name}`,
+          newValues: { staff_code: created.staff_code, role_level: created.role_level, department_name: created.department_name },
+        })
         return created
       }
     } catch {
@@ -387,6 +421,16 @@ export async function createStaff(input: CreateStaffInput): Promise<StaffProfile
   // Save to persistent local storage so UI is fully functional
   const updatedList = [newStaff, ...localList.filter((s) => s.id !== newStaff.id)]
   saveStoredStaffList(updatedList)
+  await logSystemAction({
+    branchId: newStaff.branch_id || null,
+    eventType: 'other',
+    severity: 'info',
+    targetTable: 'staff_profiles',
+    targetId: newStaff.id,
+    action: 'staff_created',
+    title: `Registered Staff ${newStaff.staff_code} — ${newStaff.full_name}`,
+    newValues: { staff_code: newStaff.staff_code, role_level: newStaff.role_level, department_name: newStaff.department_name },
+  })
   return newStaff
 }
 
@@ -464,6 +508,16 @@ export async function updateStaff(id: string, input: Partial<UpdateStaffInput>):
 
       if (!error) {
         saveStoredStaffList(localList.map((s) => (s.id === id ? updatedLocally : s)))
+        await logSystemAction({
+          branchId: updatedLocally.branch_id || null,
+          eventType: 'other',
+          severity: 'info',
+          targetTable: 'staff_profiles',
+          targetId: id,
+          action: input.is_active !== undefined && Object.keys(input).length === 1 ? 'staff_status_changed' : 'staff_updated',
+          title: `Updated Staff ${updatedLocally.staff_code} — ${updatedLocally.full_name}`,
+          newValues: { role_level: updatedLocally.role_level, is_active: updatedLocally.is_active },
+        })
         return updatedLocally
       }
     } catch {
@@ -472,6 +526,16 @@ export async function updateStaff(id: string, input: Partial<UpdateStaffInput>):
   }
 
   saveStoredStaffList(localList.map((s) => (s.id === id ? updatedLocally : s)))
+  await logSystemAction({
+    branchId: updatedLocally.branch_id || null,
+    eventType: 'other',
+    severity: 'info',
+    targetTable: 'staff_profiles',
+    targetId: id,
+    action: input.is_active !== undefined && Object.keys(input).length === 1 ? 'staff_status_changed' : 'staff_updated',
+    title: `Updated Staff ${updatedLocally.staff_code} — ${updatedLocally.full_name}`,
+    newValues: { role_level: updatedLocally.role_level, is_active: updatedLocally.is_active },
+  })
   return updatedLocally
 }
 

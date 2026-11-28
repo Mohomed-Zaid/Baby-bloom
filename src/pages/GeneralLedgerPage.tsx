@@ -1,5 +1,6 @@
 import React, { useState, useMemo } from 'react'
 import { useQuery } from '@tanstack/react-query'
+import { Link } from 'react-router-dom'
 import {
   BookOpenCheck,
   Search,
@@ -11,9 +12,22 @@ import {
   DollarSign,
   ArrowUpRight,
   ArrowDownLeft,
+  ArrowRightLeft,
   Scale,
   Eye,
   X,
+  FileText,
+  Building2,
+  Wallet,
+  Coins,
+  Receipt,
+  Banknote,
+  ChevronRight,
+  Filter,
+  CheckCircle2,
+  ArrowRight,
+  Sliders,
+  Sparkles,
 } from 'lucide-react'
 import { listLookup } from '../services/masterData'
 import {
@@ -25,7 +39,7 @@ import {
 } from '../services/generalLedger'
 
 const formatCurrency = (val: number) => {
-  return new Intl.NumberFormat('en-US', {
+  return new Intl.NumberFormat('en-LK', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   }).format(val || 0)
@@ -50,8 +64,9 @@ export const GeneralLedgerPage: React.FC = () => {
   const [page, setPage] = useState(1)
   const pageSize = 20
 
-  // Modal inspection
+  // Modal inspection & printing
   const [inspectLine, setInspectLine] = useState<GeneralLedgerLine | null>(null)
+  const [voucherToPrint, setVoucherToPrint] = useState<GeneralLedgerLine | null>(null)
 
   // ── Preset Date Handlers ───────────────────────────────────────────────────
   const applyPreset = (preset: 'today' | 'month' | 'quarter' | 'year') => {
@@ -106,6 +121,8 @@ export const GeneralLedgerPage: React.FC = () => {
       selectedEntryType,
       search,
     ],
+    staleTime: 0,
+    refetchOnMount: 'always',
     queryFn: () =>
       fetchGeneralLedgerReport({
         accountId: selectedAccountId,
@@ -142,179 +159,271 @@ export const GeneralLedgerPage: React.FC = () => {
     setPage(1)
   }, [selectedAccountId, selectedBranchId, selectedEntryType, search, dateFrom, dateTo])
 
+  // ── Print Voucher Handler ──────────────────────────────────────────────────
+  const handlePrintVoucher = (line: GeneralLedgerLine) => {
+    setVoucherToPrint(line)
+    setTimeout(() => {
+      window.print()
+    }, 150)
+  }
+
   // ── Entry Type Badges ──────────────────────────────────────────────────────
   const renderEntryTypeBadge = (type: string) => {
     switch (type) {
+      case 'sales':
+        return <span className="px-2 py-0.5 text-[10px] rounded-md font-bold uppercase tracking-wider bg-[#062c26] text-[#34d399] border border-[#164e48]">Sales Invoice</span>
+      case 'purchases':
+        return <span className="px-2 py-0.5 text-[10px] rounded-md font-bold uppercase tracking-wider bg-[#0c2738] text-[#38bdf8] border border-[#0369a1]">Purchase GRN</span>
       case 'customer_payment':
-        return <span className="px-2 py-0.5 text-xs rounded font-medium bg-emerald-950/80 text-emerald-300 border border-emerald-800/60">Cust Payment</span>
+        return <span className="px-2 py-0.5 text-[10px] rounded-md font-bold uppercase tracking-wider bg-[#062c26] text-[#5ec99a] border border-[#164e48]">Cust Receipt</span>
       case 'vendor_payment':
-        return <span className="px-2 py-0.5 text-xs rounded font-medium bg-blue-950/80 text-blue-300 border border-blue-800/60">Vendor Pmt</span>
+        return <span className="px-2 py-0.5 text-[10px] rounded-md font-bold uppercase tracking-wider bg-[#261538] text-[#c084fc] border border-[#581c87]">Supplier Pmt</span>
       case 'journal':
-        return <span className="px-2 py-0.5 text-xs rounded font-medium bg-purple-950/80 text-purple-300 border border-purple-800/60">Journal</span>
+        return <span className="px-2 py-0.5 text-[10px] rounded-md font-bold uppercase tracking-wider bg-[#1b1e38] text-[#818cf8] border border-[#3730a3]">Journal Voucher</span>
       case 'expense':
-        return <span className="px-2 py-0.5 text-xs rounded font-medium bg-rose-950/80 text-rose-300 border border-rose-800/60">Expense</span>
-      case 'income':
-        return <span className="px-2 py-0.5 text-xs rounded font-medium bg-cyan-950/80 text-cyan-300 border border-cyan-800/60">Income</span>
+        return <span className="px-2 py-0.5 text-[10px] rounded-md font-bold uppercase tracking-wider bg-[#3b1219] text-[#fb7185] border border-[#881337]">Direct Expense</span>
       case 'petty_cash':
-        return <span className="px-2 py-0.5 text-xs rounded font-medium bg-amber-950/80 text-amber-300 border border-amber-800/60">Petty Cash</span>
+        return <span className="px-2 py-0.5 text-[10px] rounded-md font-bold uppercase tracking-wider bg-[#3b2308] text-[#fbbf24] border border-[#92400e]">Petty Cash</span>
       case 'reversal':
-        return <span className="px-2 py-0.5 text-xs rounded font-medium bg-orange-950/80 text-orange-300 border border-orange-800/60">Reversal</span>
+        return <span className="px-2 py-0.5 text-[10px] rounded-md font-bold uppercase tracking-wider bg-[#3a1d0f] text-[#fb923c] border border-[#9a3412]">Reversal</span>
       default:
-        return <span className="px-2 py-0.5 text-xs rounded font-medium bg-[#113e3a] text-[#a0c4c0] border border-[#1a5b54]">{type}</span>
+        return <span className="px-2 py-0.5 text-[10px] rounded-md font-bold uppercase tracking-wider bg-[#021110] text-[#9abfad] border border-[#164e48]">{type}</span>
     }
   }
 
   return (
-    <div
-      className="min-h-screen text-[#e2f1ef] p-6 space-y-6"
-      style={{
-        background: 'radial-gradient(circle at 50% 20%, #0e3b37 0%, #082321 55%, #031413 100%)',
-      }}
-    >
-      {/* ── TOP HEADER ──────────────────────────────────────────────────────── */}
-      <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4 border-b border-[#164e48] pb-6">
-        <div className="flex items-center gap-3">
-          <div className="p-3 bg-[#0a2f2b] border border-[#164e48] rounded-xl text-[#38d4c5] shadow-inner">
-            <BookOpenCheck className="w-8 h-8" />
-          </div>
-          <div>
-            <div className="flex items-center gap-3">
-              <h1 className="text-2xl font-bold tracking-tight text-white">General Ledger</h1>
-              <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[#113e3a] text-[#38d4c5] border border-[#164e48]">
-                Double-Entry Engine
-              </span>
-            </div>
-            <p className="text-sm text-[#7aa5a0] mt-0.5">
-              Audited transaction records, fiscal double-entry journals, and running balances
-            </p>
-          </div>
+    <div className="space-y-6 pb-16 font-sans">
+      {/* ── SUB-NAVIGATION BAR ─────────────────────────────────────────────── */}
+      <div className="bg-[#031413]/85 backdrop-blur-md border border-[#164e48] rounded-2xl px-5 py-3 shadow-lg flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2 overflow-x-auto py-1 scrollbar-none">
+          <Link
+            to="/finance/general-ledger"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all bg-[#0d332e] text-[#38d4c5] border border-[#1b5e56] shadow-sm"
+          >
+            <BookOpenCheck className="w-3.5 h-3.5 text-[#38d4c5]" />
+            General Ledger
+          </Link>
+
+          <Link
+            to="/finance/journals"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#072421] transition-all"
+          >
+            <FileText className="w-3.5 h-3.5 text-[#818cf8]" />
+            Journal Entries
+          </Link>
+
+          <Link
+            to="/finance/adjustment-notes"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#072421] transition-all"
+          >
+            <ArrowRightLeft className="w-3.5 h-3.5 text-[#38bdf8]" />
+            Adjustment Notes
+          </Link>
+
+          <Link
+            to="/finance/chart-of-accounts"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#072421] transition-all"
+          >
+            <Layers className="w-3.5 h-3.5 text-[#38bdf8]" />
+            Chart of Accounts
+          </Link>
+
+          <Link
+            to="/finance/cash-book"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#072421] transition-all"
+          >
+            <Wallet className="w-3.5 h-3.5 text-[#5ec99a]" />
+            Cash Book
+          </Link>
+
+          <Link
+            to="/finance/bank-book"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#072421] transition-all"
+          >
+            <Building2 className="w-3.5 h-3.5 text-[#38bdf8]" />
+            Bank Book
+          </Link>
+
+          <Link
+            to="/finance/petty-cash"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#072421] transition-all"
+          >
+            <Banknote className="w-3.5 h-3.5 text-[#fbbf24]" />
+            Petty Cash & Imprest
+          </Link>
+
+          <Link
+            to="/suppliers/balances"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#072421] transition-all"
+          >
+            <Coins className="w-3.5 h-3.5 text-[#c084fc]" />
+            Supplier Payables (AP)
+          </Link>
+
+          <Link
+            to="/customers/balances"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#072421] transition-all"
+          >
+            <Receipt className="w-3.5 h-3.5 text-[#34d399]" />
+            Customer Receivables (AR)
+          </Link>
         </div>
 
         {/* Global Header Actions */}
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex items-center gap-2.5">
           <button
+            type="button"
             onClick={() => refetchReport()}
             disabled={fetchingReport}
-            className="flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium rounded-lg bg-[#0c2e2a] hover:bg-[#12423c] border border-[#164e48] text-[#a0c4c0] transition-colors"
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-xl bg-[#061e1c] text-[#9abfad] border border-[#164e48] hover:bg-[#0c302a] hover:text-white transition-all cursor-pointer"
             title="Refresh Ledger"
           >
-            <RefreshCw className={`w-4 h-4 ${fetchingReport ? 'animate-spin text-[#38d4c5]' : ''}`} />
+            <RefreshCw className={`w-3.5 h-3.5 text-[#38d4c5] ${fetchingReport ? 'animate-spin' : ''}`} />
             Refresh
           </button>
 
           <button
+            type="button"
             onClick={() => glReport && exportLedgerToCsv(glReport)}
             disabled={!glReport || glReport.lines.length === 0}
-            className="flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium rounded-lg bg-[#0c2e2a] hover:bg-[#12423c] border border-[#164e48] text-[#a0c4c0] hover:text-[#38d4c5] transition-colors disabled:opacity-50"
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-xl bg-[#061e1c] text-[#9abfad] border border-[#164e48] hover:bg-[#0c302a] hover:text-[#38d4c5] transition-all cursor-pointer disabled:opacity-50"
             title="Export to CSV"
           >
-            <FileSpreadsheet className="w-4 h-4 text-[#38d4c5]" />
+            <FileSpreadsheet className="w-3.5 h-3.5 text-[#38d4c5]" />
             Export CSV
           </button>
 
           <button
+            type="button"
             onClick={() => window.print()}
-            className="flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium rounded-lg bg-[#00b4d8] hover:bg-[#0096c7] text-[#031413] font-semibold transition-all shadow-md shadow-[#00b4d8]/20"
+            className="flex items-center gap-1.5 px-4 py-2 text-xs font-bold rounded-xl shadow-md bg-gradient-to-r from-[#10b981] to-[#059669] text-white hover:brightness-110 active:scale-95 transition-all cursor-pointer"
           >
-            <Printer className="w-4 h-4" />
-            Print Statement
+            <Printer className="w-3.5 h-3.5" />
+            Print Ledger Statement
           </button>
         </div>
       </div>
 
-      {/* ── KPI METRIC CARDS ─────────────────────────────────────────────────── */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      {/* ── 5 EXECUTIVE KPI METRIC CARDS ─────────────────────────────────── */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
         {/* 1. Opening Balance */}
-        <div className="bg-[#061e1c]/80 border border-[#164e48] rounded-xl p-4 shadow-sm backdrop-blur-md">
+        <div className="bg-[#061e1c]/85 border border-[#164e48] rounded-2xl p-4 shadow-lg flex flex-col justify-between relative overflow-hidden backdrop-blur-md">
           <div className="flex items-center justify-between">
-            <span className="text-xs uppercase tracking-wider font-semibold text-[#7aa5a0]">Opening Balance</span>
-            <div className="p-2 rounded-lg bg-[#0a2f2b] text-[#38d4c5]">
+            <span className="text-[10px] font-bold text-[#8fa89e] uppercase tracking-wider">Opening Balance</span>
+            <div className="p-2 rounded-xl bg-[#021110] border border-[#164e48] text-[#38d4c5]">
               <Scale className="w-4 h-4" />
             </div>
           </div>
-          <div className="mt-3 flex items-baseline gap-2">
-            <span className="text-2xl font-mono font-bold text-white tracking-tight">
-              LKR {formatCurrency(Math.abs(glReport?.opening_balance || 0))}
-            </span>
-            <span className="text-xs font-semibold px-1.5 py-0.5 rounded bg-[#113e3a] text-[#7aa5a0]">
-              {(glReport?.opening_balance || 0) >= 0 ? 'Dr' : 'Cr'}
-            </span>
+          <div className="mt-2">
+            <div className="flex items-baseline gap-2">
+              <span className="text-2xl font-black text-white tracking-tight">
+                Rs. {formatCurrency(Math.abs(glReport?.opening_balance || 0))}
+              </span>
+              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-[#021110] border border-[#164e48] text-[#38d4c5]">
+                {(glReport?.opening_balance || 0) >= 0 ? 'Dr' : 'Cr'}
+              </span>
+            </div>
+            <div className="text-[11px] text-[#8fa89e] mt-1">
+              Prior to <span className="font-mono text-[#a0c4c0]">{dateFrom}</span>
+            </div>
           </div>
-          <div className="text-xs text-[#7aa5a0] mt-1.5 flex items-center gap-1">
-            Prior to <span className="font-mono text-[#a0c4c0]">{dateFrom}</span>
-          </div>
+          <div className="absolute -bottom-8 -right-8 w-24 h-24 bg-[#38d4c5]/5 rounded-full blur-xl pointer-events-none" />
         </div>
 
-        {/* 2. Total Period Debits (Inflow) */}
-        <div className="bg-[#061e1c]/80 border border-[#164e48] rounded-xl p-4 shadow-sm backdrop-blur-md">
+        {/* 2. Total Period Debits (Inflow / Asset Growth) */}
+        <div className="bg-[#061e1c]/85 border border-[#164e48] rounded-2xl p-4 shadow-lg flex flex-col justify-between relative overflow-hidden backdrop-blur-md">
           <div className="flex items-center justify-between">
-            <span className="text-xs uppercase tracking-wider font-semibold text-[#7aa5a0]">Period Debits (Inflow)</span>
-            <div className="p-2 rounded-lg bg-emerald-950/80 text-emerald-400 border border-emerald-800/40">
+            <span className="text-[10px] font-bold text-[#8fa89e] uppercase tracking-wider">Period Debits</span>
+            <div className="p-2 rounded-xl bg-[#021110] border border-[#164e48] text-[#34d399]">
               <ArrowDownLeft className="w-4 h-4" />
             </div>
           </div>
-          <div className="mt-3">
-            <span className="text-2xl font-mono font-bold text-emerald-400 tracking-tight">
-              LKR {formatCurrency(glReport?.total_debit || 0)}
-            </span>
+          <div className="mt-2">
+            <div className="text-2xl font-black text-[#34d399] tracking-tight">
+              Rs. {formatCurrency(glReport?.total_debit || 0)}
+            </div>
+            <div className="text-[11px] text-[#8fa89e] mt-1">
+              Total debit journal impacts
+            </div>
           </div>
-          <div className="text-xs text-[#7aa5a0] mt-1.5">
-            Total debit transactions in period
-          </div>
+          <div className="absolute -bottom-8 -right-8 w-24 h-24 bg-[#34d399]/5 rounded-full blur-xl pointer-events-none" />
         </div>
 
-        {/* 3. Total Period Credits (Outflow) */}
-        <div className="bg-[#061e1c]/80 border border-[#164e48] rounded-xl p-4 shadow-sm backdrop-blur-md">
+        {/* 3. Total Period Credits (Outflow / Liabilities) */}
+        <div className="bg-[#061e1c]/85 border border-[#164e48] rounded-2xl p-4 shadow-lg flex flex-col justify-between relative overflow-hidden backdrop-blur-md">
           <div className="flex items-center justify-between">
-            <span className="text-xs uppercase tracking-wider font-semibold text-[#7aa5a0]">Period Credits (Outflow)</span>
-            <div className="p-2 rounded-lg bg-rose-950/80 text-rose-400 border border-rose-800/40">
+            <span className="text-[10px] font-bold text-[#8fa89e] uppercase tracking-wider">Period Credits</span>
+            <div className="p-2 rounded-xl bg-[#021110] border border-[#164e48] text-[#fb7185]">
               <ArrowUpRight className="w-4 h-4" />
             </div>
           </div>
-          <div className="mt-3">
-            <span className="text-2xl font-mono font-bold text-rose-400 tracking-tight">
-              LKR {formatCurrency(glReport?.total_credit || 0)}
-            </span>
+          <div className="mt-2">
+            <div className="text-2xl font-black text-[#fb7185] tracking-tight">
+              Rs. {formatCurrency(glReport?.total_credit || 0)}
+            </div>
+            <div className="text-[11px] text-[#8fa89e] mt-1">
+              Total credit journal impacts
+            </div>
           </div>
-          <div className="text-xs text-[#7aa5a0] mt-1.5">
-            Total credit transactions in period
-          </div>
+          <div className="absolute -bottom-8 -right-8 w-24 h-24 bg-[#fb7185]/5 rounded-full blur-xl pointer-events-none" />
         </div>
 
-        {/* 4. Closing Balance */}
-        <div className="bg-[#061e1c]/80 border border-[#164e48] rounded-xl p-4 shadow-sm backdrop-blur-md">
+        {/* 4. Net Period Movement */}
+        <div className="bg-[#061e1c]/85 border border-[#164e48] rounded-2xl p-4 shadow-lg flex flex-col justify-between relative overflow-hidden backdrop-blur-md">
           <div className="flex items-center justify-between">
-            <span className="text-xs uppercase tracking-wider font-semibold text-[#7aa5a0]">Closing Balance</span>
-            <div className="p-2 rounded-lg bg-[#00b4d8]/10 text-[#00b4d8] border border-[#00b4d8]/30">
+            <span className="text-[10px] font-bold text-[#8fa89e] uppercase tracking-wider">Net Movement</span>
+            <div className="p-2 rounded-xl bg-[#021110] border border-[#164e48] text-[#fbbf24]">
+              <Sparkles className="w-4 h-4" />
+            </div>
+          </div>
+          <div className="mt-2">
+            <div className="text-2xl font-black text-white tracking-tight">
+              Rs. {formatCurrency(Math.abs(glReport?.net_movement || 0))}
+            </div>
+            <div className="text-[11px] text-[#8fa89e] mt-1">
+              Net {(glReport?.net_movement || 0) >= 0 ? 'Expansion' : 'Contraction'} in period
+            </div>
+          </div>
+          <div className="absolute -bottom-8 -right-8 w-24 h-24 bg-[#fbbf24]/5 rounded-full blur-xl pointer-events-none" />
+        </div>
+
+        {/* 5. Closing Balance */}
+        <div className="bg-[#061e1c]/85 border border-[#164e48] rounded-2xl p-4 shadow-lg flex flex-col justify-between relative overflow-hidden backdrop-blur-md">
+          <div className="flex items-center justify-between">
+            <span className="text-[10px] font-bold text-[#8fa89e] uppercase tracking-wider">Closing Balance</span>
+            <div className="p-2 rounded-xl bg-[#021110] border border-[#164e48] text-[#38bdf8]">
               <DollarSign className="w-4 h-4" />
             </div>
           </div>
-          <div className="mt-3 flex items-baseline gap-2">
-            <span className="text-2xl font-mono font-bold text-[#00b4d8] tracking-tight">
-              LKR {formatCurrency(Math.abs(glReport?.closing_balance || 0))}
-            </span>
-            <span className="text-xs font-semibold px-1.5 py-0.5 rounded bg-[#113e3a] text-[#38d4c5]">
-              {(glReport?.closing_balance || 0) >= 0 ? 'Dr' : 'Cr'}
-            </span>
+          <div className="mt-2">
+            <div className="flex items-baseline gap-2">
+              <span className="text-2xl font-black text-[#38bdf8] tracking-tight">
+                Rs. {formatCurrency(Math.abs(glReport?.closing_balance || 0))}
+              </span>
+              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-[#021110] border border-[#164e48] text-[#38bdf8]">
+                {(glReport?.closing_balance || 0) >= 0 ? 'Dr' : 'Cr'}
+              </span>
+            </div>
+            <div className="text-[11px] text-[#8fa89e] mt-1">
+              Audited as of <span className="font-mono text-[#a0c4c0]">{dateTo}</span>
+            </div>
           </div>
-          <div className="text-xs text-[#7aa5a0] mt-1.5 flex items-center gap-1">
-            As of <span className="font-mono text-[#a0c4c0]">{dateTo}</span>
-          </div>
+          <div className="absolute -bottom-8 -right-8 w-24 h-24 bg-[#38bdf8]/5 rounded-full blur-xl pointer-events-none" />
         </div>
       </div>
 
-      {/* ── FILTER CONTROLS BAR ──────────────────────────────────────────────── */}
-      <div className="bg-[#061e1c]/90 border border-[#164e48] rounded-xl p-4 space-y-4">
+      {/* ── FILTER & DATE PRESET CONTROLS BAR ─────────────────────────────── */}
+      <div className="bg-[#061e1c]/85 border border-[#164e48] rounded-2xl p-4 shadow-lg space-y-4 backdrop-blur-md">
         <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5 items-end">
           {/* Account Selector */}
           <div className="md:col-span-4">
-            <label className="block text-xs font-medium text-[#7aa5a0] mb-1.5">
+            <label className="block text-[10px] font-bold text-[#8fa89e] uppercase tracking-wider mb-1.5">
               General Ledger Account
             </label>
             <select
               value={selectedAccountId}
               onChange={(e) => setSelectedAccountId(e.target.value)}
-              className="w-full bg-[#0c2e2a] border border-[#164e48] text-white text-sm rounded-lg px-3 py-2 focus:ring-1 focus:ring-[#38d4c5] focus:outline-none"
+              className="w-full bg-[#021110] border border-[#164e48] text-white text-xs rounded-xl px-3 py-2 focus:border-[#38d4c5] focus:outline-none"
             >
               <option value="all">★ Consolidated All Accounts (Full GL)</option>
               {accounts.map((acc) => (
@@ -325,495 +434,740 @@ export const GeneralLedgerPage: React.FC = () => {
             </select>
           </div>
 
-          {/* Branch Selector */}
+          {/* Operating Branch */}
           <div className="md:col-span-3">
-            <label className="block text-xs font-medium text-[#7aa5a0] mb-1.5">
+            <label className="block text-[10px] font-bold text-[#8fa89e] uppercase tracking-wider mb-1.5">
               Operating Branch
             </label>
             <select
               value={selectedBranchId}
               onChange={(e) => setSelectedBranchId(e.target.value)}
-              className="w-full bg-[#0c2e2a] border border-[#164e48] text-white text-sm rounded-lg px-3 py-2 focus:ring-1 focus:ring-[#38d4c5] focus:outline-none"
+              className="w-full bg-[#021110] border border-[#164e48] text-white text-xs rounded-xl px-3 py-2 focus:border-[#38d4c5] focus:outline-none"
             >
-              <option value="all">All Branches</option>
-              {branches.map((b: any) => (
-                <option key={b.value || b.id} value={b.value || b.id}>
-                  {b.label || b.name}
-                </option>
+              <option value="all">All Store Branches</option>
+              {branches.map((b) => (
+                <option key={b.value} value={b.value}>{b.label}</option>
               ))}
             </select>
           </div>
 
-          {/* Entry Type Filter */}
+          {/* Entry Type */}
           <div className="md:col-span-2">
-            <label className="block text-xs font-medium text-[#7aa5a0] mb-1.5">
-              Entry Type
+            <label className="block text-[10px] font-bold text-[#8fa89e] uppercase tracking-wider mb-1.5">
+              Voucher Type
             </label>
             <select
               value={selectedEntryType}
               onChange={(e) => setSelectedEntryType(e.target.value)}
-              className="w-full bg-[#0c2e2a] border border-[#164e48] text-white text-sm rounded-lg px-3 py-2 focus:ring-1 focus:ring-[#38d4c5] focus:outline-none"
+              className="w-full bg-[#021110] border border-[#164e48] text-white text-xs rounded-xl px-3 py-2 focus:border-[#38d4c5] focus:outline-none"
             >
-              <option value="all">All Entry Types</option>
-              <option value="journal">Manual Journal (JV)</option>
-              <option value="customer_payment">Customer Payment</option>
-              <option value="vendor_payment">Vendor Payment</option>
-              <option value="expense">Direct Expense</option>
-              <option value="income">Direct Income</option>
+              <option value="all">All Types</option>
+              <option value="sales">Sales Invoice</option>
+              <option value="purchases">Purchase GRN</option>
+              <option value="customer_payment">Customer Receipt</option>
+              <option value="vendor_payment">Supplier Payment</option>
               <option value="petty_cash">Petty Cash</option>
-              <option value="reversal">Reversals</option>
+              <option value="expense">Direct Expense</option>
+              <option value="journal">Journal Voucher</option>
+              <option value="reversal">Reversal</option>
             </select>
           </div>
 
-          {/* Search Box */}
+          {/* Quick Search */}
           <div className="md:col-span-3">
-            <label className="block text-xs font-medium text-[#7aa5a0] mb-1.5">
-              Live Search
+            <label className="block text-[10px] font-bold text-[#8fa89e] uppercase tracking-wider mb-1.5">
+              Search Reference / Memo
             </label>
             <div className="relative">
-              <Search className="w-4 h-4 absolute left-3 top-2.5 text-[#7aa5a0]" />
+              <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-[#5ec99a]" />
               <input
                 type="text"
+                placeholder="Search voucher #, account, or memo..."
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Ref #, memo, account..."
-                className="w-full bg-[#0c2e2a] border border-[#164e48] text-white text-sm rounded-lg pl-9 pr-3 py-2 focus:ring-1 focus:ring-[#38d4c5] focus:outline-none"
+                className="w-full pl-9 pr-3.5 py-2 text-xs rounded-xl bg-[#021110] text-white placeholder-[#507267] border border-[#164e48] focus:border-[#38d4c5] outline-none"
               />
-              {search && (
-                <button
-                  onClick={() => setSearch('')}
-                  className="absolute right-2.5 top-2.5 text-[#7aa5a0] hover:text-white"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              )}
             </div>
           </div>
         </div>
 
-        {/* Date Filters Row */}
-        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#164e48]/60">
+        {/* Date Presets and Custom Range */}
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-[#164e48]/60 text-xs">
           <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-xs text-[#7aa5a0] mr-1 flex items-center gap-1">
-              <Calendar className="w-3.5 h-3.5" /> Date Range:
-            </span>
-            <button
-              onClick={() => applyPreset('today')}
-              className={`px-2.5 py-1 text-xs rounded font-medium transition-colors ${
-                datePreset === 'today'
-                  ? 'bg-[#38d4c5] text-[#031413] font-bold'
-                  : 'bg-[#0c2e2a] text-[#a0c4c0] hover:bg-[#12423c] border border-[#164e48]'
-              }`}
-            >
-              Today
-            </button>
-            <button
-              onClick={() => applyPreset('month')}
-              className={`px-2.5 py-1 text-xs rounded font-medium transition-colors ${
-                datePreset === 'month'
-                  ? 'bg-[#38d4c5] text-[#031413] font-bold'
-                  : 'bg-[#0c2e2a] text-[#a0c4c0] hover:bg-[#12423c] border border-[#164e48]'
-              }`}
-            >
-              This Month
-            </button>
-            <button
-              onClick={() => applyPreset('quarter')}
-              className={`px-2.5 py-1 text-xs rounded font-medium transition-colors ${
-                datePreset === 'quarter'
-                  ? 'bg-[#38d4c5] text-[#031413] font-bold'
-                  : 'bg-[#0c2e2a] text-[#a0c4c0] hover:bg-[#12423c] border border-[#164e48]'
-              }`}
-            >
-              This Quarter
-            </button>
-            <button
-              onClick={() => applyPreset('year')}
-              className={`px-2.5 py-1 text-xs rounded font-medium transition-colors ${
-                datePreset === 'year'
-                  ? 'bg-[#38d4c5] text-[#031413] font-bold'
-                  : 'bg-[#0c2e2a] text-[#a0c4c0] hover:bg-[#12423c] border border-[#164e48]'
-              }`}
-            >
-              This Year
-            </button>
+            <span className="text-[10px] font-bold text-[#8fa89e] uppercase tracking-wider mr-1">Period:</span>
+            {(['today', 'month', 'quarter', 'year'] as const).map((p) => (
+              <button
+                key={p}
+                type="button"
+                onClick={() => applyPreset(p)}
+                className={`px-3 py-1.5 text-xs font-bold rounded-xl transition-all cursor-pointer ${
+                  datePreset === p
+                    ? 'bg-[#10b981] text-white shadow-md'
+                    : 'bg-[#021110] text-[#8fa89e] border border-[#164e48] hover:bg-[#092925] hover:text-white'
+                }`}
+              >
+                {p === 'today' ? 'Today' : p === 'month' ? 'This Month' : p === 'quarter' ? 'Quarter' : 'Full Year'}
+              </button>
+            ))}
           </div>
 
           <div className="flex items-center gap-2">
-            <input
-              type="date"
-              value={dateFrom}
-              onChange={(e) => {
-                setDatePreset('custom')
-                setDateFrom(e.target.value)
-              }}
-              className="bg-[#0c2e2a] border border-[#164e48] text-white text-xs rounded px-2.5 py-1 focus:outline-none"
-            />
-            <span className="text-xs text-[#7aa5a0]">to</span>
-            <input
-              type="date"
-              value={dateTo}
-              onChange={(e) => {
-                setDatePreset('custom')
-                setDateTo(e.target.value)
-              }}
-              className="bg-[#0c2e2a] border border-[#164e48] text-white text-xs rounded px-2.5 py-1 focus:outline-none"
-            />
+            <div className="flex items-center gap-1.5 bg-[#021110] border border-[#164e48] rounded-xl px-2.5 py-1">
+              <Calendar className="w-3.5 h-3.5 text-[#5ec99a]" />
+              <input
+                type="date"
+                value={dateFrom}
+                onChange={(e) => {
+                  setDateFrom(e.target.value)
+                  setDatePreset('custom')
+                }}
+                className="bg-transparent text-white text-xs outline-none"
+              />
+              <span className="text-[#8fa89e]">to</span>
+              <input
+                type="date"
+                value={dateTo}
+                onChange={(e) => {
+                  setDateTo(e.target.value)
+                  setDatePreset('custom')
+                }}
+                className="bg-transparent text-white text-xs outline-none"
+              />
+            </div>
           </div>
         </div>
       </div>
 
-      {/* ── VIEW TABS ───────────────────────────────────────────────────────── */}
-      <div className="flex items-center justify-between border-b border-[#164e48]">
-        <div className="flex items-center gap-2">
-          <button
-            onClick={() => setActiveTab('ledger')}
-            className={`flex items-center gap-2 px-4 py-2.5 text-sm font-semibold border-b-2 transition-colors ${
-              activeTab === 'ledger'
-                ? 'border-[#38d4c5] text-[#38d4c5]'
-                : 'border-transparent text-[#7aa5a0] hover:text-white'
-            }`}
-          >
-            <BookOpenCheck className="w-4 h-4" />
-            Detailed Ledger Transactions ({lines.length})
-          </button>
-          <button
-            onClick={() => setActiveTab('accounts')}
-            className={`flex items-center gap-2 px-4 py-2.5 text-sm font-semibold border-b-2 transition-colors ${
-              activeTab === 'accounts'
-                ? 'border-[#38d4c5] text-[#38d4c5]'
-                : 'border-transparent text-[#7aa5a0] hover:text-white'
-            }`}
-          >
-            <Layers className="w-4 h-4" />
-            Account Balances Overview ({accounts.length})
-          </button>
-        </div>
+      {/* ── TAB SELECTOR: CHRONOLOGICAL LEDGER vs ACCOUNTS SUMMARY ────────── */}
+      <div className="flex items-center gap-2 border-b border-[#164e48] pb-3">
+        <button
+          type="button"
+          onClick={() => setActiveTab('ledger')}
+          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+            activeTab === 'ledger'
+              ? 'bg-[#0d332e] text-[#38d4c5] border border-[#1b5e56] shadow-sm'
+              : 'text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#061e1c]'
+          }`}
+        >
+          <BookOpenCheck className="w-4 h-4" />
+          General Ledger Running Journal ({totalLines} Transactions)
+        </button>
 
-        {activeTab === 'ledger' && (
-          <div className="text-xs text-[#7aa5a0]">
-            Viewing account: <span className="font-semibold text-white">{glReport?.account_code} - {glReport?.account_name}</span>
-          </div>
-        )}
+        <button
+          type="button"
+          onClick={() => setActiveTab('accounts')}
+          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+            activeTab === 'accounts'
+              ? 'bg-[#0d332e] text-[#38d4c5] border border-[#1b5e56] shadow-sm'
+              : 'text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#061e1c]'
+          }`}
+        >
+          <Layers className="w-4 h-4" />
+          Trial Balance & Chart of Accounts Summary ({accountSummaries.length})
+        </button>
       </div>
 
-      {/* ── TAB 1: DETAILED LEDGER TABLE ─────────────────────────────────────── */}
+      {/* ── VIEW 1: CHRONOLOGICAL GENERAL LEDGER RUNNING JOURNAL ─────────── */}
       {activeTab === 'ledger' && (
-        <div className="bg-[#061e1c]/90 border border-[#164e48] rounded-xl overflow-hidden shadow-lg">
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-sm">
-              <thead className="bg-[#0a2f2b] text-[#7aa5a0] text-xs uppercase tracking-wider border-b border-[#164e48]">
-                <tr>
-                  <th className="py-3 px-4">Date</th>
-                  <th className="py-3 px-4">Ref Number</th>
-                  <th className="py-3 px-4">Type</th>
-                  {selectedAccountId === 'all' && <th className="py-3 px-4">Account</th>}
-                  <th className="py-3 px-4">Branch</th>
-                  <th className="py-3 px-4">Narration / Memo</th>
-                  <th className="py-3 px-4 text-right">Debit (LKR)</th>
-                  <th className="py-3 px-4 text-right">Credit (LKR)</th>
-                  <th className="py-3 px-4 text-right">Running Balance</th>
-                  <th className="py-3 px-4 text-center">Action</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#164e48]/50">
-                {/* Opening Balance Row if single account */}
-                {selectedAccountId !== 'all' && (
-                  <tr className="bg-[#0a2f2b]/40 font-medium">
-                    <td className="py-2.5 px-4 font-mono text-xs text-[#7aa5a0]">{dateFrom}</td>
-                    <td className="py-2.5 px-4 font-mono text-xs text-[#38d4c5]">OPENING-BAL</td>
-                    <td className="py-2.5 px-4">
-                      <span className="px-2 py-0.5 text-xs rounded bg-[#113e3a] text-[#38d4c5] border border-[#164e48]">
-                        Opening
-                      </span>
-                    </td>
-                    <td className="py-2.5 px-4 text-[#7aa5a0]">All Selected</td>
-                    <td className="py-2.5 px-4 text-xs italic text-[#7aa5a0]">
-                      Carried forward balance prior to {dateFrom}
-                    </td>
-                    <td className="py-2.5 px-4 text-right font-mono text-xs text-gray-500">-</td>
-                    <td className="py-2.5 px-4 text-right font-mono text-xs text-gray-500">-</td>
-                    <td className="py-2.5 px-4 text-right font-mono text-xs font-bold text-white">
-                      LKR {formatCurrency(Math.abs(glReport?.opening_balance || 0))}{' '}
-                      <span className="text-[#7aa5a0] text-[10px]">
-                        {(glReport?.opening_balance || 0) >= 0 ? 'Dr' : 'Cr'}
-                      </span>
-                    </td>
-                    <td className="py-2.5 px-4 text-center text-gray-600">-</td>
-                  </tr>
-                )}
+        <div className="space-y-4">
+          <div className="bg-[#061e1c]/85 border border-[#164e48] rounded-2xl shadow-xl overflow-hidden backdrop-blur-md">
+            {/* Header info */}
+            <div className="p-4 border-b border-[#164e48] flex flex-wrap items-center justify-between gap-3 bg-[#021110]/90">
+              <div>
+                <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                  <span className="font-mono text-[#38d4c5]">{glReport?.account_code}</span>
+                  <span>{glReport?.account_name}</span>
+                </h3>
+                <p className="text-[11px] text-[#8fa89e] mt-0.5">
+                  Accounting Period: <span className="text-white font-mono">{dateFrom}</span> to <span className="text-white font-mono">{dateTo}</span> &bull; Normal Balance: <span className="uppercase text-[#38d4c5] font-semibold">{glReport?.normal_balance}</span>
+                </p>
+              </div>
+              <div className="text-xs text-[#8fa89e]">
+                Showing page <strong>{page}</strong> of <strong>{totalPages}</strong> ({totalLines} total records)
+              </div>
+            </div>
 
-                {loadingReport ? (
-                  <tr>
-                    <td colSpan={10} className="py-12 text-center text-[#7aa5a0]">
-                      <RefreshCw className="w-6 h-6 animate-spin mx-auto text-[#38d4c5] mb-2" />
-                      Loading general ledger journal lines...
-                    </td>
-                  </tr>
-                ) : paginatedLines.length === 0 ? (
-                  <tr>
-                    <td colSpan={10} className="py-12 text-center text-[#7aa5a0]">
-                      No journal entries or transactions found for the selected criteria.
-                    </td>
-                  </tr>
-                ) : (
-                  paginatedLines.map((row) => (
-                    <tr
-                      key={row.id}
-                      className="hover:bg-[#0c2e2a]/60 transition-colors cursor-pointer"
-                      onClick={() => setInspectLine(row)}
-                    >
-                      <td className="py-3 px-4 font-mono text-xs text-[#a0c4c0] whitespace-nowrap">
-                        {row.entry_date}
-                      </td>
-                      <td className="py-3 px-4 font-mono text-xs font-semibold text-[#00b4d8] whitespace-nowrap">
-                        {row.reference_number}
-                      </td>
-                      <td className="py-3 px-4 whitespace-nowrap">
-                        {renderEntryTypeBadge(row.entry_type)}
-                      </td>
-                      {selectedAccountId === 'all' && (
-                        <td className="py-3 px-4 whitespace-nowrap text-xs">
-                          <span className="font-mono text-[#38d4c5] mr-1.5">{row.account_code}</span>
-                          <span className="text-white truncate max-w-[150px] inline-block align-bottom">{row.account_name}</span>
-                        </td>
-                      )}
-                      <td className="py-3 px-4 text-xs text-[#7aa5a0] whitespace-nowrap">
-                        {row.branch_name}
-                      </td>
-                      <td className="py-3 px-4 text-xs text-white max-w-xs truncate" title={row.narration}>
-                        {row.narration || '-'}
-                      </td>
-                      <td className="py-3 px-4 text-right font-mono text-xs text-emerald-400 font-medium whitespace-nowrap">
-                        {row.debit > 0 ? `LKR ${formatCurrency(row.debit)}` : '-'}
-                      </td>
-                      <td className="py-3 px-4 text-right font-mono text-xs text-rose-400 font-medium whitespace-nowrap">
-                        {row.credit > 0 ? `LKR ${formatCurrency(row.credit)}` : '-'}
-                      </td>
-                      <td className="py-3 px-4 text-right font-mono text-xs font-bold text-white whitespace-nowrap">
-                        LKR {formatCurrency(Math.abs(row.running_balance))}{' '}
-                        <span className="text-[10px] text-[#7aa5a0]">
-                          {row.running_balance >= 0 ? 'Dr' : 'Cr'}
-                        </span>
-                      </td>
-                      <td className="py-3 px-4 text-center">
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            setInspectLine(row)
-                          }}
-                          className="p-1.5 hover:bg-[#12423c] rounded text-[#7aa5a0] hover:text-[#38d4c5] transition-colors"
-                          title="View Voucher"
-                        >
-                          <Eye className="w-4 h-4" />
-                        </button>
-                      </td>
+            {loadingReport ? (
+              <div className="p-16 text-center text-[#8fa89e]">
+                <RefreshCw className="w-6 h-6 animate-spin mx-auto mb-2 text-[#38d4c5]" />
+                Calculating general ledger balances and running accounts...
+              </div>
+            ) : paginatedLines.length > 0 ? (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-[#164e48] bg-[#021110]/95 text-[10px] font-bold text-[#8fa89e] uppercase tracking-wider">
+                      <th className="py-3 px-4">Date</th>
+                      <th className="py-3 px-4">Voucher / Ref #</th>
+                      <th className="py-3 px-4">Entry Type</th>
+                      <th className="py-3 px-4">Account Code & Title</th>
+                      <th className="py-3 px-4">Branch</th>
+                      <th className="py-3 px-4">Transaction Narration</th>
+                      <th className="py-3 px-4 text-right">Debit (LKR)</th>
+                      <th className="py-3 px-4 text-right">Credit (LKR)</th>
+                      <th className="py-3 px-4 text-right">Running Balance</th>
+                      <th className="py-3 px-4 text-center">Action</th>
                     </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
+                  </thead>
+                  <tbody className="divide-y divide-[#164e48]/50">
+                    {paginatedLines.map((line) => (
+                      <tr
+                        key={line.id}
+                        onClick={() => setInspectLine(line)}
+                        className="hover:bg-[#0a2e2a]/60 transition-colors cursor-pointer group"
+                      >
+                        <td className="py-3 px-4 whitespace-nowrap text-[#8fa89e] font-mono">
+                          {line.entry_date}
+                        </td>
+                        <td className="py-3 px-4 whitespace-nowrap font-mono font-bold text-[#38d4c5]">
+                          {line.reference_number}
+                        </td>
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          {renderEntryTypeBadge(line.entry_type)}
+                        </td>
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          <span className="font-mono text-white font-semibold">
+                            {line.account_code}
+                          </span>{' '}
+                          <span className="text-[#8fa89e]">({line.account_name})</span>
+                        </td>
+                        <td className="py-3 px-4 whitespace-nowrap text-[#9abfad]">
+                          {line.branch_name || 'Flagship Store'}
+                        </td>
+                        <td className="py-3 px-4 max-w-[280px] truncate text-white" title={line.narration}>
+                          {line.narration || 'No memo'}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono font-bold text-[#34d399] whitespace-nowrap">
+                          {line.debit > 0 ? formatCurrency(line.debit) : '—'}
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono font-bold text-[#fb7185] whitespace-nowrap">
+                          {line.credit > 0 ? formatCurrency(line.credit) : '—'}
+                        </td>
+                        <td className="py-3 px-4 text-right whitespace-nowrap">
+                          <span className="font-mono font-black text-white">
+                            {formatCurrency(Math.abs(line.running_balance))}
+                          </span>{' '}
+                          <span className="text-[10px] font-bold text-[#8fa89e]">
+                            {line.running_balance >= 0 ? 'Dr' : 'Cr'}
+                          </span>
+                        </td>
+                        <td className="py-3 px-4 text-center whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handlePrintVoucher(line)}
+                              className="p-1.5 rounded-lg bg-[#021110] text-[#9abfad] hover:text-[#38d4c5] border border-[#164e48] transition-colors cursor-pointer"
+                              title="Print Journal Voucher"
+                            >
+                              <Printer className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setInspectLine(line)}
+                              className="p-1.5 rounded-lg bg-[#021110] text-[#8fa89e] hover:text-white border border-[#164e48] transition-colors cursor-pointer"
+                              title="Inspect Double-Entry Voucher"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div className="p-16 text-center">
+                <BookOpenCheck className="w-12 h-12 text-[#1b5e56] mx-auto mb-3" />
+                <h3 className="text-base font-bold text-white">No ledger entries match the criteria</h3>
+                <p className="text-xs text-[#8fa89e] mt-1 max-w-sm mx-auto">
+                  Try adjusting the date range, clearing search terms, or selecting "Consolidated All Accounts".
+                </p>
+              </div>
+            )}
 
-          {/* Table Footer with Pagination */}
-          <div className="flex flex-col sm:flex-row items-center justify-between gap-3 p-4 bg-[#0a2f2b]/70 border-t border-[#164e48] text-xs text-[#7aa5a0]">
-            <div>
-              Showing <span className="text-white font-medium">{lines.length === 0 ? 0 : (page - 1) * pageSize + 1}</span> to{' '}
-              <span className="text-white font-medium">{Math.min(page * pageSize, lines.length)}</span> of{' '}
-              <span className="text-white font-medium">{lines.length}</span> transactions
-            </div>
-
-            <div className="flex items-center gap-1.5">
-              <button
-                onClick={() => setPage((p) => Math.max(1, p - 1))}
-                disabled={page <= 1}
-                className="px-3 py-1 rounded bg-[#0c2e2a] hover:bg-[#12423c] text-white disabled:opacity-40 border border-[#164e48]"
-              >
-                Previous
-              </button>
-              <span className="px-2 py-1 text-white font-semibold">
-                Page {page} of {totalPages}
-              </span>
-              <button
-                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                disabled={page >= totalPages}
-                className="px-3 py-1 rounded bg-[#0c2e2a] hover:bg-[#12423c] text-white disabled:opacity-40 border border-[#164e48]"
-              >
-                Next
-              </button>
-            </div>
+            {/* Pagination footer */}
+            {totalPages > 1 && (
+              <div className="p-4 border-t border-[#164e48] flex items-center justify-between text-xs bg-[#021110]">
+                <button
+                  type="button"
+                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  disabled={page === 1}
+                  className="px-3 py-1.5 rounded-xl bg-[#061e1c] text-[#8fa89e] hover:text-white border border-[#164e48] disabled:opacity-40 transition-all cursor-pointer"
+                >
+                  Previous
+                </button>
+                <span className="text-[#8fa89e]">
+                  Page <strong>{page}</strong> of <strong>{totalPages}</strong>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                  disabled={page === totalPages}
+                  className="px-3 py-1.5 rounded-xl bg-[#061e1c] text-[#8fa89e] hover:text-white border border-[#164e48] disabled:opacity-40 transition-all cursor-pointer"
+                >
+                  Next
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )}
 
-      {/* ── TAB 2: ACCOUNTS OVERVIEW & TRIAL BALANCES ─────────────────────────── */}
+      {/* ── VIEW 2: TRIAL BALANCE & ACCOUNTS SUMMARY ──────────────────────── */}
       {activeTab === 'accounts' && (
-        <div className="bg-[#061e1c]/90 border border-[#164e48] rounded-xl overflow-hidden shadow-lg">
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-sm">
-              <thead className="bg-[#0a2f2b] text-[#7aa5a0] text-xs uppercase tracking-wider border-b border-[#164e48]">
-                <tr>
-                  <th className="py-3 px-4">Code</th>
-                  <th className="py-3 px-4">Account Name</th>
-                  <th className="py-3 px-4">Category</th>
-                  <th className="py-3 px-4 text-center">Normal</th>
-                  <th className="py-3 px-4 text-right">Opening Bal</th>
-                  <th className="py-3 px-4 text-right">Period Debit</th>
-                  <th className="py-3 px-4 text-right">Period Credit</th>
-                  <th className="py-3 px-4 text-right">Net Movement</th>
-                  <th className="py-3 px-4 text-right">Closing Balance</th>
-                  <th className="py-3 px-4 text-center">Action</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#164e48]/50">
-                {loadingSummaries ? (
-                  <tr>
-                    <td colSpan={10} className="py-12 text-center text-[#7aa5a0]">
-                      <RefreshCw className="w-6 h-6 animate-spin mx-auto text-[#38d4c5] mb-2" />
-                      Loading chart of accounts balance summaries...
-                    </td>
+        <div className="bg-[#061e1c]/85 border border-[#164e48] rounded-2xl shadow-xl overflow-hidden backdrop-blur-md">
+          <div className="p-4 border-b border-[#164e48] flex items-center justify-between bg-[#021110]">
+            <div>
+              <h4 className="text-sm font-bold text-white flex items-center gap-2">
+                <Layers className="w-4 h-4 text-[#38d4c5]" />
+                Chart of Accounts Balance & Movement Matrix
+              </h4>
+              <p className="text-[11px] text-[#8fa89e] mt-0.5">
+                Summary of opening balances, period debits/credits, net movement, and ending position for each COA account.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => window.print()}
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold rounded-xl bg-[#021110] text-[#38d4c5] border border-[#164e48] hover:bg-[#0c302a] transition-all cursor-pointer"
+            >
+              <Printer className="w-3.5 h-3.5" />
+              Print Trial Balance
+            </button>
+          </div>
+
+          {loadingSummaries ? (
+            <div className="p-16 text-center text-[#8fa89e]">
+              <RefreshCw className="w-6 h-6 animate-spin mx-auto mb-2 text-[#38d4c5]" />
+              Calculating account summaries...
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="border-b border-[#164e48] bg-[#021110]/95 text-[10px] font-bold text-[#8fa89e] uppercase tracking-wider">
+                    <th className="py-3 px-4">Code</th>
+                    <th className="py-3 px-4">Account Title</th>
+                    <th className="py-3 px-4">Type</th>
+                    <th className="py-3 px-4">Normal Bal</th>
+                    <th className="py-3 px-4 text-right">Opening (LKR)</th>
+                    <th className="py-3 px-4 text-right">Period Debits</th>
+                    <th className="py-3 px-4 text-right">Period Credits</th>
+                    <th className="py-3 px-4 text-right">Net Movement</th>
+                    <th className="py-3 px-4 text-right">Closing Balance</th>
+                    <th className="py-3 px-4 text-center">Tx Count</th>
+                    <th className="py-3 px-4 text-center">Action</th>
                   </tr>
-                ) : (
-                  accountSummaries.map((acc) => (
-                    <tr key={acc.id} className="hover:bg-[#0c2e2a]/60 transition-colors">
-                      <td className="py-3 px-4 font-mono font-semibold text-[#00b4d8]">
+                </thead>
+                <tbody className="divide-y divide-[#164e48]/50">
+                  {accountSummaries.map((acc) => (
+                    <tr key={acc.id} className="hover:bg-[#0a2e2a]/60 transition-colors">
+                      <td className="py-3 px-4 font-mono font-bold text-[#38d4c5] whitespace-nowrap">
                         {acc.account_code}
                       </td>
-                      <td className="py-3 px-4 font-medium text-white">
+                      <td className="py-3 px-4 font-bold text-white whitespace-nowrap">
                         {acc.account_name}
                       </td>
-                      <td className="py-3 px-4 text-xs">
-                        <span className="px-2 py-0.5 rounded font-mono uppercase bg-[#113e3a] text-[#38d4c5] border border-[#164e48]">
-                          {acc.account_type}
-                        </span>
+                      <td className="py-3 px-4 whitespace-nowrap uppercase text-[10px] font-semibold text-[#8fa89e]">
+                        {acc.account_type}
                       </td>
-                      <td className="py-3 px-4 text-center font-mono text-xs text-[#7aa5a0] uppercase">
+                      <td className="py-3 px-4 whitespace-nowrap uppercase text-[10px] font-semibold text-[#5ec99a]">
                         {acc.normal_balance}
                       </td>
-                      <td className="py-3 px-4 text-right font-mono text-xs text-[#a0c4c0]">
+                      <td className="py-3 px-4 text-right font-mono text-white whitespace-nowrap">
                         {formatCurrency(acc.opening_balance)}
                       </td>
-                      <td className="py-3 px-4 text-right font-mono text-xs text-emerald-400 font-medium">
-                        {formatCurrency(acc.total_debit)}
+                      <td className="py-3 px-4 text-right font-mono text-[#34d399] font-bold whitespace-nowrap">
+                        {acc.total_debit > 0 ? formatCurrency(acc.total_debit) : '—'}
                       </td>
-                      <td className="py-3 px-4 text-right font-mono text-xs text-rose-400 font-medium">
-                        {formatCurrency(acc.total_credit)}
+                      <td className="py-3 px-4 text-right font-mono text-[#fb7185] font-bold whitespace-nowrap">
+                        {acc.total_credit > 0 ? formatCurrency(acc.total_credit) : '—'}
                       </td>
-                      <td className="py-3 px-4 text-right font-mono text-xs font-semibold text-white">
+                      <td className="py-3 px-4 text-right font-mono text-white whitespace-nowrap">
                         {formatCurrency(acc.net_movement)}
                       </td>
-                      <td className="py-3 px-4 text-right font-mono text-xs font-bold text-[#00b4d8]">
-                        LKR {formatCurrency(acc.closing_balance)}
+                      <td className="py-3 px-4 text-right font-mono font-black text-[#38bdf8] whitespace-nowrap">
+                        {formatCurrency(Math.abs(acc.closing_balance))}{' '}
+                        <span className="text-[10px] text-[#8fa89e]">
+                          {acc.closing_balance >= 0 ? 'Dr' : 'Cr'}
+                        </span>
                       </td>
-                      <td className="py-3 px-4 text-center">
+                      <td className="py-3 px-4 text-center font-bold text-white whitespace-nowrap">
+                        {acc.transaction_count}
+                      </td>
+                      <td className="py-3 px-4 text-center whitespace-nowrap">
                         <button
+                          type="button"
                           onClick={() => {
                             setSelectedAccountId(acc.id)
                             setActiveTab('ledger')
                           }}
-                          className="px-2.5 py-1 text-xs rounded bg-[#113e3a] hover:bg-[#164e48] text-[#38d4c5] font-semibold border border-[#1a5b54] transition-colors"
+                          className="px-2.5 py-1 text-[11px] font-bold rounded-lg bg-[#021110] text-[#38d4c5] hover:bg-[#0c302a] border border-[#164e48] transition-colors cursor-pointer"
                         >
                           View Ledger
                         </button>
                       </td>
                     </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       )}
 
-      {/* ── TRANSACTION DETAIL INSPECTION MODAL ──────────────────────────────── */}
+      {/* ── DRAWER: INSPECT GENERAL LEDGER LINE / JOURNAL VOUCHER ─────────── */}
       {inspectLine && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm">
-          <div className="bg-[#082321] border border-[#164e48] rounded-xl max-w-xl w-full p-6 space-y-6 shadow-2xl relative text-left">
-            <button
-              onClick={() => setInspectLine(null)}
-              className="absolute right-4 top-4 text-[#7aa5a0] hover:text-white p-1 rounded-lg hover:bg-[#113e3a]"
-            >
-              <X className="w-5 h-5" />
-            </button>
-
-            <div className="flex items-center gap-3">
-              <div className="p-2.5 bg-[#0e3b37] border border-[#164e48] rounded-lg text-[#38d4c5]">
-                <BookOpenCheck className="w-6 h-6" />
-              </div>
-              <div>
-                <h3 className="text-lg font-bold text-white">Transaction Voucher Detail</h3>
-                <p className="text-xs text-[#7aa5a0]">Reference: {inspectLine.reference_number}</p>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-4 bg-[#051817] p-4 rounded-lg border border-[#164e48]/70 text-xs">
-              <div>
-                <span className="text-[#7aa5a0]">Entry Date:</span>
-                <p className="font-mono text-white mt-0.5">{inspectLine.entry_date}</p>
-              </div>
-              <div>
-                <span className="text-[#7aa5a0]">Entry Type:</span>
-                <p className="mt-0.5">{renderEntryTypeBadge(inspectLine.entry_type)}</p>
-              </div>
-              <div>
-                <span className="text-[#7aa5a0]">Operating Branch:</span>
-                <p className="text-white mt-0.5">{inspectLine.branch_name}</p>
-              </div>
-              <div>
-                <span className="text-[#7aa5a0]">Account Affected:</span>
-                <p className="font-mono text-[#38d4c5] mt-0.5">
-                  {inspectLine.account_code} - {inspectLine.account_name}
-                </p>
-              </div>
-            </div>
-
-            <div className="space-y-1.5">
-              <span className="text-xs text-[#7aa5a0]">Transaction Memo / Narration:</span>
-              <p className="p-3 bg-[#051817] rounded border border-[#164e48]/70 text-sm text-white">
-                {inspectLine.narration || 'No memo provided'}
-              </p>
-            </div>
-
-            {/* Financial Line Impact */}
-            <div className="border border-[#164e48] rounded-lg overflow-hidden">
-              <div className="grid grid-cols-3 bg-[#0a2f2b] p-2.5 text-xs font-semibold text-[#7aa5a0] border-b border-[#164e48]">
-                <span>Debit Amount</span>
-                <span>Credit Amount</span>
-                <span className="text-right">Balance Delta</span>
-              </div>
-              <div className="grid grid-cols-3 p-3 bg-[#061e1c] text-sm font-mono items-center">
-                <span className="text-emerald-400 font-semibold">
-                  {inspectLine.debit > 0 ? `LKR ${formatCurrency(inspectLine.debit)}` : '-'}
-                </span>
-                <span className="text-rose-400 font-semibold">
-                  {inspectLine.credit > 0 ? `LKR ${formatCurrency(inspectLine.credit)}` : '-'}
-                </span>
-                <span className="text-right text-white font-bold">
-                  LKR {formatCurrency(Math.abs(inspectLine.running_balance))}{' '}
-                  <span className="text-xs text-[#7aa5a0]">
-                    {inspectLine.running_balance >= 0 ? 'Dr' : 'Cr'}
+        <div className="fixed inset-0 bg-black/75 backdrop-blur-sm z-50 flex justify-end animate-in fade-in duration-200">
+          <div className="w-full max-w-md bg-[#061e1c] border-l border-[#164e48] h-full shadow-2xl flex flex-col justify-between overflow-y-auto animate-in slide-in-from-right duration-200">
+            <div>
+              <div className="p-5 border-b border-[#164e48] flex items-center justify-between">
+                <div>
+                  <span className="text-[10px] font-bold text-[#38d4c5] uppercase tracking-wider">
+                    General Ledger Audit Inspector
                   </span>
-                </span>
+                  <h3 className="text-base font-black text-white font-mono mt-0.5">
+                    {inspectLine.reference_number}
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setInspectLine(null)}
+                  className="p-1 rounded-lg text-[#8fa89e] hover:text-white hover:bg-[#021110] transition-colors cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="p-5 space-y-4 text-xs">
+                {/* Summary Card */}
+                <div className="p-4 rounded-xl bg-[#021110] border border-[#164e48] flex justify-between items-center">
+                  <div>
+                    <span className="text-[10px] text-[#8fa89e] uppercase font-bold">Transaction Value</span>
+                    <div className="text-xl font-black text-[#38d4c5] mt-0.5">
+                      Rs. {formatCurrency(Math.max(inspectLine.debit, inspectLine.credit))}
+                    </div>
+                  </div>
+                  <div>
+                    {renderEntryTypeBadge(inspectLine.entry_type)}
+                  </div>
+                </div>
+
+                {/* Details Matrix */}
+                <div className="space-y-2.5">
+                  <div className="flex justify-between py-1.5 border-b border-[#164e48]/50">
+                    <span className="text-[#8fa89e]">Entry Date:</span>
+                    <span className="font-bold text-white font-mono">{inspectLine.entry_date}</span>
+                  </div>
+                  <div className="flex justify-between py-1.5 border-b border-[#164e48]/50">
+                    <span className="text-[#8fa89e]">Operating Branch:</span>
+                    <span className="text-white">{inspectLine.branch_name || 'Flagship Store'}</span>
+                  </div>
+                  <div className="flex justify-between py-1.5 border-b border-[#164e48]/50">
+                    <span className="text-[#8fa89e]">Account Code:</span>
+                    <span className="font-mono text-[#38d4c5] font-bold">{inspectLine.account_code}</span>
+                  </div>
+                  <div className="flex justify-between py-1.5 border-b border-[#164e48]/50">
+                    <span className="text-[#8fa89e]">Account Title:</span>
+                    <span className="text-white font-semibold text-right">{inspectLine.account_name}</span>
+                  </div>
+                  <div className="flex justify-between py-1.5 border-b border-[#164e48]/50">
+                    <span className="text-[#8fa89e]">Account Type:</span>
+                    <span className="uppercase text-[#8fa89e] font-semibold">{inspectLine.account_type}</span>
+                  </div>
+                </div>
+
+                {/* Memo */}
+                <div>
+                  <span className="text-[10px] font-bold text-[#8fa89e] uppercase tracking-wider block mb-1">
+                    Narration / Memo
+                  </span>
+                  <div className="p-3 rounded-xl bg-[#021110] border border-[#164e48] text-white text-xs leading-relaxed">
+                    {inspectLine.narration || 'No memo provided'}
+                  </div>
+                </div>
+
+                {/* Double Entry Impact */}
+                <div className="p-3.5 rounded-xl bg-[#021110] border border-[#164e48] space-y-2">
+                  <span className="text-[10px] font-bold text-[#8fa89e] uppercase tracking-wider block">
+                    Double-Entry Movement
+                  </span>
+                  <div className="flex justify-between items-center text-[11px]">
+                    <span className="text-white">Debit Posting</span>
+                    <span className="font-mono text-[#34d399] font-bold">
+                      {inspectLine.debit > 0 ? `+Rs. ${formatCurrency(inspectLine.debit)}` : '—'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between items-center text-[11px]">
+                    <span className="text-white">Credit Posting</span>
+                    <span className="font-mono text-[#fb7185] font-bold">
+                      {inspectLine.credit > 0 ? `-Rs. ${formatCurrency(inspectLine.credit)}` : '—'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between items-center text-[11px] pt-1 border-t border-[#164e48]">
+                    <span className="text-[#8fa89e]">Cumulative Running Balance:</span>
+                    <span className="font-mono text-[#38d4c5] font-black">
+                      Rs. {formatCurrency(Math.abs(inspectLine.running_balance))}{' '}
+                      <span className="text-[10px] text-[#8fa89e]">
+                        {inspectLine.running_balance >= 0 ? 'Dr' : 'Cr'}
+                      </span>
+                    </span>
+                  </div>
+                </div>
               </div>
             </div>
 
-            <div className="flex justify-end gap-3 pt-2">
+            <div className="p-4 bg-[#021110] border-t border-[#164e48] flex items-center justify-between gap-3">
               <button
-                onClick={() => window.print()}
-                className="px-4 py-2 text-xs font-semibold rounded bg-[#0c2e2a] hover:bg-[#12423c] text-[#a0c4c0] border border-[#164e48] transition-colors"
+                type="button"
+                onClick={() => handlePrintVoucher(inspectLine)}
+                className="flex items-center gap-1.5 px-3 py-2 text-xs font-bold rounded-xl bg-[#061e1c] text-[#38d4c5] border border-[#164e48] hover:bg-[#0c302a] transition-all cursor-pointer"
               >
+                <Printer className="w-3.5 h-3.5" />
                 Print Voucher
               </button>
+
               <button
+                type="button"
                 onClick={() => setInspectLine(null)}
-                className="px-4 py-2 text-xs font-semibold rounded bg-[#00b4d8] hover:bg-[#0096c7] text-[#031413] transition-colors"
+                className="px-4 py-2 bg-gradient-to-r from-[#10b981] to-[#059669] text-white text-xs font-bold rounded-xl shadow-md hover:brightness-110 transition-all cursor-pointer"
               >
-                Close
+                Done
               </button>
             </div>
           </div>
         </div>
       )}
+
+      {/* ── PRINTABLE LAYOUT 1: A4 GENERAL LEDGER STATEMENT ───────────────── */}
+      <div id="general-ledger-printable" className="hidden">
+        <div style={{ fontFamily: 'Arial, sans-serif', color: '#000', padding: '10mm', fontSize: '11px' }}>
+          <div style={{ borderBottom: '2px solid #000', paddingBottom: '10px', marginBottom: '15px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
+              <div>
+                <h1 style={{ fontSize: '18px', fontWeight: 'bold', margin: 0 }}>BABY BLOOM (PVT) LTD</h1>
+                <p style={{ margin: '2px 0', fontSize: '11px', color: '#333' }}>
+                  No. 142, Galle Road, Colombo 03, Sri Lanka | Finance & Accounting Division
+                </p>
+                <p style={{ margin: '2px 0', fontSize: '11px', color: '#555' }}>
+                  Branch: Main Flagship Store - Colombo 03
+                </p>
+              </div>
+              <div style={{ textAlign: 'right' }}>
+                <h2 style={{ fontSize: '16px', fontWeight: 'bold', margin: 0 }}>OFFICIAL GENERAL LEDGER</h2>
+                <div style={{ fontSize: '11px', marginTop: '2px' }}>
+                  Period: <strong>{dateFrom}</strong> to <strong>{dateTo}</strong>
+                </div>
+                <div style={{ fontSize: '10px', color: '#666', marginTop: '2px' }}>
+                  Generated on {new Date().toLocaleString()}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div style={{ background: '#f5f5f5', padding: '10px', border: '1px solid #ddd', marginBottom: '15px', display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '10px' }}>
+            <div>
+              <div style={{ fontSize: '10px', color: '#666', textTransform: 'uppercase' }}>Account Code & Name</div>
+              <div style={{ fontSize: '13px', fontWeight: 'bold' }}>{glReport?.account_code} - {glReport?.account_name}</div>
+            </div>
+            <div>
+              <div style={{ fontSize: '10px', color: '#666', textTransform: 'uppercase' }}>Opening Balance</div>
+              <div style={{ fontSize: '13px', fontWeight: 'bold' }}>
+                Rs. {formatCurrency(Math.abs(glReport?.opening_balance || 0))} {(glReport?.opening_balance || 0) >= 0 ? 'Dr' : 'Cr'}
+              </div>
+            </div>
+            <div>
+              <div style={{ fontSize: '10px', color: '#666', textTransform: 'uppercase' }}>Closing Balance</div>
+              <div style={{ fontSize: '13px', fontWeight: 'bold' }}>
+                Rs. {formatCurrency(Math.abs(glReport?.closing_balance || 0))} {(glReport?.closing_balance || 0) >= 0 ? 'Dr' : 'Cr'}
+              </div>
+            </div>
+          </div>
+
+          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '10px' }}>
+            <thead>
+              <tr style={{ background: '#eee', borderTop: '1px solid #000', borderBottom: '1px solid #000' }}>
+                <th style={{ padding: '6px', textAlign: 'left' }}>Date</th>
+                <th style={{ padding: '6px', textAlign: 'left' }}>Ref #</th>
+                <th style={{ padding: '6px', textAlign: 'left' }}>Type</th>
+                <th style={{ padding: '6px', textAlign: 'left' }}>Account</th>
+                <th style={{ padding: '6px', textAlign: 'left' }}>Narration / Memo</th>
+                <th style={{ padding: '6px', textAlign: 'right' }}>Debit (LKR)</th>
+                <th style={{ padding: '6px', textAlign: 'right' }}>Credit (LKR)</th>
+                <th style={{ padding: '6px', textAlign: 'right' }}>Running Balance</th>
+              </tr>
+            </thead>
+            <tbody>
+              {lines.map((l) => (
+                <tr key={l.id} style={{ borderBottom: '1px solid #ddd' }}>
+                  <td style={{ padding: '5px 6px', fontFamily: 'monospace' }}>{l.entry_date}</td>
+                  <td style={{ padding: '5px 6px', fontFamily: 'monospace', fontWeight: 'bold' }}>{l.reference_number}</td>
+                  <td style={{ padding: '5px 6px', textTransform: 'uppercase', fontSize: '9px' }}>{l.entry_type}</td>
+                  <td style={{ padding: '5px 6px' }}>{l.account_code}</td>
+                  <td style={{ padding: '5px 6px' }}>{l.narration}</td>
+                  <td style={{ padding: '5px 6px', textAlign: 'right', fontWeight: 'bold' }}>
+                    {l.debit > 0 ? formatCurrency(l.debit) : '—'}
+                  </td>
+                  <td style={{ padding: '5px 6px', textAlign: 'right', fontWeight: 'bold' }}>
+                    {l.credit > 0 ? formatCurrency(l.credit) : '—'}
+                  </td>
+                  <td style={{ padding: '5px 6px', textAlign: 'right', fontWeight: 'bold', fontFamily: 'monospace' }}>
+                    {formatCurrency(Math.abs(l.running_balance))} {l.running_balance >= 0 ? 'Dr' : 'Cr'}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+            <tfoot>
+              <tr style={{ borderTop: '2px solid #000', borderBottom: '2px solid #000', background: '#fafafa', fontWeight: 'bold' }}>
+                <td colSpan={5} style={{ padding: '8px', textAlign: 'right' }}>TOTAL PERIOD POSTINGS:</td>
+                <td style={{ padding: '8px', textAlign: 'right' }}>Rs. {formatCurrency(glReport?.total_debit || 0)}</td>
+                <td style={{ padding: '8px', textAlign: 'right' }}>Rs. {formatCurrency(glReport?.total_credit || 0)}</td>
+                <td style={{ padding: '8px', textAlign: 'right' }}>
+                  Rs. {formatCurrency(Math.abs(glReport?.closing_balance || 0))} {(glReport?.closing_balance || 0) >= 0 ? 'Dr' : 'Cr'}
+                </td>
+              </tr>
+            </tfoot>
+          </table>
+        </div>
+      </div>
+
+      {/* ── PRINTABLE LAYOUT 2: INDIVIDUAL JOURNAL VOUCHER ────────────────── */}
+      <div id="gl-journal-voucher-printable" className="hidden">
+        {voucherToPrint && (
+          <div style={{ fontFamily: 'Arial, sans-serif', color: '#000', padding: '10mm', fontSize: '12px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', borderBottom: '2px solid #000', paddingBottom: '10px' }}>
+              <div>
+                <h1 style={{ fontSize: '18px', fontWeight: 'bold', margin: 0 }}>BABY BLOOM (PVT) LTD</h1>
+                <p style={{ margin: '2px 0', fontSize: '11px', color: '#333' }}>
+                  No. 142, Galle Road, Colombo 03, Sri Lanka | General Ledger Double-Entry Engine
+                </p>
+              </div>
+              <div style={{ textAlign: 'right' }}>
+                <h2 style={{ fontSize: '16px', fontWeight: 'bold', margin: 0 }}>JOURNAL AUDIT VOUCHER</h2>
+                <div style={{ fontSize: '13px', fontWeight: 'bold', fontFamily: 'monospace', marginTop: '4px' }}>
+                  {voucherToPrint.reference_number}
+                </div>
+                <div style={{ fontSize: '11px', color: '#555', marginTop: '2px' }}>
+                  Date: {voucherToPrint.entry_date}
+                </div>
+              </div>
+            </div>
+
+            <div style={{ marginTop: '20px', padding: '10px', background: '#f9f9f9', border: '1px solid #ddd' }}>
+              <div><strong>Account:</strong> {voucherToPrint.account_code} - {voucherToPrint.account_name} ({voucherToPrint.account_type.toUpperCase()})</div>
+              <div style={{ marginTop: '5px' }}><strong>Branch:</strong> {voucherToPrint.branch_name || 'Flagship Store'}</div>
+              <div style={{ marginTop: '5px' }}><strong>Narration:</strong> {voucherToPrint.narration}</div>
+            </div>
+
+            <table style={{ width: '100%', marginTop: '20px', borderCollapse: 'collapse' }}>
+              <thead>
+                <tr style={{ background: '#f0f0f0', borderTop: '1px solid #000', borderBottom: '1px solid #000' }}>
+                  <th style={{ textAlign: 'left', padding: '8px' }}>Posting Description</th>
+                  <th style={{ textAlign: 'right', padding: '8px' }}>Debit (LKR)</th>
+                  <th style={{ textAlign: 'right', padding: '8px' }}>Credit (LKR)</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr style={{ borderBottom: '1px solid #eee' }}>
+                  <td style={{ padding: '10px 8px' }}>{voucherToPrint.narration}</td>
+                  <td style={{ padding: '10px 8px', textAlign: 'right', fontWeight: 'bold' }}>
+                    {voucherToPrint.debit > 0 ? formatCurrency(voucherToPrint.debit) : '—'}
+                  </td>
+                  <td style={{ padding: '10px 8px', textAlign: 'right', fontWeight: 'bold' }}>
+                    {voucherToPrint.credit > 0 ? formatCurrency(voucherToPrint.credit) : '—'}
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '20px', marginTop: '60px', textAlign: 'center' }}>
+              <div>
+                <div style={{ borderTop: '1px dashed #000', paddingTop: '6px', fontSize: '11px', fontWeight: 'bold' }}>
+                  Prepared By
+                </div>
+                <div style={{ fontSize: '10px', color: '#555', marginTop: '2px' }}>Accounts Executive</div>
+              </div>
+              <div>
+                <div style={{ borderTop: '1px dashed #000', paddingTop: '6px', fontSize: '11px', fontWeight: 'bold' }}>
+                  Checked & Verified
+                </div>
+                <div style={{ fontSize: '10px', color: '#555', marginTop: '2px' }}>Senior Accountant</div>
+              </div>
+              <div>
+                <div style={{ borderTop: '1px dashed #000', paddingTop: '6px', fontSize: '11px', fontWeight: 'bold' }}>
+                  Approved By
+                </div>
+                <div style={{ fontSize: '10px', color: '#555', marginTop: '2px' }}>Financial Controller</div>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+      {/* ── PRINTABLE LAYOUT 3: TRIAL BALANCE / ACCOUNTS SUMMARY REPORT ───── */}
+      <div id="gl-account-summary-printable" className="hidden">
+        <div style={{ fontFamily: 'Arial, sans-serif', color: '#000', padding: '10mm', fontSize: '11px' }}>
+          <div style={{ borderBottom: '2px solid #000', paddingBottom: '10px', marginBottom: '15px' }}>
+            <h1 style={{ fontSize: '18px', fontWeight: 'bold', margin: 0 }}>BABY BLOOM (PVT) LTD</h1>
+            <h2 style={{ fontSize: '14px', margin: '4px 0 0 0', textTransform: 'uppercase' }}>
+              Official Trial Balance & Chart of Accounts Summary
+            </h2>
+            <div style={{ fontSize: '10px', color: '#555', marginTop: '2px' }}>
+              Period: {dateFrom} to {dateTo} &bull; Generated {new Date().toLocaleString()}
+            </div>
+          </div>
+
+          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '10px' }}>
+            <thead>
+              <tr style={{ background: '#f0f0f0', borderTop: '1px solid #000', borderBottom: '1px solid #000' }}>
+                <th style={{ padding: '6px', textAlign: 'left' }}>Code</th>
+                <th style={{ padding: '6px', textAlign: 'left' }}>Account Title</th>
+                <th style={{ padding: '6px', textAlign: 'left' }}>Type</th>
+                <th style={{ padding: '6px', textAlign: 'right' }}>Opening (LKR)</th>
+                <th style={{ padding: '6px', textAlign: 'right' }}>Period Debits</th>
+                <th style={{ padding: '6px', textAlign: 'right' }}>Period Credits</th>
+                <th style={{ padding: '6px', textAlign: 'right' }}>Net Movement</th>
+                <th style={{ padding: '6px', textAlign: 'right' }}>Closing Balance</th>
+              </tr>
+            </thead>
+            <tbody>
+              {accountSummaries.map((acc) => (
+                <tr key={acc.id} style={{ borderBottom: '1px solid #ddd' }}>
+                  <td style={{ padding: '5px 6px', fontFamily: 'monospace', fontWeight: 'bold' }}>{acc.account_code}</td>
+                  <td style={{ padding: '5px 6px' }}>{acc.account_name}</td>
+                  <td style={{ padding: '5px 6px', textTransform: 'uppercase', fontSize: '9px' }}>{acc.account_type}</td>
+                  <td style={{ padding: '5px 6px', textAlign: 'right' }}>{formatCurrency(acc.opening_balance)}</td>
+                  <td style={{ padding: '5px 6px', textAlign: 'right', fontWeight: 'bold' }}>
+                    {acc.total_debit > 0 ? formatCurrency(acc.total_debit) : '—'}
+                  </td>
+                  <td style={{ padding: '5px 6px', textAlign: 'right', fontWeight: 'bold' }}>
+                    {acc.total_credit > 0 ? formatCurrency(acc.total_credit) : '—'}
+                  </td>
+                  <td style={{ padding: '5px 6px', textAlign: 'right' }}>{formatCurrency(acc.net_movement)}</td>
+                  <td style={{ padding: '5px 6px', textAlign: 'right', fontWeight: 'bold', fontFamily: 'monospace' }}>
+                    {formatCurrency(Math.abs(acc.closing_balance))} {acc.closing_balance >= 0 ? 'Dr' : 'Cr'}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+            <tfoot>
+              <tr style={{ borderTop: '2px solid #000', borderBottom: '2px solid #000', background: '#fafafa', fontWeight: 'bold' }}>
+                <td colSpan={4} style={{ padding: '8px', textAlign: 'right' }}>CONSOLIDATED MOVEMENT TOTALS:</td>
+                <td style={{ padding: '8px', textAlign: 'right' }}>
+                  Rs. {formatCurrency(accountSummaries.reduce((s, a) => s + a.total_debit, 0))}
+                </td>
+                <td style={{ padding: '8px', textAlign: 'right' }}>
+                  Rs. {formatCurrency(accountSummaries.reduce((s, a) => s + a.total_credit, 0))}
+                </td>
+                <td style={{ padding: '8px', textAlign: 'right' }}>
+                  Rs. {formatCurrency(accountSummaries.reduce((s, a) => s + a.net_movement, 0))}
+                </td>
+                <td></td>
+              </tr>
+            </tfoot>
+          </table>
+        </div>
+      </div>
     </div>
   )
 }

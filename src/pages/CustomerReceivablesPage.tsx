@@ -16,6 +16,17 @@ import {
   Clock,
   Eye,
   Check,
+  Users,
+  FileSpreadsheet,
+  CreditCard,
+  Landmark,
+  Wallet,
+  BookOpenCheck,
+  Coins,
+  Download,
+  AlertCircle,
+  FileText,
+  Layers,
 } from 'lucide-react'
 import {
   fetchCustomerReceivablesSummary,
@@ -33,6 +44,31 @@ import { useAuthStore } from '../stores/authStore'
 import { permissions } from '../config/permissions'
 import { logSystemAction } from '../services/auditService'
 import type { CustomerReceipt } from '../types/finance'
+
+// Convert numbers to Sri Lankan English words for official receipt voucher
+function numberToWords(num: number): string {
+  if (!num || num === 0) return 'Zero Rupees Only'
+  const a = [
+    '', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten',
+    'Eleven', 'Twelve', 'Thirteen', 'Fourteen', 'Fifteen', 'Sixteen', 'Seventeen', 'Eighteen', 'Nineteen'
+  ]
+  const b = ['', '', 'Twenty', 'Thirty', 'Forty', 'Fifty', 'Sixty', 'Seventy', 'Eighty', 'Ninety']
+
+  const inWords = (n: number): string => {
+    if (n < 20) return a[n] || ''
+    if (n < 100) return (b[Math.floor(n / 10)] || '') + (n % 10 !== 0 ? ' ' + (a[n % 10] || '') : '')
+    if (n < 1000) return (a[Math.floor(n / 100)] || '') + ' Hundred' + (n % 100 !== 0 ? ' and ' + inWords(n % 100) : '')
+    if (n < 100000) return inWords(Math.floor(n / 1000)) + ' Thousand' + (n % 1000 !== 0 ? ' ' + inWords(n % 1000) : '')
+    if (n < 10000000) return inWords(Math.floor(n / 100000)) + ' Lakh' + (n % 100000 !== 0 ? ' ' + inWords(n % 100000) : '')
+    return inWords(Math.floor(n / 10000000)) + ' Crore' + (n % 10000000 !== 0 ? ' ' + inWords(n % 10000000) : '')
+  }
+
+  const integerPart = Math.floor(num)
+  const cents = Math.round((num - integerPart) * 100)
+  const rupeesStr = inWords(integerPart) + ' Rupees'
+  const centsStr = cents > 0 ? ` and ${cents}/100 Cents` : ''
+  return `${rupeesStr}${centsStr} Only`
+}
 
 export function CustomerReceivablesPage() {
   const queryClient = useQueryClient()
@@ -97,6 +133,8 @@ export function CustomerReceivablesPage() {
   } = useQuery({
     queryKey: ['customer-receivables'],
     queryFn: fetchCustomerReceivablesSummary,
+    staleTime: 0,
+    refetchOnMount: 'always',
   })
 
   // Recent Receipts
@@ -104,6 +142,8 @@ export function CustomerReceivablesPage() {
     queryKey: ['customer-receipts'],
     queryFn: () => fetchCustomerReceipts(50),
     enabled: activeTab === 'receipts',
+    staleTime: 0,
+    refetchOnMount: 'always',
   })
 
   // Unpaid Invoices for Selected Customer
@@ -111,6 +151,8 @@ export function CustomerReceivablesPage() {
     queryKey: ['unpaid-invoices', selectedCustomerId],
     queryFn: () => (selectedCustomerId ? fetchUnpaidCustomerInvoices(selectedCustomerId) : []),
     enabled: !!selectedCustomerId && isReceiptModalOpen,
+    staleTime: 0,
+    refetchOnMount: 'always',
   })
 
   // Selected customer object in modal
@@ -142,8 +184,19 @@ export function CustomerReceivablesPage() {
     onSuccess: (res) => {
       queryClient.invalidateQueries({ queryKey: ['customer-receivables'] })
       queryClient.invalidateQueries({ queryKey: ['customer-receipts'] })
+      queryClient.invalidateQueries({ queryKey: ['unpaid-invoices'] })
       queryClient.invalidateQueries({ queryKey: ['customer-balances-list'] })
       queryClient.invalidateQueries({ queryKey: ['customer-statement-ledger'] })
+      queryClient.invalidateQueries({ queryKey: ['general-ledger-report'] })
+      queryClient.invalidateQueries({ queryKey: ['gl-summary-by-account'] })
+      queryClient.invalidateQueries({ queryKey: ['chart-of-accounts'] })
+      queryClient.invalidateQueries({ queryKey: ['coa-accounts'] })
+      queryClient.invalidateQueries({ queryKey: ['report-trial-balance'] })
+      queryClient.invalidateQueries({ queryKey: ['cash-bank-ledger'] })
+      queryClient.invalidateQueries({ queryKey: ['day-book-balance-report'] })
+      queryClient.invalidateQueries({ queryKey: ['cheques'] })
+      queryClient.invalidateQueries({ queryKey: ['audit-trail'] })
+      queryClient.invalidateQueries({ queryKey: ['dashboard-summary'] })
       void logSystemAction({
         branchId: branchId || activeBranchId,
         eventType: 'other',
@@ -205,6 +258,10 @@ export function CustomerReceivablesPage() {
     [receivables]
   )
   const totalCustomersWithBalance = receivables?.length ?? 0
+  const totalCreditLimit = useMemo(
+    () => receivables?.reduce((acc, c) => acc + Number(c.credit_limit || 0), 0) ?? 0,
+    [receivables]
+  )
   const totalReceiptsAmount = useMemo(
     () => receipts?.reduce((acc, r) => acc + Number(r.amount || 0), 0) ?? 0,
     [receipts]
@@ -258,707 +315,882 @@ export function CustomerReceivablesPage() {
   )
   const unallocatedAmount = Math.max(0, receiptAmount - allocatedTotal)
 
+  // Export to CSV handlers
+  const handleExportReceivablesCsv = () => {
+    if (!filteredReceivables || filteredReceivables.length === 0) {
+      showToast('No customer receivables to export', 'error')
+      return
+    }
+    const headers = ['Customer Name', 'Customer Code', 'Phone', 'Email', 'Credit Limit', 'Total Outstanding', 'Overdue Amount', 'Last Transaction']
+    const rows = filteredReceivables.map((c) => [
+      `"${c.customer_name.replace(/"/g, '""')}"`,
+      `"${c.customer_code}"`,
+      `"${c.phone || ''}"`,
+      `"${c.email || ''}"`,
+      c.credit_limit || 0,
+      c.total_outstanding || 0,
+      c.overdue_amount || 0,
+      c.last_transaction_date || '',
+    ])
+    const csv = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n')
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `Customer_Receivables_${new Date().toISOString().slice(0, 10)}.csv`
+    a.click()
+    URL.revokeObjectURL(url)
+    showToast('Customer receivables exported to CSV')
+  }
+
+  const handleExportReceiptsCsv = () => {
+    if (!filteredReceipts || filteredReceipts.length === 0) {
+      showToast('No payment receipts to export', 'error')
+      return
+    }
+    const headers = ['Receipt #', 'Date', 'Customer Name', 'Customer Code', 'Tender Method', 'Amount (LKR)', 'Status', 'Allocations / Ref']
+    const rows = filteredReceipts.map((r) => [
+      `"${r.receipt_number}"`,
+      r.receipt_date,
+      `"${(r.customer?.name || '').replace(/"/g, '""')}"`,
+      `"${r.customer?.customer_code || ''}"`,
+      r.payment_method,
+      r.amount || 0,
+      r.status,
+      `"${(r.card_reference || r.notes || '').replace(/"/g, '""')}"`,
+    ])
+    const csv = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n')
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `Customer_Receipts_${new Date().toISOString().slice(0, 10)}.csv`
+    a.click()
+    URL.revokeObjectURL(url)
+    showToast('Payment receipts exported to CSV')
+  }
+
   return (
     <div
-      className="min-h-screen text-slate-100 p-4 md:p-6 lg:p-8"
+      className="min-h-screen text-[#e2f1ef] p-6 space-y-6"
       style={{
         background: 'radial-gradient(circle at 50% 20%, #0e3b37 0%, #082321 55%, #031413 100%)',
       }}
     >
-      {/* Toast Alert */}
+      {/* ── TOAST NOTIFICATION ──────────────────────────────────────────────── */}
       {toastMessage && (
         <div
-          className={`fixed bottom-6 right-6 z-50 px-4 py-3 rounded-xl border shadow-2xl flex items-center gap-3 backdrop-blur-md transition-all duration-300 ${
+          className={`fixed top-4 right-4 z-50 px-4 py-3 rounded-xl border shadow-xl flex items-center gap-3 transition-all duration-300 no-print ${
             toastMessage.type === 'error'
-              ? 'bg-rose-950/90 border-rose-500/50 text-rose-200'
+              ? 'bg-[#1e0a0f] border-[#5e1624] text-[#f43f5e]'
               : toastMessage.type === 'info'
-              ? 'bg-cyan-950/90 border-cyan-500/50 text-cyan-200'
-              : 'bg-emerald-950/90 border-emerald-500/50 text-emerald-200'
+              ? 'bg-[#042028] border-[#0c4a6e] text-[#38bdf8]'
+              : 'bg-[#062320] border-[#164e48] text-[#38d4c5]'
           }`}
         >
           {toastMessage.type === 'error' ? (
-            <AlertTriangle className="w-5 h-5 text-rose-400" />
+            <AlertCircle className="w-5 h-5 shrink-0" />
           ) : (
-            <CheckCircle2 className="w-5 h-5 text-emerald-400" />
+            <CheckCircle2 className="w-5 h-5 shrink-0" />
           )}
           <span className="text-sm font-medium">{toastMessage.text}</span>
-          <button onClick={() => setToastMessage(null)} className="text-slate-400 hover:text-white">
+          <button onClick={() => setToastMessage(null)} className="text-[#8fa89e] hover:text-white ml-2">
             <X className="w-4 h-4" />
           </button>
         </div>
       )}
 
-      <div className="max-w-7xl mx-auto space-y-6">
-        {/* ── Main Header ─────────────────────────────────────────────────── */}
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-teal-900/40 pb-5">
-          <div className="flex items-center gap-3">
-            <div className="p-3 bg-gradient-to-br from-teal-500/20 to-emerald-500/20 border border-teal-500/30 rounded-2xl shadow-lg shadow-teal-950/30">
-              <DollarSign className="w-8 h-8 text-teal-300" />
-            </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <h1 className="text-2xl font-bold tracking-tight text-white">
-                  Customer Receivables &amp; Payment Receipts
-                </h1>
-                <span className="px-2.5 py-0.5 text-xs font-semibold rounded-full bg-teal-500/20 border border-teal-500/40 text-teal-300">
-                  Accounts Receivable Subledger
-                </span>
-              </div>
-              <p className="text-sm text-teal-200/70 mt-0.5">
-                Dynamic debtor tracking, multi-tender payment receipts, automatic open invoice settlements, and official payment vouchers.
-              </p>
-            </div>
-          </div>
+      {/* ── SUB-NAVIGATION BAR ─────────────────────────────────────────────── */}
+      <div className="bg-[#031413]/85 backdrop-blur-md border border-[#164e48] rounded-2xl px-5 py-3 shadow-lg flex flex-wrap items-center justify-between gap-3 no-print">
+        <div className="flex items-center gap-2 overflow-x-auto py-1 scrollbar-none">
+          <Link
+            to="/finance/receivables"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all bg-[#0d332e] text-[#38d4c5] border border-[#1b5e56] shadow-sm"
+          >
+            <DollarSign className="w-3.5 h-3.5 text-[#38d4c5]" />
+            Receivables &amp; Receipts
+          </Link>
 
-          {/* Quick Sub-navigation Bar */}
-          <div className="flex items-center gap-2 flex-wrap">
-            <div className="px-3 py-1.5 rounded-lg text-xs font-semibold text-white bg-teal-800/60 border border-teal-500/40 shadow-sm">
-              Receivables
+          <Link
+            to="/customers/balances"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#072421] transition-all"
+          >
+            <Users className="w-3.5 h-3.5 text-[#34d399]" />
+            Customer Balances
+          </Link>
+
+          <Link
+            to="/customers/statement"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#072421] transition-all"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5 text-[#38bdf8]" />
+            Customer Statement
+          </Link>
+
+          <Link
+            to="/banking/cheques"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#072421] transition-all"
+          >
+            <CreditCard className="w-3.5 h-3.5 text-[#fbbf24]" />
+            Cheques &amp; Bank Cards
+          </Link>
+
+          <Link
+            to="/finance/bank-book"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#072421] transition-all"
+          >
+            <Building2 className="w-3.5 h-3.5 text-[#38bdf8]" />
+            Bank Book (GL)
+          </Link>
+
+          <Link
+            to="/finance/cash-book"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#072421] transition-all"
+          >
+            <Wallet className="w-3.5 h-3.5 text-[#5ec99a]" />
+            Cash Book (GL)
+          </Link>
+
+          <Link
+            to="/finance/general-ledger"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#072421] transition-all"
+          >
+            <BookOpenCheck className="w-3.5 h-3.5 text-[#5ec99a]" />
+            General Ledger
+          </Link>
+
+          <Link
+            to="/finance/journals"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#072421] transition-all"
+          >
+            <Receipt className="w-3.5 h-3.5 text-[#818cf8]" />
+            Journal Entries
+          </Link>
+
+          <Link
+            to="/finance/petty-cash"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#072421] transition-all"
+          >
+            <Coins className="w-3.5 h-3.5 text-[#a78bfa]" />
+            Petty Cash &amp; Imprest
+          </Link>
+
+          <Link
+            to="/suppliers/balances"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#072421] transition-all"
+          >
+            <Building2 className="w-3.5 h-3.5 text-[#fbbf24]" />
+            Supplier Payables (AP)
+          </Link>
+        </div>
+
+        {/* Right side quick balance pill */}
+        <div className="flex items-center gap-2 text-[11px] font-mono">
+          <span className="px-2.5 py-1 rounded-xl bg-[#082824] border border-[#164e48] text-amber-300 font-bold">
+            Net Receivable: {formatLkr(totalReceivables)}
+          </span>
+          <span className="px-2.5 py-1 rounded-xl bg-[#1e0a0f] border border-[#5e1624] text-[#fb7185] font-bold">
+            Overdue: {formatLkr(totalOverdue)}
+          </span>
+        </div>
+      </div>
+
+      {/* ── PAGE HEADER ────────────────────────────────────────────────────── */}
+      <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4 border-b border-[#164e48] pb-6 no-print">
+        <div className="flex items-center gap-3">
+          <div className="p-3 bg-[#0a2f2b] border border-[#164e48] rounded-xl text-[#38d4c5] shadow-inner">
+            <DollarSign className="w-8 h-8" />
+          </div>
+          <div>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <h1 className="text-2xl font-bold tracking-tight text-white">
+                Customer Receivables &amp; Payment Receipts
+              </h1>
+              <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[#113e3a] text-[#38d4c5] border border-[#164e48]">
+                Accounts Receivable Subledger
+              </span>
             </div>
-            <Link
-              to="/customers/balances"
-              className="px-3 py-1.5 rounded-lg text-xs font-medium text-teal-300 bg-teal-950/40 border border-teal-800/40 hover:bg-teal-900/50 hover:text-white transition"
-            >
-              Customer Balances
-            </Link>
-            <Link
-              to="/customers/statement"
-              className="px-3 py-1.5 rounded-lg text-xs font-medium text-teal-300 bg-teal-950/40 border border-teal-800/40 hover:bg-teal-900/50 hover:text-white transition"
-            >
-              Customer Statement
-            </Link>
-            <Link
-              to="/sales/invoices"
-              className="px-3 py-1.5 rounded-lg text-xs font-medium text-teal-300 bg-teal-950/40 border border-teal-800/40 hover:bg-teal-900/50 hover:text-white transition"
-            >
-              Sales Invoices
-            </Link>
-            <Link
-              to="/suppliers/balances"
-              className="px-3 py-1.5 rounded-lg text-xs font-medium text-teal-300 bg-teal-950/40 border border-teal-800/40 hover:bg-teal-900/50 hover:text-white transition"
-            >
-              Supplier Balances
-            </Link>
+            <p className="text-sm text-[#7aa5a0] mt-0.5">
+              Dynamic debtor tracking, multi-tender payment receipts, automatic open invoice settlements, and official payment vouchers
+            </p>
           </div>
         </div>
 
-        {/* ── KPI Cards ────────────────────────────────────────────────────── */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          {/* Card 1: Total Receivables */}
-          <div className="bg-gradient-to-br from-[#123834]/60 to-[#0a2321]/80 border border-teal-800/40 rounded-2xl p-4 shadow-xl backdrop-blur-md">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-teal-300/80 uppercase tracking-wider">
-                Total Receivables
-              </span>
-              <div className="p-2 bg-teal-500/10 rounded-xl border border-teal-500/20 text-teal-400">
-                <DollarSign className="w-4 h-4" />
-              </div>
+        {/* Global Actions */}
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => {
+              refetch()
+              queryClient.invalidateQueries({ queryKey: ['customer-receipts'] })
+              showToast('Receivables & Receipts data refreshed', 'info')
+            }}
+            disabled={isRefetching}
+            className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-xl bg-[#0c2e2a] hover:bg-[#12423c] border border-[#164e48] text-[#a0c4c0] hover:text-white transition-all cursor-pointer"
+            title="Refresh Data"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 text-[#38d4c5] ${isRefetching ? 'animate-spin' : ''}`} />
+            Refresh
+          </button>
+
+          <button
+            type="button"
+            onClick={activeTab === 'receivables' ? handleExportReceivablesCsv : handleExportReceiptsCsv}
+            className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-xl bg-[#0c2e2a] hover:bg-[#12423c] border border-[#164e48] text-[#a0c4c0] hover:text-[#38d4c5] transition-all cursor-pointer"
+            title="Export to CSV"
+          >
+            <Download className="w-3.5 h-3.5 text-[#38d4c5]" />
+            {activeTab === 'receivables' ? 'Export Debtors CSV' : 'Export Receipts CSV'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => window.print()}
+            className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-xl bg-[#0c2e2a] hover:bg-[#12423c] border border-[#164e48] text-[#a0c4c0] hover:text-white transition-all cursor-pointer"
+            title="Print Document"
+          >
+            <Printer className="w-3.5 h-3.5 text-[#38d4c5]" />
+            {activeTab === 'receivables' ? 'Print Debtors Schedule' : 'Print Receipts Log'}
+          </button>
+
+          {canReceivePayment && (
+            <button
+              type="button"
+              onClick={() => handleOpenReceivePayment()}
+              className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#00b4d8] hover:bg-[#0096c7] text-[#031413] rounded-xl text-xs font-bold shadow-lg shadow-[#00b4d8]/20 transition-all cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              Receive Customer Payment
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* ── 5 EXECUTIVE KPI METRIC CARDS ─────────────────────────────────── */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5 no-print">
+        {/* 1. Net Receivables */}
+        <div className="bg-[#061e1c]/85 border border-[#164e48] rounded-2xl p-4 shadow-lg flex flex-col justify-between relative overflow-hidden backdrop-blur-md">
+          <div className="flex items-center justify-between">
+            <span className="text-[10px] font-bold text-[#8fa89e] uppercase tracking-wider">Net Receivables</span>
+            <div className="p-2 rounded-xl bg-[#021110] border border-[#164e48] text-[#38d4c5]">
+              <DollarSign className="w-4 h-4" />
             </div>
-            <div className="text-2xl font-black text-white mt-2">
+          </div>
+          <div className="mt-2">
+            <div className="text-2xl font-black text-amber-300 font-mono tracking-tight">
               {loadingReceivables ? '...' : formatLkr(totalReceivables)}
             </div>
-            <div className="text-xs text-teal-300/60 mt-1">
-              Dynamic total from customer sales ledger
+            <div className="text-[11px] text-[#8fa89e] mt-1">
+              Live customer sales ledger balance
             </div>
           </div>
+          <div className="absolute -bottom-8 -right-8 w-24 h-24 bg-[#38d4c5]/5 rounded-full blur-xl pointer-events-none" />
+        </div>
 
-          {/* Card 2: Overdue Receivables */}
-          <div className="bg-gradient-to-br from-[#123834]/60 to-[#0a2321]/80 border border-teal-800/40 rounded-2xl p-4 shadow-xl backdrop-blur-md">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-rose-300/80 uppercase tracking-wider">
-                Overdue Receivables
-              </span>
-              <div className="p-2 bg-rose-500/10 rounded-xl border border-rose-500/20 text-rose-400">
-                <Clock className="w-4 h-4" />
-              </div>
+        {/* 2. Overdue Exposure */}
+        <div className="bg-[#061e1c]/85 border border-[#164e48] rounded-2xl p-4 shadow-lg flex flex-col justify-between relative overflow-hidden backdrop-blur-md">
+          <div className="flex items-center justify-between">
+            <span className="text-[10px] font-bold text-[#fb7185] uppercase tracking-wider">Overdue Balance</span>
+            <div className="p-2 rounded-xl bg-[#1e0a0f] border border-[#5e1624] text-[#fb7185]">
+              <Clock className="w-4 h-4" />
             </div>
-            <div className="text-2xl font-black text-rose-300 mt-2">
+          </div>
+          <div className="mt-2">
+            <div className="text-2xl font-black text-[#fb7185] font-mono tracking-tight">
               {loadingReceivables ? '...' : formatLkr(totalOverdue)}
             </div>
-            <div className="text-xs text-rose-300/70 mt-1 flex items-center gap-1">
+            <div className="text-[11px] text-[#fb7185]/80 mt-1 flex items-center gap-1">
               <AlertTriangle className="w-3.5 h-3.5" />
-              Exceeding invoice credit terms
+              Past agreed credit terms
             </div>
           </div>
+          <div className="absolute -bottom-8 -right-8 w-24 h-24 bg-[#fb7185]/5 rounded-full blur-xl pointer-events-none" />
+        </div>
 
-          {/* Card 3: Active Debtors */}
-          <div className="bg-gradient-to-br from-[#123834]/60 to-[#0a2321]/80 border border-teal-800/40 rounded-2xl p-4 shadow-xl backdrop-blur-md">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-emerald-300/80 uppercase tracking-wider">
-                Active Debtors
-              </span>
-              <div className="p-2 bg-emerald-500/10 rounded-xl border border-emerald-500/20 text-emerald-400">
-                <Building2 className="w-4 h-4" />
-              </div>
+        {/* 3. Active Debtors */}
+        <div className="bg-[#061e1c]/85 border border-[#164e48] rounded-2xl p-4 shadow-lg flex flex-col justify-between relative overflow-hidden backdrop-blur-md">
+          <div className="flex items-center justify-between">
+            <span className="text-[10px] font-bold text-[#8fa89e] uppercase tracking-wider">Active Debtors</span>
+            <div className="p-2 rounded-xl bg-[#021110] border border-[#164e48] text-[#34d399]">
+              <Users className="w-4 h-4" />
             </div>
-            <div className="text-2xl font-black text-white mt-2">
+          </div>
+          <div className="mt-2">
+            <div className="text-2xl font-black text-white font-mono tracking-tight">
               {loadingReceivables ? '...' : totalCustomersWithBalance}
             </div>
-            <div className="text-xs text-emerald-300/60 mt-1">
-              Customers with outstanding balance
+            <div className="text-[11px] text-[#8fa89e] mt-1">
+              Accounts with open debit balance
             </div>
           </div>
+          <div className="absolute -bottom-8 -right-8 w-24 h-24 bg-[#34d399]/5 rounded-full blur-xl pointer-events-none" />
+        </div>
 
-          {/* Card 4: Recent Receipts Recorded */}
-          <div className="bg-gradient-to-br from-[#123834]/60 to-[#0a2321]/80 border border-teal-800/40 rounded-2xl p-4 shadow-xl backdrop-blur-md">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-cyan-300/80 uppercase tracking-wider">
-                Recent Receipts (LKR)
-              </span>
-              <div className="p-2 bg-cyan-500/10 rounded-xl border border-cyan-500/20 text-cyan-400">
-                <Receipt className="w-4 h-4" />
-              </div>
+        {/* 4. Total Credit Limit Extended */}
+        <div className="bg-[#061e1c]/85 border border-[#164e48] rounded-2xl p-4 shadow-lg flex flex-col justify-between relative overflow-hidden backdrop-blur-md">
+          <div className="flex items-center justify-between">
+            <span className="text-[10px] font-bold text-[#8fa89e] uppercase tracking-wider">Credit Ceiling</span>
+            <div className="p-2 rounded-xl bg-[#021110] border border-[#164e48] text-[#38bdf8]">
+              <Layers className="w-4 h-4" />
             </div>
-            <div className="text-2xl font-black text-cyan-300 mt-2">
+          </div>
+          <div className="mt-2">
+            <div className="text-2xl font-black text-[#38bdf8] font-mono tracking-tight">
+              {loadingReceivables ? '...' : formatLkr(totalCreditLimit)}
+            </div>
+            <div className="text-[11px] text-[#8fa89e] mt-1">
+              Authorized customer credit limits
+            </div>
+          </div>
+          <div className="absolute -bottom-8 -right-8 w-24 h-24 bg-[#38bdf8]/5 rounded-full blur-xl pointer-events-none" />
+        </div>
+
+        {/* 5. Recent Receipts Collected */}
+        <div className="bg-[#061e1c]/85 border border-[#164e48] rounded-2xl p-4 shadow-lg flex flex-col justify-between relative overflow-hidden backdrop-blur-md">
+          <div className="flex items-center justify-between">
+            <span className="text-[10px] font-bold text-[#8fa89e] uppercase tracking-wider">Receipts (LKR)</span>
+            <div className="p-2 rounded-xl bg-[#021110] border border-[#164e48] text-[#38d4c5]">
+              <Receipt className="w-4 h-4" />
+            </div>
+          </div>
+          <div className="mt-2">
+            <div className="text-2xl font-black text-[#38d4c5] font-mono tracking-tight">
               {loadingReceipts && activeTab === 'receipts' ? '...' : formatLkr(totalReceiptsAmount)}
             </div>
-            <div className="text-xs text-cyan-300/60 mt-1">
-              Total collected across recent vouchers
+            <div className="text-[11px] text-[#8fa89e] mt-1">
+              Disbursed payment receipts log
             </div>
           </div>
+          <div className="absolute -bottom-8 -right-8 w-24 h-24 bg-[#38d4c5]/5 rounded-full blur-xl pointer-events-none" />
         </div>
+      </div>
 
-        {/* ── Tabs & Action Bar ─────────────────────────────────────────────── */}
-        <div className="flex items-center justify-between border-b border-teal-900/50 pb-2">
-          <div className="flex items-center gap-2">
-            <button
-              onClick={() => setActiveTab('receivables')}
-              className={`px-4 py-2 rounded-xl text-sm font-semibold transition flex items-center gap-2 ${
-                activeTab === 'receivables'
-                  ? 'bg-teal-500/20 text-teal-200 border border-teal-400/40 shadow-md shadow-teal-950/40'
-                  : 'text-teal-300/60 hover:text-teal-200 hover:bg-teal-900/30'
-              }`}
-            >
-              <DollarSign className="w-4 h-4" />
-              Customer Outstanding Balances
-              <span className="ml-1.5 px-2 py-0.5 text-xs rounded-full bg-teal-950/60 border border-teal-800/40">
-                {receivables?.length || 0}
-              </span>
-            </button>
+      {/* ── TABS NAVIGATION ──────────────────────────────────────────────── */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#164e48] pb-3 no-print">
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setActiveTab('receivables')}
+            className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+              activeTab === 'receivables'
+                ? 'bg-[#10b981] text-[#021110] shadow-sm'
+                : 'text-[#8fa89e] hover:text-white hover:bg-[#0c2e2a]'
+            }`}
+          >
+            <DollarSign className="w-4 h-4" />
+            Customer Outstanding Balances
+            <span className={`px-2 py-0.5 rounded-full text-[10px] font-mono ${
+              activeTab === 'receivables' ? 'bg-[#021110] text-[#10b981]' : 'bg-[#061e1c] text-[#8fa89e]'
+            }`}>
+              {receivables?.length || 0}
+            </span>
+          </button>
 
-            <button
-              onClick={() => setActiveTab('receipts')}
-              className={`px-4 py-2 rounded-xl text-sm font-semibold transition flex items-center gap-2 ${
-                activeTab === 'receipts'
-                  ? 'bg-teal-500/20 text-teal-200 border border-teal-400/40 shadow-md shadow-teal-950/40'
-                  : 'text-teal-300/60 hover:text-teal-200 hover:bg-teal-900/30'
-              }`}
-            >
-              <Receipt className="w-4 h-4" />
-              Payment Receipts Log &amp; Vouchers
-              <span className="ml-1.5 px-2 py-0.5 text-xs rounded-full bg-teal-950/60 border border-teal-800/40">
-                {receipts?.length || 0}
-              </span>
-            </button>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <button
-              onClick={() => {
-                refetch()
-                queryClient.invalidateQueries({ queryKey: ['customer-receipts'] })
-                showToast('Customer receivables synchronized!', 'info')
-              }}
-              disabled={isRefetching}
-              className="p-2 rounded-xl bg-teal-950/40 border border-teal-800/40 hover:bg-teal-900/50 text-teal-300 hover:text-white transition"
-              title="Refresh Data"
-            >
-              <RefreshCw className={`w-4 h-4 ${isRefetching ? 'animate-spin text-teal-400' : ''}`} />
-            </button>
-
-            {canReceivePayment && (
-              <button
-                onClick={() => handleOpenReceivePayment()}
-                className="px-3.5 py-1.5 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white rounded-xl text-xs font-semibold shadow-lg shadow-emerald-950/40 flex items-center gap-1.5 transition"
-              >
-                <Plus className="w-4 h-4" />
-                Receive Customer Payment
-              </button>
-            )}
-          </div>
+          <button
+            type="button"
+            onClick={() => setActiveTab('receipts')}
+            className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+              activeTab === 'receipts'
+                ? 'bg-[#10b981] text-[#021110] shadow-sm'
+                : 'text-[#8fa89e] hover:text-white hover:bg-[#0c2e2a]'
+            }`}
+          >
+            <Receipt className="w-4 h-4" />
+            Payment Receipts Log &amp; Vouchers
+            <span className={`px-2 py-0.5 rounded-full text-[10px] font-mono ${
+              activeTab === 'receipts' ? 'bg-[#021110] text-[#10b981]' : 'bg-[#061e1c] text-[#8fa89e]'
+            }`}>
+              {receipts?.length || 0}
+            </span>
+          </button>
         </div>
+      </div>
 
-        {/* ═══════════════════════════════════════════════════════════════════ */}
-        {/* TAB 1: CUSTOMER RECEIVABLES LEDGER                                 */}
-        {/* ═══════════════════════════════════════════════════════════════════ */}
-        {activeTab === 'receivables' && (
-          <div className="space-y-4">
-            {/* Filter Toolbar */}
-            <div className="bg-[#0a2321]/80 border border-teal-800/40 rounded-2xl p-4 shadow-xl backdrop-blur-md flex flex-col md:flex-row items-center justify-between gap-4">
-              <div className="flex items-center gap-3 w-full md:w-auto flex-1">
-                <div className="relative w-full md:max-w-md">
-                  <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-teal-400/60" />
-                  <input
-                    type="text"
-                    value={search}
-                    onChange={(e) => setSearch(e.target.value)}
-                    placeholder="Search by customer name, code, or phone..."
-                    className="w-full pl-10 pr-4 py-2 bg-teal-950/50 border border-teal-800/40 rounded-xl text-sm text-white placeholder-teal-400/40 focus:outline-none focus:border-teal-500/60 focus:ring-1 focus:ring-teal-500/40"
-                  />
-                  {search && (
-                    <button
-                      onClick={() => setSearch('')}
-                      className="absolute right-3 top-1/2 -translate-y-1/2 text-teal-400/60 hover:text-white"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  )}
-                </div>
-
-                <div className="flex items-center gap-1.5 overflow-x-auto pb-1 md:pb-0">
+      {/* ═══════════════════════════════════════════════════════════════════ */}
+      {/* TAB 1: CUSTOMER RECEIVABLES LEDGER                                 */}
+      {/* ═══════════════════════════════════════════════════════════════════ */}
+      {activeTab === 'receivables' && (
+        <div className="space-y-4">
+          {/* Filter Toolbar */}
+          <div className="bg-[#031413]/85 backdrop-blur-md border border-[#164e48] rounded-2xl p-4 shadow-lg flex flex-col md:flex-row items-center justify-between gap-4 no-print">
+            <div className="flex items-center gap-3 w-full md:w-auto flex-1">
+              <div className="relative w-full md:max-w-md">
+                <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-[#7aa5a0]" />
+                <input
+                  type="text"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Search customer name, code, or phone..."
+                  className="w-full pl-10 pr-4 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-xs text-white placeholder-[#7aa5a0]/50 focus:outline-none focus:border-[#38d4c5]"
+                />
+                {search && (
                   <button
-                    onClick={() => setReceivablesFilter('all')}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-medium transition ${
-                      receivablesFilter === 'all'
-                        ? 'bg-teal-500/30 border border-teal-500/50 text-white'
-                        : 'bg-teal-950/40 border border-teal-800/40 text-teal-300/70 hover:text-white'
-                    }`}
+                    onClick={() => setSearch('')}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-[#7aa5a0] hover:text-white"
                   >
-                    All Debtors ({receivables?.length || 0})
+                    <X className="w-3.5 h-3.5" />
                   </button>
-                  <button
-                    onClick={() => setReceivablesFilter('overdue')}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-medium transition ${
-                      receivablesFilter === 'overdue'
-                        ? 'bg-rose-500/30 border border-rose-500/50 text-rose-200'
-                        : 'bg-teal-950/40 border border-teal-800/40 text-teal-300/70 hover:text-white'
-                    }`}
-                  >
-                    Overdue Only
-                  </button>
-                  <button
-                    onClick={() => setReceivablesFilter('high')}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-medium transition ${
-                      receivablesFilter === 'high'
-                        ? 'bg-amber-500/30 border border-amber-500/50 text-amber-200'
-                        : 'bg-teal-950/40 border border-teal-800/40 text-teal-300/70 hover:text-white'
-                    }`}
-                  >
-                    High Due (&gt; 50k)
-                  </button>
-                  <button
-                    onClick={() => setReceivablesFilter('limit_exceeded')}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-medium transition ${
-                      receivablesFilter === 'limit_exceeded'
-                        ? 'bg-purple-500/30 border border-purple-500/50 text-purple-200'
-                        : 'bg-teal-950/40 border border-teal-800/40 text-teal-300/70 hover:text-white'
-                    }`}
-                  >
-                    Over Credit Limit
-                  </button>
-                </div>
+                )}
               </div>
 
-              <div className="flex items-center gap-2 self-end md:self-auto">
-                <span className="text-xs text-teal-300/70">
-                  Showing <strong>{filteredReceivables.length}</strong> of{' '}
-                  <strong>{receivables?.length || 0}</strong> debtors
-                </span>
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-1 md:pb-0">
                 <button
-                  onClick={() => window.print()}
-                  className="px-3 py-1.5 rounded-lg text-xs font-medium text-teal-300 bg-teal-950/40 border border-teal-800/40 hover:bg-teal-900/50 hover:text-white flex items-center gap-1.5 transition no-print"
+                  type="button"
+                  onClick={() => setReceivablesFilter('all')}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all ${
+                    receivablesFilter === 'all'
+                      ? 'bg-[#0d332e] text-[#38d4c5] border border-[#1b5e56]'
+                      : 'bg-[#061e1c] text-[#8fa89e] border border-[#164e48] hover:text-white hover:bg-[#0c2e2a]'
+                  }`}
                 >
-                  <Printer className="w-3.5 h-3.5" />
-                  Print List
+                  All Debtors ({receivables?.length || 0})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setReceivablesFilter('overdue')}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all ${
+                    receivablesFilter === 'overdue'
+                      ? 'bg-[#1e0a0f] text-[#fb7185] border border-[#5e1624]'
+                      : 'bg-[#061e1c] text-[#8fa89e] border border-[#164e48] hover:text-white hover:bg-[#0c2e2a]'
+                  }`}
+                >
+                  Overdue Only
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setReceivablesFilter('high')}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all ${
+                    receivablesFilter === 'high'
+                      ? 'bg-[#2a240c] text-amber-300 border border-[#ca8a04]/40'
+                      : 'bg-[#061e1c] text-[#8fa89e] border border-[#164e48] hover:text-white hover:bg-[#0c2e2a]'
+                  }`}
+                >
+                  High Due (&gt; 50k)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setReceivablesFilter('limit_exceeded')}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all ${
+                    receivablesFilter === 'limit_exceeded'
+                      ? 'bg-[#25103a] text-purple-300 border border-purple-500/40'
+                      : 'bg-[#061e1c] text-[#8fa89e] border border-[#164e48] hover:text-white hover:bg-[#0c2e2a]'
+                  }`}
+                >
+                  Over Credit Limit
                 </button>
               </div>
             </div>
 
-            {/* Receivables Table */}
-            <div className="bg-[#0a2321]/90 border border-teal-800/40 rounded-2xl shadow-xl overflow-hidden backdrop-blur-md">
-              <div className="overflow-x-auto">
-                <table className="w-full text-left border-collapse text-sm">
-                  <thead>
-                    <tr className="bg-teal-950/70 border-b border-teal-800/50 text-teal-300/80 text-xs font-semibold uppercase tracking-wider">
-                      <th className="py-3.5 px-4">Customer</th>
-                      <th className="py-3.5 px-4">Contact</th>
-                      <th className="py-3.5 px-4 text-center">Credit Limit &amp; Utilization</th>
-                      <th className="py-3.5 px-4 text-right">Total Outstanding</th>
-                      <th className="py-3.5 px-4 text-right">Overdue Balance</th>
-                      <th className="py-3.5 px-4 text-center">Last Transaction</th>
-                      <th className="py-3.5 px-4 text-right">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-teal-900/30">
-                    {loadingReceivables ? (
-                      <tr>
-                        <td colSpan={7} className="py-12 text-center text-teal-300/60">
-                          <RefreshCw className="w-6 h-6 animate-spin mx-auto mb-2 text-teal-400" />
-                          Loading customer subledger balances...
-                        </td>
-                      </tr>
-                    ) : filteredReceivables.length === 0 ? (
-                      <tr>
-                        <td colSpan={7} className="py-16 text-center">
-                          <CheckCircle2 className="w-10 h-10 text-emerald-400/40 mx-auto mb-2" />
-                          <p className="text-base font-semibold text-white">All customer receivables cleared!</p>
-                          <p className="text-xs text-teal-300/60 mt-1">
-                            No customers currently match the active filter or have unpaid accounts.
-                          </p>
-                        </td>
-                      </tr>
-                    ) : (
-                      filteredReceivables.map((c) => {
-                        const outstanding = Number(c.total_outstanding || 0)
-                        const overdue = Number(c.overdue_amount || 0)
-                        const limit = Number(c.credit_limit || 0)
-                        const utilization = limit > 0 ? Math.min(100, Math.round((outstanding / limit) * 100)) : 0
-                        const isOverLimit = limit > 0 && outstanding > limit
-
-                        return (
-                          <tr key={c.customer_id} className="hover:bg-teal-900/20 transition-colors group">
-                            {/* Customer */}
-                            <td className="py-3.5 px-4">
-                              <div className="font-semibold text-white group-hover:text-teal-200 transition">
-                                {c.customer_name}
-                              </div>
-                              <div className="text-xs text-teal-400/70 font-mono mt-0.5">
-                                {c.customer_code}
-                              </div>
-                            </td>
-
-                            {/* Contact */}
-                            <td className="py-3.5 px-4 text-xs text-teal-300/70">
-                              {c.phone ? (
-                                <div className="flex items-center gap-1.5 text-slate-300">
-                                  <Phone className="w-3 h-3 text-teal-400/70" />
-                                  <span>{c.phone}</span>
-                                </div>
-                              ) : (
-                                <span className="text-teal-600/40">—</span>
-                              )}
-                              {c.email && <div className="text-[11px] text-teal-400/60">{c.email}</div>}
-                            </td>
-
-                            {/* Credit Limit & Utilization */}
-                            <td className="py-3.5 px-4 text-center">
-                              {limit > 0 ? (
-                                <div className="max-w-[150px] mx-auto space-y-1">
-                                  <div className="flex justify-between text-[11px]">
-                                    <span className="text-teal-300/70">{formatLkr(limit)}</span>
-                                    <span className={isOverLimit ? 'text-rose-400 font-bold' : 'text-teal-200'}>
-                                      {utilization}%
-                                    </span>
-                                  </div>
-                                  <div className="h-1.5 w-full bg-teal-950 rounded-full overflow-hidden border border-teal-800/40">
-                                    <div
-                                      className={`h-full rounded-full transition-all ${
-                                        isOverLimit
-                                          ? 'bg-rose-500'
-                                          : utilization > 80
-                                          ? 'bg-amber-400'
-                                          : 'bg-emerald-400'
-                                      }`}
-                                      style={{ width: `${utilization}%` }}
-                                    />
-                                  </div>
-                                </div>
-                              ) : (
-                                <span className="text-xs text-teal-500/50">No Limit</span>
-                              )}
-                            </td>
-
-                            {/* Total Outstanding */}
-                            <td className="py-3.5 px-4 text-right font-mono font-bold text-amber-300 text-base">
-                              {formatLkr(outstanding)}
-                            </td>
-
-                            {/* Overdue Balance */}
-                            <td className="py-3.5 px-4 text-right font-mono">
-                              {overdue > 0 ? (
-                                <span className="px-2 py-0.5 rounded-full text-xs font-semibold bg-rose-500/20 text-rose-300 border border-rose-500/30">
-                                  {formatLkr(overdue)}
-                                </span>
-                              ) : (
-                                <span className="text-teal-400/60 text-xs">Nil</span>
-                              )}
-                            </td>
-
-                            {/* Last Transaction */}
-                            <td className="py-3.5 px-4 text-center text-xs text-teal-300/70">
-                              {c.last_transaction_date ? formatBusinessDate(c.last_transaction_date) : '—'}
-                            </td>
-
-                            {/* Actions */}
-                            <td className="py-3.5 px-4 text-right">
-                              <div className="flex items-center justify-end gap-1.5">
-                                {canReceivePayment && (
-                                  <button
-                                    onClick={() => handleOpenReceivePayment(c.customer_id)}
-                                    className="px-2.5 py-1 bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-200 rounded-lg text-xs font-semibold transition flex items-center gap-1 shadow-sm"
-                                    title="Receive Customer Payment"
-                                  >
-                                    <Receipt className="w-3 h-3" />
-                                    Receive
-                                  </button>
-                                )}
-                                <Link
-                                  to={`/customers/statement?customer=${c.customer_id}`}
-                                  className="px-2.5 py-1 bg-teal-500/10 hover:bg-teal-500/20 border border-teal-500/30 text-teal-300 rounded-lg text-xs font-medium transition flex items-center gap-1"
-                                  title="View Statement of Account"
-                                >
-                                  <Eye className="w-3 h-3" />
-                                  Statement
-                                </Link>
-                              </div>
-                            </td>
-                          </tr>
-                        )
-                      })
-                    )}
-                  </tbody>
-                </table>
-              </div>
+            <div className="flex items-center gap-2 self-end md:self-auto">
+              <span className="text-xs text-[#7aa5a0]">
+                Showing <strong>{filteredReceivables.length}</strong> of{' '}
+                <strong>{receivables?.length || 0}</strong> debtors
+              </span>
             </div>
           </div>
-        )}
 
-        {/* ═══════════════════════════════════════════════════════════════════ */}
-        {/* TAB 2: PAYMENT RECEIPTS LOG & VOUCHERS                              */}
-        {/* ═══════════════════════════════════════════════════════════════════ */}
-        {activeTab === 'receipts' && (
-          <div className="space-y-4">
-            {/* Filter Toolbar */}
-            <div className="bg-[#0a2321]/80 border border-teal-800/40 rounded-2xl p-4 shadow-xl backdrop-blur-md flex flex-col md:flex-row items-center justify-between gap-4">
-              <div className="flex items-center gap-3 w-full md:w-auto flex-1">
-                <div className="relative w-full md:max-w-md">
-                  <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-teal-400/60" />
-                  <input
-                    type="text"
-                    value={receiptSearch}
-                    onChange={(e) => setReceiptSearch(e.target.value)}
-                    placeholder="Search receipt #, customer, or reference..."
-                    className="w-full pl-10 pr-4 py-2 bg-teal-950/50 border border-teal-800/40 rounded-xl text-sm text-white placeholder-teal-400/40 focus:outline-none focus:border-teal-500/60"
-                  />
-                  {receiptSearch && (
-                    <button
-                      onClick={() => setReceiptSearch('')}
-                      className="absolute right-3 top-1/2 -translate-y-1/2 text-teal-400/60 hover:text-white"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  )}
-                </div>
-
-                <div className="flex items-center gap-1.5">
-                  <button
-                    onClick={() => setReceiptMethodFilter('all')}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-medium transition ${
-                      receiptMethodFilter === 'all'
-                        ? 'bg-teal-500/30 border border-teal-500/50 text-white'
-                        : 'bg-teal-950/40 border border-teal-800/40 text-teal-300/70 hover:text-white'
-                    }`}
-                  >
-                    All Tenders
-                  </button>
-                  <button
-                    onClick={() => setReceiptMethodFilter('cash')}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-medium transition ${
-                      receiptMethodFilter === 'cash'
-                        ? 'bg-emerald-500/30 border border-emerald-500/50 text-emerald-200'
-                        : 'bg-teal-950/40 border border-teal-800/40 text-teal-300/70 hover:text-white'
-                    }`}
-                  >
-                    Cash
-                  </button>
-                  <button
-                    onClick={() => setReceiptMethodFilter('bank_transfer')}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-medium transition ${
-                      receiptMethodFilter === 'bank_transfer'
-                        ? 'bg-blue-500/30 border border-blue-500/50 text-blue-200'
-                        : 'bg-teal-950/40 border border-teal-800/40 text-teal-300/70 hover:text-white'
-                    }`}
-                  >
-                    Bank
-                  </button>
-                  <button
-                    onClick={() => setReceiptMethodFilter('card')}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-medium transition ${
-                      receiptMethodFilter === 'card'
-                        ? 'bg-cyan-500/30 border border-cyan-500/50 text-cyan-200'
-                        : 'bg-teal-950/40 border border-teal-800/40 text-teal-300/70 hover:text-white'
-                    }`}
-                  >
-                    Card POS
-                  </button>
-                  <button
-                    onClick={() => setReceiptMethodFilter('cheque')}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-medium transition ${
-                      receiptMethodFilter === 'cheque'
-                        ? 'bg-purple-500/30 border border-purple-500/50 text-purple-200'
-                        : 'bg-teal-950/40 border border-teal-800/40 text-teal-300/70 hover:text-white'
-                    }`}
-                  >
-                    Cheque
-                  </button>
-                </div>
-              </div>
-
-              <div className="flex items-center gap-2">
-                <span className="text-xs text-teal-300/70">
-                  Total Vouchers: <strong>{filteredReceipts.length}</strong>
-                </span>
-              </div>
-            </div>
-
-            {/* Receipts Table */}
-            <div className="bg-[#0a2321]/90 border border-teal-800/40 rounded-2xl shadow-xl overflow-hidden backdrop-blur-md">
-              <div className="overflow-x-auto">
-                <table className="w-full text-left border-collapse text-sm">
-                  <thead>
-                    <tr className="bg-teal-950/70 border-b border-teal-800/50 text-teal-300/80 text-xs font-semibold uppercase tracking-wider">
-                      <th className="py-3.5 px-4">Receipt #</th>
-                      <th className="py-3.5 px-4">Date</th>
-                      <th className="py-3.5 px-4">Customer</th>
-                      <th className="py-3.5 px-4">Tender</th>
-                      <th className="py-3.5 px-4 text-right">Amount (LKR)</th>
-                      <th className="py-3.5 px-4 text-center">Status</th>
-                      <th className="py-3.5 px-4">Invoice Allocations</th>
-                      <th className="py-3.5 px-4 text-right">Actions</th>
+          {/* Receivables Table */}
+          <div className="bg-[#061e1c]/85 border border-[#164e48] rounded-2xl shadow-xl overflow-hidden backdrop-blur-md">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-[#031413] border-b border-[#164e48] text-[#8fa89e] uppercase tracking-wider font-semibold">
+                    <th className="py-3.5 px-4">Customer</th>
+                    <th className="py-3.5 px-4">Contact</th>
+                    <th className="py-3.5 px-4 text-center">Credit Limit &amp; Utilization</th>
+                    <th className="py-3.5 px-4 text-right">Total Outstanding</th>
+                    <th className="py-3.5 px-4 text-right">Overdue Balance</th>
+                    <th className="py-3.5 px-4 text-center">Last Transaction</th>
+                    <th className="py-3.5 px-4 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#164e48]/30">
+                  {loadingReceivables ? (
+                    <tr>
+                      <td colSpan={7} className="py-12 text-center text-[#7aa5a0]">
+                        <RefreshCw className="w-6 h-6 animate-spin mx-auto mb-2 text-[#38d4c5]" />
+                        Loading customer subledger balances...
+                      </td>
                     </tr>
-                  </thead>
-                  <tbody className="divide-y divide-teal-900/30">
-                    {loadingReceipts ? (
-                      <tr>
-                        <td colSpan={8} className="py-12 text-center text-teal-300/60">
-                          <RefreshCw className="w-6 h-6 animate-spin mx-auto mb-2 text-teal-400" />
-                          Loading recent payment receipts...
-                        </td>
-                      </tr>
-                    ) : filteredReceipts.length === 0 ? (
-                      <tr>
-                        <td colSpan={8} className="py-16 text-center">
-                          <Receipt className="w-10 h-10 text-teal-400/40 mx-auto mb-2" />
-                          <p className="text-base font-semibold text-white">No payment receipts found</p>
-                          <p className="text-xs text-teal-300/60 mt-1">
-                            Disbursed customer payment receipts will appear here with full invoice settlement audit trail.
-                          </p>
-                        </td>
-                      </tr>
-                    ) : (
-                      filteredReceipts.map((r) => {
-                        const tenderBadgeColor =
-                          r.payment_method === 'cash'
-                            ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30'
-                            : r.payment_method === 'bank_transfer'
-                            ? 'bg-blue-500/20 text-blue-300 border-blue-500/30'
-                            : r.payment_method === 'card'
-                            ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/30'
-                            : 'bg-purple-500/20 text-purple-300 border-purple-500/30'
+                  ) : filteredReceivables.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="py-16 text-center">
+                        <CheckCircle2 className="w-10 h-10 text-emerald-400/40 mx-auto mb-2" />
+                        <p className="text-base font-semibold text-white">All customer receivables cleared!</p>
+                        <p className="text-xs text-[#7aa5a0] mt-1">
+                          No customers currently match the active filter or have unpaid accounts.
+                        </p>
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredReceivables.map((c) => {
+                      const outstanding = Number(c.total_outstanding || 0)
+                      const overdue = Number(c.overdue_amount || 0)
+                      const limit = Number(c.credit_limit || 0)
+                      const utilization = limit > 0 ? Math.min(100, Math.round((outstanding / limit) * 100)) : 0
+                      const isOverLimit = limit > 0 && outstanding > limit
 
-                        return (
-                          <tr key={r.id} className="hover:bg-teal-900/20 transition-colors">
-                            {/* Receipt # */}
-                            <td className="py-3.5 px-4 font-mono font-bold text-teal-200 text-xs">
-                              {r.receipt_number}
-                            </td>
+                      return (
+                        <tr key={c.customer_id} className="hover:bg-[#0a2e2a]/50 transition-colors group">
+                          {/* Customer */}
+                          <td className="py-3.5 px-4">
+                            <div className="font-semibold text-white group-hover:text-[#38d4c5] transition">
+                              {c.customer_name}
+                            </div>
+                            <div className="text-[11px] text-[#38d4c5] font-mono mt-0.5">
+                              {c.customer_code}
+                            </div>
+                          </td>
 
-                            {/* Date */}
-                            <td className="py-3.5 px-4 font-mono text-xs text-teal-300/80">
-                              {formatBusinessDate(r.receipt_date)}
-                            </td>
-
-                            {/* Customer */}
-                            <td className="py-3.5 px-4">
-                              <div className="font-semibold text-white">{r.customer?.name}</div>
-                              <div className="text-xs text-teal-400/70 font-mono">
-                                {r.customer?.customer_code}
+                          {/* Contact */}
+                          <td className="py-3.5 px-4 text-xs text-[#a0c4c0]">
+                            {c.phone ? (
+                              <div className="flex items-center gap-1.5 text-slate-300">
+                                <Phone className="w-3 h-3 text-[#38d4c5]" />
+                                <span>{c.phone}</span>
                               </div>
-                            </td>
+                            ) : (
+                              <span className="text-[#164e48]">—</span>
+                            )}
+                            {c.email && <div className="text-[11px] text-[#7aa5a0]">{c.email}</div>}
+                          </td>
 
-                            {/* Tender */}
-                            <td className="py-3.5 px-4">
-                              <span
-                                className={`px-2 py-0.5 rounded text-[11px] font-semibold uppercase border ${tenderBadgeColor}`}
-                              >
-                                {r.payment_method.replace(/_/g, ' ')}
-                              </span>
-                            </td>
-
-                            {/* Amount */}
-                            <td className="py-3.5 px-4 text-right font-mono font-bold text-emerald-400 text-sm">
-                              {formatLkr(r.amount)}
-                            </td>
-
-                            {/* Status */}
-                            <td className="py-3.5 px-4 text-center">
-                              <span
-                                className={`px-2.5 py-0.5 rounded-full text-xs font-semibold border ${
-                                  r.status === 'posted'
-                                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30'
-                                    : r.status === 'draft'
-                                    ? 'bg-amber-500/20 text-amber-300 border-amber-500/30'
-                                    : 'bg-rose-500/20 text-rose-300 border-rose-500/30'
-                                }`}
-                              >
-                                {r.status}
-                              </span>
-                            </td>
-
-                            {/* Allocations */}
-                            <td className="py-3.5 px-4 text-xs text-teal-300/80 max-w-xs">
-                              {r.allocations && r.allocations.length > 0 ? (
-                                <div>
-                                  <span className="font-semibold text-white">
-                                    {r.allocations.length} invoice(s) settled
+                          {/* Credit Limit & Utilization */}
+                          <td className="py-3.5 px-4 text-center">
+                            {limit > 0 ? (
+                              <div className="max-w-[150px] mx-auto space-y-1">
+                                <div className="flex justify-between text-[11px] font-mono">
+                                  <span className="text-[#7aa5a0]">{formatLkr(limit)}</span>
+                                  <span className={isOverLimit ? 'text-[#fb7185] font-bold' : 'text-[#a0c4c0]'}>
+                                    {utilization}%
                                   </span>
-                                  <div className="text-[11px] text-teal-400/70 font-mono truncate">
-                                    {r.allocations
-                                      .map((a) => a.invoice?.invoice_number)
-                                      .filter(Boolean)
-                                      .join(', ')}
-                                  </div>
                                 </div>
-                              ) : (
-                                <span className="italic text-teal-400/60">On-Account Credit</span>
-                              )}
-                            </td>
+                                <div className="h-1.5 w-full bg-[#031413] rounded-full overflow-hidden border border-[#164e48]">
+                                  <div
+                                    className={`h-full rounded-full transition-all ${
+                                      isOverLimit
+                                        ? 'bg-[#fb7185]'
+                                        : utilization > 80
+                                        ? 'bg-amber-400'
+                                        : 'bg-emerald-400'
+                                    }`}
+                                    style={{ width: `${utilization}%` }}
+                                  />
+                                </div>
+                              </div>
+                            ) : (
+                              <span className="text-xs text-[#164e48]">No Limit</span>
+                            )}
+                          </td>
 
-                            {/* Actions */}
-                            <td className="py-3.5 px-4 text-right">
-                              <button
-                                onClick={() => setPrintedReceipt(r)}
-                                className="px-2.5 py-1 bg-teal-500/20 hover:bg-teal-500/30 border border-teal-500/40 text-teal-200 rounded-lg text-xs font-semibold transition inline-flex items-center gap-1 shadow-sm"
-                                title="Print Payment Receipt"
+                          {/* Total Outstanding */}
+                          <td className="py-3.5 px-4 text-right font-mono font-bold text-amber-300 text-sm">
+                            {formatLkr(outstanding)}
+                          </td>
+
+                          {/* Overdue Balance */}
+                          <td className="py-3.5 px-4 text-right font-mono">
+                            {overdue > 0 ? (
+                              <span className="px-2 py-0.5 rounded-full text-xs font-semibold bg-[#1e0a0f] text-[#fb7185] border border-[#5e1624]">
+                                {formatLkr(overdue)}
+                              </span>
+                            ) : (
+                              <span className="text-[#7aa5a0] text-xs">Nil</span>
+                            )}
+                          </td>
+
+                          {/* Last Transaction */}
+                          <td className="py-3.5 px-4 text-center text-xs text-[#a0c4c0]">
+                            {c.last_transaction_date ? formatBusinessDate(c.last_transaction_date) : '—'}
+                          </td>
+
+                          {/* Actions */}
+                          <td className="py-3.5 px-4 text-right">
+                            <div className="flex items-center justify-end gap-1.5">
+                              {canReceivePayment && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenReceivePayment(c.customer_id)}
+                                  className="px-2.5 py-1 bg-[#10b981]/15 hover:bg-[#10b981]/25 border border-[#10b981]/30 text-[#34d399] rounded-lg text-xs font-semibold transition flex items-center gap-1 shadow-sm cursor-pointer"
+                                  title="Receive Customer Payment"
+                                >
+                                  <Receipt className="w-3 h-3" />
+                                  Receive
+                                </button>
+                              )}
+                              <Link
+                                to={`/customers/statement?customer=${c.customer_id}`}
+                                className="px-2.5 py-1 bg-[#0c2e2a] hover:bg-[#12423c] border border-[#164e48] text-[#38d4c5] rounded-lg text-xs font-medium transition flex items-center gap-1"
+                                title="View Statement of Account"
                               >
-                                <Printer className="w-3 h-3" />
-                                Voucher
-                              </button>
-                            </td>
-                          </tr>
-                        )
-                      })
-                    )}
-                  </tbody>
-                </table>
-              </div>
+                                <Eye className="w-3 h-3" />
+                                Statement
+                              </Link>
+                            </div>
+                          </td>
+                        </tr>
+                      )
+                    })
+                  )}
+                </tbody>
+              </table>
             </div>
           </div>
-        )}
-      </div>
+        </div>
+      )}
+
+      {/* ═══════════════════════════════════════════════════════════════════ */}
+      {/* TAB 2: PAYMENT RECEIPTS LOG & VOUCHERS                              */}
+      {/* ═══════════════════════════════════════════════════════════════════ */}
+      {activeTab === 'receipts' && (
+        <div className="space-y-4">
+          {/* Filter Toolbar */}
+          <div className="bg-[#031413]/85 backdrop-blur-md border border-[#164e48] rounded-2xl p-4 shadow-lg flex flex-col md:flex-row items-center justify-between gap-4 no-print">
+            <div className="flex items-center gap-3 w-full md:w-auto flex-1">
+              <div className="relative w-full md:max-w-md">
+                <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-[#7aa5a0]" />
+                <input
+                  type="text"
+                  value={receiptSearch}
+                  onChange={(e) => setReceiptSearch(e.target.value)}
+                  placeholder="Search receipt #, customer, or reference..."
+                  className="w-full pl-10 pr-4 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-xs text-white placeholder-[#7aa5a0]/50 focus:outline-none focus:border-[#38d4c5]"
+                />
+                {receiptSearch && (
+                  <button
+                    onClick={() => setReceiptSearch('')}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-[#7aa5a0] hover:text-white"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5 overflow-x-auto">
+                <button
+                  type="button"
+                  onClick={() => setReceiptMethodFilter('all')}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all ${
+                    receiptMethodFilter === 'all'
+                      ? 'bg-[#0d332e] text-[#38d4c5] border border-[#1b5e56]'
+                      : 'bg-[#061e1c] text-[#8fa89e] border border-[#164e48] hover:text-white hover:bg-[#0c2e2a]'
+                  }`}
+                >
+                  All Tenders
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setReceiptMethodFilter('cash')}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all ${
+                    receiptMethodFilter === 'cash'
+                      ? 'bg-[#0d332e] text-[#34d399] border border-[#1b5e56]'
+                      : 'bg-[#061e1c] text-[#8fa89e] border border-[#164e48] hover:text-white hover:bg-[#0c2e2a]'
+                  }`}
+                >
+                  Cash
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setReceiptMethodFilter('bank_transfer')}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all ${
+                    receiptMethodFilter === 'bank_transfer'
+                      ? 'bg-[#042028] text-[#38bdf8] border border-[#0c4a6e]'
+                      : 'bg-[#061e1c] text-[#8fa89e] border border-[#164e48] hover:text-white hover:bg-[#0c2e2a]'
+                  }`}
+                >
+                  Bank
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setReceiptMethodFilter('card')}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all ${
+                    receiptMethodFilter === 'card'
+                      ? 'bg-[#08232c] text-[#38d4c5] border border-[#164e48]'
+                      : 'bg-[#061e1c] text-[#8fa89e] border border-[#164e48] hover:text-white hover:bg-[#0c2e2a]'
+                  }`}
+                >
+                  Card POS
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setReceiptMethodFilter('cheque')}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all ${
+                    receiptMethodFilter === 'cheque'
+                      ? 'bg-[#25103a] text-purple-300 border border-purple-500/40'
+                      : 'bg-[#061e1c] text-[#8fa89e] border border-[#164e48] hover:text-white hover:bg-[#0c2e2a]'
+                  }`}
+                >
+                  Cheque
+                </button>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <span className="text-xs text-[#7aa5a0]">
+                Total Vouchers: <strong>{filteredReceipts.length}</strong>
+              </span>
+            </div>
+          </div>
+
+          {/* Receipts Table */}
+          <div className="bg-[#061e1c]/85 border border-[#164e48] rounded-2xl shadow-xl overflow-hidden backdrop-blur-md">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-[#031413] border-b border-[#164e48] text-[#8fa89e] uppercase tracking-wider font-semibold">
+                    <th className="py-3.5 px-4">Receipt #</th>
+                    <th className="py-3.5 px-4">Date</th>
+                    <th className="py-3.5 px-4">Customer</th>
+                    <th className="py-3.5 px-4">Tender</th>
+                    <th className="py-3.5 px-4 text-right">Amount (LKR)</th>
+                    <th className="py-3.5 px-4 text-center">Status</th>
+                    <th className="py-3.5 px-4">Invoice Allocations</th>
+                    <th className="py-3.5 px-4 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#164e48]/30">
+                  {loadingReceipts ? (
+                    <tr>
+                      <td colSpan={8} className="py-12 text-center text-[#7aa5a0]">
+                        <RefreshCw className="w-6 h-6 animate-spin mx-auto mb-2 text-[#38d4c5]" />
+                        Loading recent payment receipts...
+                      </td>
+                    </tr>
+                  ) : filteredReceipts.length === 0 ? (
+                    <tr>
+                      <td colSpan={8} className="py-16 text-center">
+                        <Receipt className="w-10 h-10 text-[#38d4c5]/40 mx-auto mb-2" />
+                        <p className="text-base font-semibold text-white">No payment receipts found</p>
+                        <p className="text-xs text-[#7aa5a0] mt-1">
+                          Disbursed customer payment receipts will appear here with full invoice settlement audit trail.
+                        </p>
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredReceipts.map((r) => {
+                      const tenderBadgeColor =
+                        r.payment_method === 'cash'
+                          ? 'bg-[#0d332e] text-[#34d399] border-[#1b5e56]'
+                          : r.payment_method === 'bank_transfer'
+                          ? 'bg-[#042028] text-[#38bdf8] border-[#0c4a6e]'
+                          : r.payment_method === 'card'
+                          ? 'bg-[#08232c] text-[#38d4c5] border-[#164e48]'
+                          : 'bg-[#25103a] text-purple-300 border-purple-500/40'
+
+                      return (
+                        <tr key={r.id} className="hover:bg-[#0a2e2a]/50 transition-colors">
+                          {/* Receipt # */}
+                          <td className="py-3.5 px-4 font-mono font-bold text-[#38d4c5] text-xs">
+                            {r.receipt_number}
+                          </td>
+
+                          {/* Date */}
+                          <td className="py-3.5 px-4 font-mono text-xs text-[#a0c4c0]">
+                            {formatBusinessDate(r.receipt_date)}
+                          </td>
+
+                          {/* Customer */}
+                          <td className="py-3.5 px-4">
+                            <div className="font-semibold text-white">{r.customer?.name}</div>
+                            <div className="text-[11px] text-[#38d4c5] font-mono">
+                              {r.customer?.customer_code}
+                            </div>
+                          </td>
+
+                          {/* Tender */}
+                          <td className="py-3.5 px-4">
+                            <span
+                              className={`px-2 py-0.5 rounded text-[11px] font-semibold uppercase border ${tenderBadgeColor}`}
+                            >
+                              {r.payment_method.replace(/_/g, ' ')}
+                            </span>
+                          </td>
+
+                          {/* Amount */}
+                          <td className="py-3.5 px-4 text-right font-mono font-bold text-emerald-400 text-sm">
+                            {formatLkr(r.amount)}
+                          </td>
+
+                          {/* Status */}
+                          <td className="py-3.5 px-4 text-center">
+                            <span
+                              className={`px-2.5 py-0.5 rounded-full text-xs font-semibold border ${
+                                r.status === 'posted'
+                                  ? 'bg-[#0d332e] text-[#34d399] border-[#1b5e56]'
+                                  : r.status === 'draft'
+                                  ? 'bg-[#2a240c] text-amber-300 border-[#ca8a04]/40'
+                                  : 'bg-[#1e0a0f] text-[#fb7185] border-[#5e1624]'
+                              }`}
+                            >
+                              {r.status}
+                            </span>
+                          </td>
+
+                          {/* Allocations */}
+                          <td className="py-3.5 px-4 text-xs text-[#a0c4c0] max-w-xs">
+                            {r.allocations && r.allocations.length > 0 ? (
+                              <div>
+                                <span className="font-semibold text-white">
+                                  {r.allocations.length} invoice(s) settled
+                                </span>
+                                <div className="text-[11px] text-[#7aa5a0] font-mono truncate">
+                                  {r.allocations
+                                    .map((a) => a.invoice?.invoice_number)
+                                    .filter(Boolean)
+                                    .join(', ')}
+                                </div>
+                              </div>
+                            ) : (
+                              <span className="italic text-[#7aa5a0]">On-Account Credit</span>
+                            )}
+                          </td>
+
+                          {/* Actions */}
+                          <td className="py-3.5 px-4 text-right">
+                            <button
+                              type="button"
+                              onClick={() => setPrintedReceipt(r)}
+                              className="px-2.5 py-1 bg-[#0c2e2a] hover:bg-[#12423c] border border-[#164e48] text-[#38d4c5] rounded-lg text-xs font-semibold transition inline-flex items-center gap-1 shadow-sm cursor-pointer"
+                              title="Print Payment Receipt"
+                            >
+                              <Printer className="w-3 h-3" />
+                              Voucher
+                            </button>
+                          </td>
+                        </tr>
+                      )
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ═══════════════════════════════════════════════════════════════════ */}
       {/* MODAL: RECEIVE CUSTOMER PAYMENT & INVOICE ALLOCATION                */}
       {/* ═══════════════════════════════════════════════════════════════════ */}
       {isReceiptModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm overflow-y-auto">
-          <div className="bg-[#082321] border border-teal-700/60 rounded-2xl max-w-2xl w-full p-6 shadow-2xl space-y-5 text-white my-8">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm overflow-y-auto no-print">
+          <div className="bg-[#031413] border border-[#164e48] rounded-2xl max-w-2xl w-full p-6 shadow-2xl space-y-5 text-white my-8">
             {/* Modal Header */}
-            <div className="flex items-center justify-between border-b border-teal-800/50 pb-4">
+            <div className="flex items-center justify-between border-b border-[#164e48] pb-4">
               <div className="flex items-center gap-3">
-                <div className="p-2.5 bg-emerald-500/20 border border-emerald-500/40 rounded-xl text-emerald-300">
+                <div className="p-2.5 bg-[#0a2f2b] border border-[#164e48] rounded-xl text-[#38d4c5]">
                   <Receipt className="w-6 h-6" />
                 </div>
                 <div>
                   <h3 className="text-lg font-bold">Receive Customer Payment</h3>
-                  <p className="text-xs text-teal-300/70">
-                    Post payment receipt, record cash drawer / bank entries, and settle open invoices.
+                  <p className="text-xs text-[#7aa5a0]">
+                    Post payment receipt, record cash drawer / bank entries, and settle open invoices
                   </p>
                 </div>
               </div>
               <button
+                type="button"
                 onClick={() => setIsReceiptModalOpen(false)}
-                className="p-1.5 rounded-lg text-teal-400 hover:text-white hover:bg-teal-900/50 transition"
+                className="p-1.5 rounded-lg text-[#7aa5a0] hover:text-white hover:bg-[#0c2e2a] transition"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -967,11 +1199,11 @@ export function CustomerReceivablesPage() {
             {/* Customer & Branch */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
-                <label className="block text-xs font-semibold text-teal-300/80 mb-1">
-                  Customer Account <span className="text-rose-400">*</span>
+                <label className="block text-xs font-semibold text-[#8fa89e] mb-1">
+                  Customer Account <span className="text-[#fb7185]">*</span>
                 </label>
                 <select
-                  className="w-full px-3 py-2 bg-teal-950/60 border border-teal-800/50 rounded-xl text-sm text-white focus:outline-none focus:border-teal-500"
+                  className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white focus:outline-none focus:border-[#38d4c5]"
                   value={selectedCustomerId}
                   onChange={(e) => {
                     setSelectedCustomerId(e.target.value)
@@ -994,11 +1226,11 @@ export function CustomerReceivablesPage() {
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-teal-300/80 mb-1">
-                  Receiving Branch <span className="text-rose-400">*</span>
+                <label className="block text-xs font-semibold text-[#8fa89e] mb-1">
+                  Receiving Branch <span className="text-[#fb7185]">*</span>
                 </label>
                 <select
-                  className="w-full px-3 py-2 bg-teal-950/60 border border-teal-800/50 rounded-xl text-sm text-white focus:outline-none focus:border-teal-500"
+                  className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white focus:outline-none focus:border-[#38d4c5]"
                   value={branchId || (branches?.[0]?.id ?? '')}
                   onChange={(e) => setBranchId(e.target.value)}
                 >
@@ -1013,16 +1245,16 @@ export function CustomerReceivablesPage() {
 
             {/* Customer Live Balance Banner */}
             {selectedCustomerObj && (
-              <div className="bg-teal-950/60 border border-teal-800/40 rounded-xl p-3 flex items-center justify-between text-xs">
+              <div className="bg-[#061e1c] border border-[#164e48] rounded-xl p-3 flex items-center justify-between text-xs">
                 <div>
-                  <span className="text-teal-400/80">Total Outstanding:</span>{' '}
-                  <strong className="text-amber-300 font-mono text-sm">
+                  <span className="text-[#7aa5a0]">Total Outstanding:</span>{' '}
+                  <strong className="text-amber-300 font-mono text-sm ml-1">
                     {formatLkr(selectedCustomerObj.total_outstanding)}
                   </strong>
                 </div>
                 <div>
-                  <span className="text-teal-400/80">Overdue Balance:</span>{' '}
-                  <strong className="text-rose-300 font-mono text-sm">
+                  <span className="text-[#7aa5a0]">Overdue Balance:</span>{' '}
+                  <strong className="text-[#fb7185] font-mono text-sm ml-1">
                     {formatLkr(selectedCustomerObj.overdue_amount)}
                   </strong>
                 </div>
@@ -1032,11 +1264,11 @@ export function CustomerReceivablesPage() {
             {/* Payment Tender & Amount */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
-                <label className="block text-xs font-semibold text-teal-300/80 mb-1">
-                  Payment Tender <span className="text-rose-400">*</span>
+                <label className="block text-xs font-semibold text-[#8fa89e] mb-1">
+                  Payment Tender <span className="text-[#fb7185]">*</span>
                 </label>
                 <select
-                  className="w-full px-3 py-2 bg-teal-950/60 border border-teal-800/50 rounded-xl text-sm text-white focus:outline-none focus:border-teal-500"
+                  className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white focus:outline-none focus:border-[#38d4c5]"
                   value={paymentMethod}
                   onChange={(e) =>
                     setPaymentMethod(e.target.value as 'cash' | 'bank_transfer' | 'card' | 'cheque')
@@ -1051,8 +1283,8 @@ export function CustomerReceivablesPage() {
 
               <div>
                 <div className="flex items-center justify-between mb-1">
-                  <label className="text-xs font-semibold text-teal-300/80">
-                    Total Amount Received (LKR) <span className="text-rose-400">*</span>
+                  <label className="text-xs font-semibold text-[#8fa89e]">
+                    Total Amount Received (LKR) <span className="text-[#fb7185]">*</span>
                   </label>
                   {selectedCustomerObj && (
                     <div className="flex items-center gap-1.5">
@@ -1063,7 +1295,7 @@ export function CustomerReceivablesPage() {
                           setReceiptAmount(val)
                           handleAutoAllocate(val)
                         }}
-                        className="text-[10px] text-teal-300 hover:text-white underline"
+                        className="text-[10px] text-[#38d4c5] hover:underline"
                       >
                         Full Balance
                       </button>
@@ -1075,7 +1307,7 @@ export function CustomerReceivablesPage() {
                             setReceiptAmount(val)
                             handleAutoAllocate(val)
                           }}
-                          className="text-[10px] text-rose-300 hover:text-white underline"
+                          className="text-[10px] text-[#fb7185] hover:underline"
                         >
                           Overdue
                         </button>
@@ -1087,7 +1319,7 @@ export function CustomerReceivablesPage() {
                   type="number"
                   min="0"
                   step="0.01"
-                  className="w-full px-3 py-2 bg-teal-950/60 border border-teal-800/50 rounded-xl text-sm text-white font-mono font-bold focus:outline-none focus:border-teal-500"
+                  className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white font-mono font-bold focus:outline-none focus:border-[#38d4c5]"
                   value={receiptAmount || ''}
                   onChange={(e) => {
                     const val = parseFloat(e.target.value) || 0
@@ -1102,11 +1334,11 @@ export function CustomerReceivablesPage() {
             {/* Bank Details */}
             {paymentMethod === 'bank_transfer' && (
               <div>
-                <label className="block text-xs font-semibold text-teal-300/80 mb-1">
-                  Receiving Bank Account <span className="text-rose-400">*</span>
+                <label className="block text-xs font-semibold text-[#8fa89e] mb-1">
+                  Receiving Bank Account <span className="text-[#fb7185]">*</span>
                 </label>
                 <select
-                  className="w-full px-3 py-2 bg-teal-950/60 border border-teal-800/50 rounded-xl text-sm text-white focus:outline-none focus:border-teal-500"
+                  className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white focus:outline-none focus:border-[#38d4c5]"
                   value={bankAccountId}
                   onChange={(e) => setBankAccountId(e.target.value)}
                 >
@@ -1124,12 +1356,12 @@ export function CustomerReceivablesPage() {
             {/* Card Ref */}
             {paymentMethod === 'card' && (
               <div>
-                <label className="block text-xs font-semibold text-teal-300/80 mb-1">
+                <label className="block text-xs font-semibold text-[#8fa89e] mb-1">
                   Card POS Approval Code / Reference #
                 </label>
                 <input
                   type="text"
-                  className="w-full px-3 py-2 bg-teal-950/60 border border-teal-800/50 rounded-xl text-sm text-white focus:outline-none focus:border-teal-500"
+                  className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white focus:outline-none focus:border-[#38d4c5]"
                   placeholder="e.g. AUTH-882941"
                   value={cardReference}
                   onChange={(e) => setCardReference(e.target.value)}
@@ -1141,23 +1373,23 @@ export function CustomerReceivablesPage() {
             {paymentMethod === 'cheque' && (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-teal-300/80 mb-1">
-                    Cheque Number <span className="text-rose-400">*</span>
+                  <label className="block text-xs font-semibold text-[#8fa89e] mb-1">
+                    Cheque Number <span className="text-[#fb7185]">*</span>
                   </label>
                   <input
                     type="text"
-                    className="w-full px-3 py-2 bg-teal-950/60 border border-teal-800/50 rounded-xl text-sm text-white focus:outline-none focus:border-teal-500"
+                    className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white focus:outline-none focus:border-[#38d4c5]"
                     placeholder="e.g. CHQ-004921"
                     value={chequeNo}
                     onChange={(e) => setChequeNo(e.target.value)}
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-teal-300/80 mb-1">
+                  <label className="block text-xs font-semibold text-[#8fa89e] mb-1">
                     Deposit Bank Account
                   </label>
                   <select
-                    className="w-full px-3 py-2 bg-teal-950/60 border border-teal-800/50 rounded-xl text-sm text-white focus:outline-none focus:border-teal-500"
+                    className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white focus:outline-none focus:border-[#38d4c5]"
                     value={bankAccountId}
                     onChange={(e) => setBankAccountId(e.target.value)}
                   >
@@ -1175,15 +1407,15 @@ export function CustomerReceivablesPage() {
 
             {/* Open Invoices Table */}
             {selectedCustomerId && (
-              <div className="space-y-2 pt-2 border-t border-teal-900/50">
+              <div className="space-y-2 pt-2 border-t border-[#164e48]">
                 <div className="flex items-center justify-between">
-                  <div className="text-xs font-bold text-teal-300 uppercase tracking-wider">
+                  <div className="text-xs font-bold text-[#38d4c5] uppercase tracking-wider">
                     Open Sales Invoices for Allocation
                   </div>
                   {receiptAmount > 0 && unpaidInvoices && unpaidInvoices.length > 0 && (
                     <button
                       type="button"
-                      className="text-xs text-emerald-400 font-semibold hover:underline flex items-center gap-1"
+                      className="text-xs text-[#34d399] font-semibold hover:underline flex items-center gap-1 cursor-pointer"
                       onClick={() => handleAutoAllocate(receiptAmount)}
                     >
                       <Check className="w-3.5 h-3.5" />
@@ -1193,14 +1425,14 @@ export function CustomerReceivablesPage() {
                 </div>
 
                 {loadingInvoices ? (
-                  <div className="p-4 text-center text-xs text-teal-300/60">
-                    <RefreshCw className="w-4 h-4 animate-spin mx-auto mb-1 text-teal-400" />
+                  <div className="p-4 text-center text-xs text-[#7aa5a0]">
+                    <RefreshCw className="w-4 h-4 animate-spin mx-auto mb-1 text-[#38d4c5]" />
                     Fetching unpaid invoices...
                   </div>
                 ) : unpaidInvoices && unpaidInvoices.length > 0 ? (
-                  <div className="border border-teal-800/50 rounded-xl overflow-hidden max-h-48 overflow-y-auto">
+                  <div className="border border-[#164e48] rounded-xl overflow-hidden max-h-48 overflow-y-auto">
                     <table className="w-full text-xs text-left border-collapse">
-                      <thead className="bg-teal-950/80 text-teal-300/80 border-b border-teal-800/50 sticky top-0">
+                      <thead className="bg-[#021110] text-[#8fa89e] border-b border-[#164e48] sticky top-0">
                         <tr>
                           <th className="p-2.5">Invoice #</th>
                           <th className="p-2.5">Date</th>
@@ -1209,19 +1441,19 @@ export function CustomerReceivablesPage() {
                           <th className="p-2.5 text-right">Allocation (LKR)</th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-teal-900/30">
+                      <tbody className="divide-y divide-[#164e48]/30">
                         {unpaidInvoices.map((inv) => (
-                          <tr key={inv.id} className="hover:bg-teal-900/20">
+                          <tr key={inv.id} className="hover:bg-[#061e1c]">
                             <td className="p-2.5 font-mono font-semibold text-white">
                               {inv.invoice_number}
                             </td>
-                            <td className="p-2.5 text-teal-300/70">
+                            <td className="p-2.5 text-[#a0c4c0]">
                               {formatBusinessDate(inv.invoice_date)}
                             </td>
-                            <td className="p-2.5 text-right text-teal-200">
+                            <td className="p-2.5 text-right text-[#a0c4c0] font-mono">
                               {formatLkr(inv.grand_total)}
                             </td>
-                            <td className="p-2.5 text-right font-bold text-rose-300 font-mono">
+                            <td className="p-2.5 text-right font-bold text-[#fb7185] font-mono">
                               {formatLkr(inv.balance_amount)}
                             </td>
                             <td className="p-2.5 text-right">
@@ -1230,7 +1462,7 @@ export function CustomerReceivablesPage() {
                                 min="0"
                                 max={inv.balance_amount}
                                 step="0.01"
-                                className="w-28 px-2 py-1 bg-teal-950/80 border border-teal-700/60 rounded-lg text-right font-mono font-bold text-emerald-300 focus:outline-none focus:border-teal-400"
+                                className="w-28 px-2 py-1 bg-[#021110] border border-[#164e48] rounded-lg text-right font-mono font-bold text-emerald-400 focus:outline-none focus:border-[#38d4c5]"
                                 value={allocations[inv.id] ?? 0}
                                 onChange={(e) => {
                                   const val = Math.min(inv.balance_amount, parseFloat(e.target.value) || 0)
@@ -1244,15 +1476,15 @@ export function CustomerReceivablesPage() {
                     </table>
                   </div>
                 ) : (
-                  <div className="p-4 bg-teal-950/40 border border-teal-800/30 rounded-xl text-center text-xs text-teal-300/70">
+                  <div className="p-4 bg-[#061e1c] border border-[#164e48] rounded-xl text-center text-xs text-[#7aa5a0]">
                     No open invoices found. The full payment will be posted on-account as customer credit advance.
                   </div>
                 )}
 
                 {/* Allocation Summary Bar */}
-                <div className="p-3 bg-teal-950/60 border border-teal-800/40 rounded-xl text-xs flex justify-between font-mono">
-                  <span className="text-teal-200">
-                    Allocated: <strong>{formatLkr(allocatedTotal)}</strong>
+                <div className="p-3 bg-[#061e1c] border border-[#164e48] rounded-xl text-xs flex justify-between font-mono">
+                  <span className="text-[#a0c4c0]">
+                    Allocated: <strong className="text-white">{formatLkr(allocatedTotal)}</strong>
                   </span>
                   <span className={unallocatedAmount > 0 ? 'text-amber-300 font-bold' : 'text-emerald-400'}>
                     On Account / Advance: {formatLkr(unallocatedAmount)}
@@ -1263,12 +1495,12 @@ export function CustomerReceivablesPage() {
 
             {/* Notes */}
             <div>
-              <label className="block text-xs font-semibold text-teal-300/80 mb-1">
+              <label className="block text-xs font-semibold text-[#8fa89e] mb-1">
                 Receipt Remarks / Notes
               </label>
               <input
                 type="text"
-                className="w-full px-3 py-2 bg-teal-950/60 border border-teal-800/50 rounded-xl text-sm text-white focus:outline-none focus:border-teal-500"
+                className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white focus:outline-none focus:border-[#38d4c5]"
                 placeholder="Payment memo, counter details, or customer notes..."
                 value={receiptNotes}
                 onChange={(e) => setReceiptNotes(e.target.value)}
@@ -1276,17 +1508,17 @@ export function CustomerReceivablesPage() {
             </div>
 
             {/* Modal Actions */}
-            <div className="flex justify-end gap-3 pt-4 border-t border-teal-800/50">
+            <div className="flex justify-end gap-3 pt-4 border-t border-[#164e48]">
               <button
                 type="button"
-                className="px-4 py-2 rounded-xl text-xs font-medium text-teal-300 hover:text-white bg-teal-950/60 border border-teal-800/40 transition"
+                className="px-4 py-2 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-white bg-[#061e1c] border border-[#164e48] transition cursor-pointer"
                 onClick={() => setIsReceiptModalOpen(false)}
               >
                 Cancel
               </button>
               <button
                 type="button"
-                className="px-5 py-2 rounded-xl text-xs font-semibold text-white bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 disabled:opacity-40 disabled:cursor-not-allowed shadow-lg shadow-emerald-950/50 flex items-center gap-2 transition"
+                className="px-5 py-2 rounded-xl text-xs font-bold text-[#021110] bg-gradient-to-r from-[#10b981] to-[#059669] hover:brightness-110 disabled:opacity-40 disabled:cursor-not-allowed shadow-md shadow-[#10b981]/20 flex items-center gap-2 transition cursor-pointer"
                 disabled={receiptMutation.isPending || !selectedCustomerId || receiptAmount <= 0}
                 onClick={() => {
                   if (paymentMethod === 'bank_transfer' && !bankAccountId) {
@@ -1335,8 +1567,11 @@ export function CustomerReceivablesPage() {
       {/* MODAL: PRINTABLE OFFICIAL PAYMENT RECEIPT VOUCHER                   */}
       {/* ═══════════════════════════════════════════════════════════════════ */}
       {printedReceipt && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm overflow-y-auto">
-          <div className="bg-white text-slate-900 rounded-2xl max-w-2xl w-full p-8 shadow-2xl my-8 space-y-6 print:p-0 print:m-0 print:shadow-none print:w-full">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm overflow-y-auto no-print">
+          <div
+            id="customer-receipt-voucher-printable"
+            className="bg-white text-slate-900 rounded-2xl max-w-2xl w-full p-8 shadow-2xl my-8 space-y-6 print:p-0 print:m-0 print:shadow-none print:w-full"
+          >
             {/* Action Bar (Hidden in Print) */}
             <div className="flex items-center justify-between border-b pb-4 no-print">
               <div className="flex items-center gap-2 text-slate-700">
@@ -1345,15 +1580,17 @@ export function CustomerReceivablesPage() {
               </div>
               <div className="flex items-center gap-2">
                 <button
+                  type="button"
                   onClick={() => window.print()}
-                  className="px-4 py-1.5 bg-teal-700 hover:bg-teal-800 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow"
+                  className="px-4 py-1.5 bg-teal-700 hover:bg-teal-800 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow cursor-pointer"
                 >
                   <Printer className="w-4 h-4" />
                   Print / Save PDF
                 </button>
                 <button
+                  type="button"
                   onClick={() => setPrintedReceipt(null)}
-                  className="px-3 py-1.5 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded-lg text-xs font-semibold"
+                  className="px-3 py-1.5 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded-lg text-xs font-semibold cursor-pointer"
                 >
                   Close
                 </button>
@@ -1363,7 +1600,7 @@ export function CustomerReceivablesPage() {
             {/* Branded Receipt Header */}
             <div className="flex items-start justify-between border-b border-slate-200 pb-5">
               <div>
-                <h1 className="text-2xl font-black text-teal-900 tracking-tight">BABY BLOOM</h1>
+                <h1 className="text-2xl font-black text-teal-900 tracking-tight">BABY BLOOM (PVT) LTD</h1>
                 <p className="text-xs text-slate-500 font-medium">Premium Maternity &amp; Baby Care</p>
                 <p className="text-[11px] text-slate-600 mt-1">
                   124 Galle Road, Colombo 03, Sri Lanka <br />
@@ -1372,7 +1609,7 @@ export function CustomerReceivablesPage() {
               </div>
               <div className="text-right">
                 <div className="inline-block px-3 py-1 bg-emerald-50 border border-emerald-300 rounded text-emerald-900 text-xs font-bold uppercase tracking-wider">
-                  Payment Receipt
+                  Official Payment Receipt
                 </div>
                 <div className="text-xs text-slate-600 mt-2 space-y-0.5 font-mono">
                   <div>
@@ -1472,6 +1709,16 @@ export function CustomerReceivablesPage() {
               </span>
             </div>
 
+            {/* Amount in English Words */}
+            <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 text-xs">
+              <span className="font-bold text-slate-600 uppercase tracking-wider text-[10px] block mb-0.5">
+                Amount in Words:
+              </span>
+              <span className="font-bold text-teal-950 italic text-sm">
+                {numberToWords(printedReceipt.amount)}
+              </span>
+            </div>
+
             {/* Signature & Confirmation */}
             <div className="border-t border-slate-200 pt-6 flex items-center justify-between text-[11px] text-slate-500">
               <div className="space-y-1">
@@ -1486,6 +1733,123 @@ export function CustomerReceivablesPage() {
           </div>
         </div>
       )}
+
+      {/* ── PRINTABLE LAYOUT 1: CUSTOMER RECEIVABLES & AGING REGISTER ─────── */}
+      <div id="customer-receivables-register-printable" className="hidden">
+        <div style={{ fontFamily: 'Arial, sans-serif', color: '#000', padding: '10mm', fontSize: '10px' }}>
+          <div style={{ borderBottom: '2px solid #000', paddingBottom: '10px', marginBottom: '15px' }}>
+            <h1 style={{ fontSize: '18px', fontWeight: 'bold', margin: 0 }}>BABY BLOOM (PVT) LTD</h1>
+            <h2 style={{ fontSize: '13px', margin: '4px 0 0 0', textTransform: 'uppercase' }}>
+              Customer Receivables &amp; Debtor Aging Schedule
+            </h2>
+            <div style={{ fontSize: '10px', color: '#555', marginTop: '2px' }}>
+              Generated on {new Date().toLocaleString()} &bull; Total Debtors: {filteredReceivables.length}
+            </div>
+          </div>
+
+          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '9px' }}>
+            <thead>
+              <tr style={{ background: '#f0f0f0', borderTop: '1px solid #000', borderBottom: '1px solid #000' }}>
+                <th style={{ padding: '6px', textAlign: 'left' }}>Customer Name</th>
+                <th style={{ padding: '6px', textAlign: 'left' }}>Code</th>
+                <th style={{ padding: '6px', textAlign: 'left' }}>Phone</th>
+                <th style={{ padding: '6px', textAlign: 'right' }}>Credit Limit</th>
+                <th style={{ padding: '6px', textAlign: 'right' }}>Total Outstanding</th>
+                <th style={{ padding: '6px', textAlign: 'right' }}>Overdue Amount</th>
+                <th style={{ padding: '6px', textAlign: 'center' }}>Last Transaction</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filteredReceivables.map((c) => (
+                <tr key={c.customer_id} style={{ borderBottom: '1px solid #ddd' }}>
+                  <td style={{ padding: '5px 6px', fontWeight: 'bold' }}>{c.customer_name}</td>
+                  <td style={{ padding: '5px 6px', fontFamily: 'monospace' }}>{c.customer_code}</td>
+                  <td style={{ padding: '5px 6px' }}>{c.phone || '—'}</td>
+                  <td style={{ padding: '5px 6px', textAlign: 'right' }}>
+                    {c.credit_limit ? formatLkr(c.credit_limit) : 'No Limit'}
+                  </td>
+                  <td style={{ padding: '5px 6px', textAlign: 'right', fontWeight: 'bold' }}>
+                    {formatLkr(c.total_outstanding)}
+                  </td>
+                  <td style={{ padding: '5px 6px', textAlign: 'right', color: Number(c.overdue_amount || 0) > 0 ? '#b91c1c' : '#000' }}>
+                    {Number(c.overdue_amount || 0) > 0 ? formatLkr(c.overdue_amount) : 'Nil'}
+                  </td>
+                  <td style={{ padding: '5px 6px', textAlign: 'center' }}>
+                    {c.last_transaction_date ? formatBusinessDate(c.last_transaction_date) : '—'}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+            <tfoot>
+              <tr style={{ borderTop: '2px solid #000', borderBottom: '2px solid #000', background: '#fafafa', fontWeight: 'bold' }}>
+                <td colSpan={4} style={{ padding: '8px', textAlign: 'right' }}>TOTAL RECEIVABLES:</td>
+                <td style={{ padding: '8px', textAlign: 'right' }}>
+                  {formatLkr(filteredReceivables.reduce((s, c) => s + (Number(c.total_outstanding) || 0), 0))}
+                </td>
+                <td style={{ padding: '8px', textAlign: 'right', color: '#b91c1c' }}>
+                  {formatLkr(filteredReceivables.reduce((s, c) => s + (Number(c.overdue_amount) || 0), 0))}
+                </td>
+                <td></td>
+              </tr>
+            </tfoot>
+          </table>
+        </div>
+      </div>
+
+      {/* ── PRINTABLE LAYOUT 2: PAYMENT RECEIPTS LOG REGISTER ─────────────── */}
+      <div id="customer-receipts-register-printable" className="hidden">
+        <div style={{ fontFamily: 'Arial, sans-serif', color: '#000', padding: '10mm', fontSize: '10px' }}>
+          <div style={{ borderBottom: '2px solid #000', paddingBottom: '10px', marginBottom: '15px' }}>
+            <h1 style={{ fontSize: '18px', fontWeight: 'bold', margin: 0 }}>BABY BLOOM (PVT) LTD</h1>
+            <h2 style={{ fontSize: '13px', margin: '4px 0 0 0', textTransform: 'uppercase' }}>
+              Customer Payment Receipts Register &amp; Settlement Log
+            </h2>
+            <div style={{ fontSize: '10px', color: '#555', marginTop: '2px' }}>
+              Generated on {new Date().toLocaleString()} &bull; Total Receipts: {filteredReceipts.length}
+            </div>
+          </div>
+
+          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '9px' }}>
+            <thead>
+              <tr style={{ background: '#f0f0f0', borderTop: '1px solid #000', borderBottom: '1px solid #000' }}>
+                <th style={{ padding: '6px', textAlign: 'left' }}>Receipt #</th>
+                <th style={{ padding: '6px', textAlign: 'left' }}>Date</th>
+                <th style={{ padding: '6px', textAlign: 'left' }}>Customer</th>
+                <th style={{ padding: '6px', textAlign: 'left' }}>Tender</th>
+                <th style={{ padding: '6px', textAlign: 'left' }}>Allocations / Reference</th>
+                <th style={{ padding: '6px', textAlign: 'center' }}>Status</th>
+                <th style={{ padding: '6px', textAlign: 'right' }}>Amount (LKR)</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filteredReceipts.map((r) => (
+                <tr key={r.id} style={{ borderBottom: '1px solid #ddd' }}>
+                  <td style={{ padding: '5px 6px', fontFamily: 'monospace', fontWeight: 'bold' }}>{r.receipt_number}</td>
+                  <td style={{ padding: '5px 6px' }}>{formatBusinessDate(r.receipt_date)}</td>
+                  <td style={{ padding: '5px 6px', fontWeight: 'bold' }}>{r.customer?.name} ({r.customer?.customer_code})</td>
+                  <td style={{ padding: '5px 6px', textTransform: 'uppercase' }}>{r.payment_method.replace(/_/g, ' ')}</td>
+                  <td style={{ padding: '5px 6px' }}>
+                    {r.allocations && r.allocations.length > 0
+                      ? `${r.allocations.length} inv (${r.allocations.map(a => a.invoice?.invoice_number).filter(Boolean).join(', ')})`
+                      : r.card_reference || r.notes || 'On-Account Advance'}
+                  </td>
+                  <td style={{ padding: '5px 6px', textAlign: 'center', textTransform: 'uppercase' }}>{r.status}</td>
+                  <td style={{ padding: '5px 6px', textAlign: 'right', fontWeight: 'bold' }}>{formatLkr(r.amount)}</td>
+                </tr>
+              ))}
+            </tbody>
+            <tfoot>
+              <tr style={{ borderTop: '2px solid #000', borderBottom: '2px solid #000', background: '#fafafa', fontWeight: 'bold' }}>
+                <td colSpan={6} style={{ padding: '8px', textAlign: 'right' }}>TOTAL RECEIPTS COLLECTED:</td>
+                <td style={{ padding: '8px', textAlign: 'right' }}>
+                  {formatLkr(filteredReceipts.reduce((s, r) => s + (Number(r.amount) || 0), 0))}
+                </td>
+              </tr>
+            </tfoot>
+          </table>
+        </div>
+      </div>
     </div>
   )
 }
+export default CustomerReceivablesPage

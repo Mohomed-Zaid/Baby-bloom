@@ -1,9 +1,15 @@
 import { requireSupabase,throwOnError } from './client'
-import { MOCK_PRODUCTS, MOCK_VENDORS, MOCK_BRANCHES } from './mockData'
+import { isBackendOffline } from '../lib/supabase'
+import { MOCK_PRODUCTS, MOCK_VENDORS, MOCK_BRANCHES, MOCK_WAREHOUSES, MOCK_LOCATIONS } from './mockData'
+import { getStoredProductsList } from './products'
+import { getStockBalanceOverrides, saveStockBalanceOverride } from './inventory'
 import type { PurchaseActionResult,PurchaseItemRow,PurchasePayment,PurchaseProduct,PurchaseReturnRow,PurchaseReturnItemDetail,ListReturnsOptions,PurchaseRow,ReturnEligibility,SupplierBalance,SupplierStatement } from '../types/purchasing'
 
 type Page<T>={rows:T[];count:number};type RpcResult={data:unknown;error:{message:string}|null}
-const rpc=(name:string,args:Record<string,unknown>)=>(requireSupabase().rpc as unknown as (n:string,a:Record<string,unknown>)=>Promise<RpcResult>)(name,args)
+const rpc=async(name:string,args:Record<string,unknown>):Promise<RpcResult>=>{
+  if (isBackendOffline()) return { data: null, error: { message: 'Offline mode' } }
+  return (requireSupabase().rpc as unknown as (n:string,a:Record<string,unknown>)=>Promise<RpcResult>)(name,args)
+}
 const safe=(value:string)=>value.replaceAll(',',' ').replaceAll('%','\\%')
 const isUuid = (str: string | null | undefined): boolean =>
   typeof str === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(str)
@@ -15,36 +21,37 @@ export async function listPurchaseProducts(search='', locationId?: string):Promi
 
   let products: PurchaseProduct[] = []
 
-  // 1. Try purchase_product_search view first
-  try {
-    let q = supabase.from('purchase_product_search').select('*').order('product_name').limit(100)
-    if (trimmed) {
-      // Check if any variant matches in product_barcodes table
-      const { data: pbMatches } = await (supabase as any)
-        .from('product_barcodes')
-        .select('product_variant_id')
-        .ilike('barcode', `%${s}%`)
-        .limit(30)
+  // 1. Try purchase_product_search view first (only when backend is online & authenticated)
+  if (!isBackendOffline()) {
+    try {
+      let q = supabase.from('purchase_product_search').select('*').order('product_name').limit(100)
+      if (trimmed) {
+        const { data: pbMatches } = await (supabase as any)
+          .from('product_barcodes')
+          .select('product_variant_id')
+          .ilike('barcode', `%${s}%`)
+          .limit(30)
 
-      const extraVariantIds = ((pbMatches ?? []) as Array<{ product_variant_id: string }>).map(m => m.product_variant_id)
-      let orClause = `product_code.ilike.%${s}%,product_name.ilike.%${s}%,sku.ilike.%${s}%,barcode.ilike.%${s}%`
-      if (extraVariantIds.length > 0) {
-        orClause += `,product_variant_id.in.(${extraVariantIds.join(',')})`
+        const extraVariantIds = ((pbMatches ?? []) as Array<{ product_variant_id: string }>).map(m => m.product_variant_id)
+        let orClause = `product_code.ilike.%${s}%,product_name.ilike.%${s}%,sku.ilike.%${s}%,barcode.ilike.%${s}%`
+        if (extraVariantIds.length > 0) {
+          orClause += `,product_variant_id.in.(${extraVariantIds.join(',')})`
+        }
+        q = q.or(orClause)
       }
-      q = q.or(orClause)
+      const { data, error } = await q
+      if (!error && data && data.length > 0) {
+        products = data as unknown as PurchaseProduct[]
+      } else if (!error && data) {
+        products = []
+      }
+    } catch {
+      // view might be missing from schema cache, fall back
     }
-    const { data, error } = await q
-    if (!error && data && data.length > 0) {
-      products = data as unknown as PurchaseProduct[]
-    } else if (!error && data) {
-      products = []
-    }
-  } catch {
-    // view might be missing from schema cache, fall back
   }
 
   // 2. Fallback to pos_product_search if purchase_product_search didn't yield
-  if (products.length === 0) {
+  if (products.length === 0 && !isBackendOffline()) {
     try {
       let q2 = supabase.from('pos_product_search').select('*').order('product_name').limit(100)
       if (trimmed) {
@@ -90,7 +97,7 @@ export async function listPurchaseProducts(search='', locationId?: string):Promi
   }
 
   // 3. Fallback to direct product_variants query
-  if (products.length === 0) {
+  if (products.length === 0 && !isBackendOffline()) {
     try {
       let q3 = supabase
         .from('product_variants')
@@ -144,45 +151,82 @@ export async function listPurchaseProducts(search='', locationId?: string):Promi
     }
   }
 
-  // Fallback to MOCK_PRODUCTS variants if offline or empty database
+  // Fallback to MOCK_PRODUCTS variants + custom products if offline or empty database
   if (products.length === 0 && Array.isArray(MOCK_PRODUCTS) && MOCK_PRODUCTS.length > 0) {
-    products = MOCK_PRODUCTS.flatMap((p: any) => {
-      const vars = p.variants && p.variants.length > 0 ? p.variants : [{ id: `var-${p.id}`, sku: p.sku || `SKU-${p.id}`, barcode: p.barcode || '88510000', retail_price: p.price || 1500, wholesale_price: 1300, purchase_price: 1000 }]
-      return vars.map((v: any) => ({
+    const overrides = getStockBalanceOverrides()
+    const baseProducts: PurchaseProduct[] = MOCK_PRODUCTS.map((p: any) => {
+      const ov = overrides[p.id]
+      const onHand = ov?.available_quantity !== undefined ? ov.available_quantity : Number(p.available_quantity ?? 25)
+      const unitCost = ov?.weighted_average_cost !== undefined ? ov.weighted_average_cost : Number(p.cost_price ?? (p.retail_price ? p.retail_price * 0.72 : 1000))
+      const retailPrice = ov?.retail_price !== undefined ? ov.retail_price : Number(p.retail_price ?? 1500)
+      return {
         company_id: 'company-babybloom',
-        product_variant_id: v.id || `var-${p.id}`,
-        product_id: p.id,
-        product_code: p.code || p.id,
-        product_name: p.name,
-        variant_name: v.name || 'Standard Pack',
-        sku: v.sku || p.sku || 'SKU-001',
-        barcode: v.barcode || p.barcode || null,
+        product_variant_id: p.id,
+        product_id: p.product_id || p.id,
+        product_code: p.sku ? p.sku.split('-').slice(0, 2).join('-') : p.id,
+        product_name: p.product_name || p.name || 'Product Item',
+        variant_name: p.variant_name || 'Standard Pack',
+        sku: p.sku || `SKU-${p.id}`,
+        barcode: p.barcode || null,
         base_unit_id: 'unit-pcs',
         unit_name: 'Pcs',
-        preferred_vendor_id: null,
-        preferred_vendor_name: null,
-        reorder_level: 5,
-        retail_price: Number(v.retail_price ?? p.price ?? 0),
-        wholesale_price: Number(v.wholesale_price ?? 0),
-        last_purchase_cost: Number(v.purchase_price ?? (p.price ? p.price * 0.75 : 0)),
-        available_quantity: 45,
-        company_available_quantity: 120,
-      }))
+        preferred_vendor_id: 'vend-softlogic',
+        preferred_vendor_name: 'Softlogic Baby Essentials Ltd',
+        reorder_level: ov?.reorder_level !== undefined ? ov.reorder_level : 10,
+        retail_price: retailPrice,
+        wholesale_price: Math.round(retailPrice * 0.88),
+        last_purchase_cost: unitCost,
+        available_quantity: onHand,
+        company_available_quantity: onHand,
+      }
     })
+
+    const storedCustom = getStoredProductsList()
+      .filter((sp: any) => !baseProducts.some(bp => bp.product_id === sp.id || bp.sku === sp.product_code))
+      .map((sp: any) => {
+        const varId = `var-${sp.id}`
+        const ov = overrides[varId]
+        const onHand = ov?.available_quantity !== undefined ? ov.available_quantity : Number(sp.opening_stock ?? 18)
+        const unitCost = ov?.weighted_average_cost !== undefined ? ov.weighted_average_cost : Number(sp.cost_price ?? 1250)
+        const retailPrice = ov?.retail_price !== undefined ? ov.retail_price : Number(sp.retail_price ?? 1850)
+        return {
+          company_id: 'company-babybloom',
+          product_variant_id: varId,
+          product_id: sp.id,
+          product_code: sp.product_code || `PRD-${sp.id}`,
+          product_name: sp.name || 'Custom Product',
+          variant_name: 'Standard Retail Pack',
+          sku: sp.product_code || `SKU-${sp.id}`,
+          barcode: sp.barcode || null,
+          base_unit_id: sp.base_unit_id || 'unit-pcs',
+          unit_name: sp.unit_symbol || 'Pcs',
+          preferred_vendor_id: sp.preferred_vendor_id || 'vend-softlogic',
+          preferred_vendor_name: sp.preferred_vendor_name || 'Softlogic Baby Essentials Ltd',
+          reorder_level: ov?.reorder_level !== undefined ? ov.reorder_level : Number(sp.reorder_level ?? 10),
+          retail_price: retailPrice,
+          wholesale_price: Number(sp.wholesale_price ?? Math.round(retailPrice * 0.88)),
+          last_purchase_cost: unitCost,
+          available_quantity: onHand,
+          company_available_quantity: onHand,
+        }
+      })
+
+    products = [...storedCustom, ...baseProducts]
 
     if (trimmed) {
       const qLower = trimmed.toLowerCase()
       products = products.filter(p =>
-        p.product_name.toLowerCase().includes(qLower) ||
-        p.product_code.toLowerCase().includes(qLower) ||
-        p.sku.toLowerCase().includes(qLower) ||
+        (p.product_name || '').toLowerCase().includes(qLower) ||
+        (p.variant_name || '').toLowerCase().includes(qLower) ||
+        (p.product_code || '').toLowerCase().includes(qLower) ||
+        (p.sku || '').toLowerCase().includes(qLower) ||
         (p.barcode && p.barcode.toLowerCase().includes(qLower))
       )
     }
   }
 
   // If locationId provided, query location-specific stock from current_stock
-  if (locationId && products.length > 0) {
+  if (locationId && products.length > 0 && !isBackendOffline()) {
     try {
       const variantIds = products.map(p => p.product_variant_id)
       const { data: stockData } = await supabase
@@ -910,6 +954,44 @@ export const MOCK_PURCHASES_DATA: Array<{
   },
 ]
 
+const CUSTOM_PURCHASES_KEY = 'bb_custom_purchases_v1'
+
+function loadPersistedPurchases(): Array<{
+  header: PurchaseRow
+  items: PurchaseItemRow[]
+  payments: PurchasePayment[]
+}> {
+  try {
+    const raw = localStorage.getItem(CUSTOM_PURCHASES_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed : []
+  } catch {
+    return []
+  }
+}
+
+function savePersistedPurchases(list: Array<{
+  header: PurchaseRow
+  items: PurchaseItemRow[]
+  payments: PurchasePayment[]
+}>) {
+  try {
+    localStorage.setItem(CUSTOM_PURCHASES_KEY, JSON.stringify(list))
+  } catch {}
+}
+
+export function getAllLocalPurchases(): Array<{
+  header: PurchaseRow
+  items: PurchaseItemRow[]
+  payments: PurchasePayment[]
+}> {
+  const persisted = loadPersistedPurchases()
+  const persistedIds = new Set(persisted.map(p => p.header.id))
+  const defaults = MOCK_PURCHASES_DATA.filter(p => !persistedIds.has(p.header.id))
+  return [...persisted, ...defaults]
+}
+
 export async function createPurchaseDraft(header:Record<string,unknown>,items:Record<string,unknown>[],payments:Record<string,unknown>[]){
   try {
     const{data,error}=await rpc('create_purchase_draft',{p_header:header,p_items:items,p_payments:payments});
@@ -917,89 +999,205 @@ export async function createPurchaseDraft(header:Record<string,unknown>,items:Re
   } catch {}
 
   const newId = `pur-${Date.now()}`
-  const docNum = `PO-2026-${Math.floor(1000 + Math.random() * 9000)}`
+  const docNum = (header.purchase_number as string) || `PO-2026-${Math.floor(1000 + Math.random() * 9000)}`
   const vendorId = (header.vendor_id as string) || 'vend-softlogic'
-  const vendor = MOCK_VENDORS.find(v => v.id === vendorId) ?? MOCK_VENDORS[0] ?? { id: vendorId, name: 'Vendor', vendor_code: 'VEND' }
+  let vendor = MOCK_VENDORS.find(v => v.id === vendorId)
+  if (!vendor && vendorId && !isBackendOffline()) {
+    try {
+      const { data: vData } = await requireSupabase()
+        .from('vendors')
+        .select('id, vendor_code, name, phone, email, current_balance')
+        .eq('id', vendorId)
+        .maybeSingle()
+      if (vData) {
+        const vd = vData as unknown as {
+          id: string
+          vendor_code?: string
+          name?: string
+          phone?: string
+          email?: string
+          current_balance?: number
+        }
+        vendor = {
+          id: vd.id,
+          vendor_code: vd.vendor_code || 'VEND',
+          name: vd.name || (header.vendor_name as string) || 'Supplier',
+          phone: vd.phone || '',
+          email: vd.email || '',
+          current_balance: Number(vd.current_balance || 0),
+          is_active: true,
+        }
+      }
+    } catch {}
+  }
+  if (!vendor) {
+    vendor = {
+      id: vendorId,
+      name: (header.vendor_name as string) || 'Supplier',
+      vendor_code: (header.vendor_code as string) || 'VEND',
+      phone: '',
+      email: '',
+      current_balance: 0,
+      is_active: true,
+    }
+  }
   const branchId = (header.branch_id as string) || 'branch-colombo'
-  const branch = MOCK_BRANCHES.find(b => b.id === branchId) ?? MOCK_BRANCHES[0] ?? { id: branchId, name: 'Main Branch' }
+  const branch = MOCK_BRANCHES.find(b => b.id === branchId) ?? MOCK_BRANCHES[0] ?? { id: branchId, name: 'Main Flagship Store - Colombo 03' }
+  const warehouseId = (header.warehouse_id as string) || 'wh-colombo-main'
+  const warehouse = MOCK_WAREHOUSES.find(w => w.id === warehouseId) ?? MOCK_WAREHOUSES[0] ?? { id: warehouseId, name: 'Colombo Central Warehouse' }
+  const locationId = (header.stock_location_id as string) || 'loc-floor-col'
+  const location = MOCK_LOCATIONS.find(l => l.id === locationId) ?? MOCK_LOCATIONS[0] ?? { id: locationId, name: 'Ground Floor Racks A & B' }
 
-  const total = items.reduce((s, it) => s + (Number(it.quantity || 0) * Number(it.unit_cost || 0)), 0)
+  let subtotal = 0
+  let itemDiscountTotal = 0
+
+  const mappedItems: PurchaseItemRow[] = items.map((it, idx) => {
+    const qty = Number(it.quantity || 1)
+    const freeQty = Number(it.free_quantity || 0)
+    const unitCost = Number(it.unit_cost || 0)
+    const gross = qty * unitCost
+    const discType = ((it.discount_type as string) || 'none') as 'none' | 'percentage' | 'fixed'
+    const discVal = Number(it.discount_value || 0)
+    const discAmt = discType === 'percentage' ? (gross * discVal) / 100 : discType === 'fixed' ? discVal : 0
+    const lineSub = Math.max(0, gross - discAmt)
+    const taxRate = Number(it.tax_rate || 0)
+    const taxAmt = (lineSub * taxRate) / 100
+    const lineTotal = lineSub + taxAmt
+
+    subtotal += gross
+    itemDiscountTotal += discAmt
+
+    const mockProd = MOCK_PRODUCTS.find(mp => mp.id === it.product_variant_id)
+    const totalUnits = qty + freeQty
+    const finalUnitCost = totalUnits > 0 ? lineTotal / totalUnits : unitCost
+
+    return {
+      id: `pi-${Date.now()}-${idx}`,
+      purchase_id: newId,
+      product_variant_id: (it.product_variant_id as string) || 'pv-001',
+      unit_id: (it.unit_id as string) || 'unit-pcs',
+      quantity: qty,
+      free_quantity: freeQty,
+      unit_cost: unitCost,
+      discount_type: discType,
+      discount_value: discVal,
+      discount_amount: discAmt,
+      tax_rate: taxRate,
+      tax_amount: taxAmt,
+      line_subtotal: lineSub,
+      line_total: lineTotal,
+      allocated_bill_discount: 0,
+      allocated_extra_cost: 0,
+      final_unit_cost: Number(finalUnitCost.toFixed(2)),
+      batch_reference: (it.batch_reference as string) || null,
+      manufacture_date: (it.manufacture_date as string) || null,
+      expiry_date: (it.expiry_date as string) || null,
+      warranty_days: it.warranty_days ? Number(it.warranty_days) : null,
+      remarks: (it.remarks as string) || null,
+      product_code: (it.product_code as string) || (mockProd?.sku ? mockProd.sku.split('-').slice(0, 2).join('-') : 'PROD'),
+      product_name: (it.product_name as string) || mockProd?.product_name || 'Product Item',
+      variant_name: (it.variant_name as string) || mockProd?.variant_name || 'Standard Pack',
+      sku: (it.sku as string) || mockProd?.sku || 'SKU-001',
+      barcode: (it.barcode as string) || mockProd?.barcode || null,
+      unit_name: 'Pieces',
+      unit_symbol: 'Pcs',
+    }
+  })
+
+  const billDiscType = ((header.bill_discount_type as string) || 'none') as 'none' | 'percentage' | 'fixed'
+  const billDiscVal = Number(header.bill_discount_value || 0)
+  const netAfterItemDisc = Math.max(0, subtotal - itemDiscountTotal)
+  const billDiscAmt = billDiscType === 'percentage'
+    ? (netAfterItemDisc * billDiscVal) / 100
+    : billDiscType === 'fixed'
+      ? billDiscVal
+      : 0
+
+  const shippingCost = Number(header.shipping_cost || 0)
+  const otherCost = Number(header.other_cost || 0)
+  const taxTotal = mappedItems.reduce((s, i) => s + i.tax_amount, 0)
+  const grandTotal = Math.max(0, netAfterItemDisc - billDiscAmt + taxTotal + shippingCost + otherCost)
+
+  const mappedPayments: PurchasePayment[] = (payments || []).map((pm, idx) => ({
+    id: `pay-${Date.now()}-${idx}`,
+    purchase_id: newId,
+    vendor_id: vendor.id,
+    payment_number: `SP-2026-${Math.floor(1000 + Math.random() * 9000)}`,
+    payment_date: (pm.payment_date as string) || (header.purchase_date as string) || (new Date().toISOString().split('T')[0] ?? ''),
+    payment_method: ((pm.payment_method as string) || 'cash') as any,
+    amount: Number(pm.amount || 0),
+    bank_account_id: (pm.bank_account_id as string) || null,
+    cheque_id: (pm.cheque_id as string) || null,
+    reference_number: (pm.reference_number as string) || `REF-${Date.now().toString().slice(-5)}`,
+    notes: (pm.notes as string) || 'Initial settlement on GRN',
+    status: 'posted',
+    clearing_status: 'cleared',
+    vendor_code: vendor.vendor_code,
+    vendor_name: vendor.name,
+    branch_name: branch.name,
+    purchase_number: docNum,
+    bank_account_name: (pm.bank_account_name as string) || null,
+  })).filter(pm => pm.amount > 0)
+
+  const purchaseType = ((header.purchase_type as string) || 'credit') as 'cash' | 'credit' | 'mixed'
+  const explicitPaid = mappedPayments.reduce((s, p) => s + p.amount, 0)
+  const paidAmount = explicitPaid > 0
+    ? explicitPaid
+    : purchaseType === 'cash'
+      ? grandTotal
+      : Number(header.paid_amount || 0)
+  const balanceAmount = Math.max(0, grandTotal - paidAmount)
+  const paymentStatus = balanceAmount <= 0.01 ? 'paid' : paidAmount > 0 ? 'partial' : 'unpaid'
 
   const newPurchase = {
     header: {
       id: newId,
       company_id: 'company-babybloom',
       branch_id: branch.id,
-      warehouse_id: 'wh-colombo-main',
-      stock_location_id: 'loc-floor-col',
+      warehouse_id: warehouse.id,
+      stock_location_id: location.id,
       purchase_number: docNum,
       vendor_invoice_number: (header.vendor_invoice_number as string) || `INV-${Date.now().toString().slice(-4)}`,
       vendor_id: vendor.id,
       purchase_date: (header.purchase_date as string) || (new Date().toISOString().split('T')[0] ?? ''),
       due_date: (header.due_date as string) || (new Date(Date.now() + 30 * 86400 * 1000).toISOString().split('T')[0] ?? ''),
-      purchase_type: ((header.purchase_type as any) || 'credit'),
+      purchase_type: purchaseType,
       status: 'draft' as const,
-      subtotal: total,
-      item_discount_total: 0,
-      bill_discount_type: 'none' as const,
-      bill_discount_value: 0,
-      bill_discount_amount: 0,
-      tax_total: 0,
-      shipping_cost: 0,
-      other_cost: 0,
-      grand_total: total,
-      paid_amount: 0,
-      balance_amount: total,
-      payment_status: 'unpaid',
+      subtotal,
+      item_discount_total: itemDiscountTotal,
+      bill_discount_type: billDiscType,
+      bill_discount_value: billDiscVal,
+      bill_discount_amount: billDiscAmt,
+      tax_total: taxTotal,
+      shipping_cost: shippingCost,
+      other_cost: otherCost,
+      grand_total: grandTotal,
+      paid_amount: paidAmount,
+      balance_amount: balanceAmount,
+      payment_status: paymentStatus,
       returned_amount: 0,
-      notes: (header.notes as string) || 'Newly created supplier order',
-      internal_reference: null,
+      notes: (header.notes as string) || 'Goods Received Note (GRN) posted from Purchase Entry Terminal',
+      internal_reference: (header.internal_reference as string) || null,
       reversal_of_id: null,
       created_at: new Date().toISOString(),
       posted_at: null,
       vendor_code: vendor.vendor_code,
       vendor_name: vendor.name,
       branch_name: branch.name,
-      warehouse_name: 'Colombo Central Warehouse',
-      location_name: 'Ground Floor Racks A & B',
+      warehouse_name: warehouse.name,
+      location_name: location.name,
       created_user: 'Zaid (System Administrator)',
     },
-    items: items.map((it, idx) => ({
-      id: `pi-${Date.now()}-${idx}`,
-      purchase_id: newId,
-      product_variant_id: (it.product_variant_id as string) || 'pv-001',
-      unit_id: 'unit-pcs',
-      quantity: Number(it.quantity || 1),
-      free_quantity: Number(it.free_quantity || 0),
-      unit_cost: Number(it.unit_cost || 0),
-      discount_type: 'none' as const,
-      discount_value: 0,
-      discount_amount: 0,
-      tax_rate: 0,
-      tax_amount: 0,
-      line_subtotal: Number(it.quantity || 1) * Number(it.unit_cost || 0),
-      line_total: Number(it.quantity || 1) * Number(it.unit_cost || 0),
-      allocated_bill_discount: 0,
-      allocated_extra_cost: 0,
-      final_unit_cost: Number(it.unit_cost || 0),
-      batch_reference: (it.batch_reference as string) || null,
-      manufacture_date: null,
-      expiry_date: null,
-      warranty_days: null,
-      remarks: null,
-      product_code: 'PROD',
-      product_name: (it.product_name as string) || 'Product',
-      variant_name: (it.variant_name as string) || 'Standard',
-      sku: 'SKU-001',
-      barcode: null,
-      unit_name: 'Pieces',
-      unit_symbol: 'Pcs',
-    })),
-    payments: [],
+    items: mappedItems,
+    payments: mappedPayments,
   }
 
   MOCK_PURCHASES_DATA.unshift(newPurchase)
-  return { id: newId, document_number: docNum, status: 'draft' as const, grand_total: total }
+  const persisted = loadPersistedPurchases()
+  persisted.unshift(newPurchase)
+  savePersistedPurchases(persisted)
+
+  return { id: newId, document_number: docNum, status: 'draft' as const, grand_total: grandTotal }
 }
 
 export async function createAndPostPurchase(header:Record<string,unknown>,items:Record<string,unknown>[],payments:Record<string,unknown>[]){
@@ -1019,27 +1217,29 @@ export async function createAndPostPurchase(header:Record<string,unknown>,items:
 
 export async function listPurchases(filters:{page?:number;pageSize?:number;search?:string;status?:string;vendorId?:string;branchId?:string;purchaseType?:string;paymentStatus?:string;dateFrom?:string;dateTo?:string}={}):Promise<Page<PurchaseRow>>{
   const page=filters.page??1,size=filters.pageSize??20;
-  const client=requireSupabase();
 
-  try {
-    let q=client.from('purchase_history').select('*',{count:'exact'}).order('purchase_date',{ascending:false}).order('created_at',{ascending:false}).range((page-1)*size,page*size-1);
-    if(filters.search)q=q.or(`purchase_number.ilike.%${safe(filters.search)}%,vendor_invoice_number.ilike.%${safe(filters.search)}%,vendor_name.ilike.%${safe(filters.search)}%`);
-    if(filters.status)q=q.eq('status',filters.status);
-    if(filters.vendorId)q=q.eq('vendor_id',filters.vendorId);
-    if(filters.branchId)q=q.eq('branch_id',filters.branchId);
-    if(filters.purchaseType)q=q.eq('purchase_type',filters.purchaseType);
-    if(filters.paymentStatus)q=q.eq('payment_status',filters.paymentStatus);
-    if(filters.dateFrom)q=q.gte('purchase_date',filters.dateFrom);
-    if(filters.dateTo)q=q.lte('purchase_date',filters.dateTo);
+  if (!isBackendOffline()) {
+    try {
+      const client=requireSupabase();
+      let q=client.from('purchase_history').select('*',{count:'exact'}).order('purchase_date',{ascending:false}).order('created_at',{ascending:false}).range((page-1)*size,page*size-1);
+      if(filters.search)q=q.or(`purchase_number.ilike.%${safe(filters.search)}%,vendor_invoice_number.ilike.%${safe(filters.search)}%,vendor_name.ilike.%${safe(filters.search)}%`);
+      if(filters.status)q=q.eq('status',filters.status);
+      if(filters.vendorId)q=q.eq('vendor_id',filters.vendorId);
+      if(filters.branchId)q=q.eq('branch_id',filters.branchId);
+      if(filters.purchaseType)q=q.eq('purchase_type',filters.purchaseType);
+      if(filters.paymentStatus)q=q.eq('payment_status',filters.paymentStatus);
+      if(filters.dateFrom)q=q.gte('purchase_date',filters.dateFrom);
+      if(filters.dateTo)q=q.lte('purchase_date',filters.dateTo);
 
-    const {data,error,count}=await q;
-    if (!error && data && data.length > 0) {
-      return { rows: data as unknown as PurchaseRow[], count: count ?? 0 };
-    }
-  } catch {}
+      const {data,error,count}=await q;
+      if (!error && data && data.length > 0) {
+        return { rows: data as unknown as PurchaseRow[], count: count ?? 0 };
+      }
+    } catch {}
+  }
 
-  // Resilient fallback to MOCK_PURCHASES_DATA
-  let list = MOCK_PURCHASES_DATA.map(p => p.header)
+  // Resilient fallback to persisted + MOCK_PURCHASES_DATA
+  let list = getAllLocalPurchases().map(p => p.header)
 
   if (filters.search) {
     const s = filters.search.toLowerCase()
@@ -1071,26 +1271,29 @@ export async function listPurchases(filters:{page?:number;pageSize?:number;searc
 }
 
 export async function getPurchase(id:string){
-  try {
-    const client=requireSupabase();
+  if (!isBackendOffline()) {
+    try {
+      const client=requireSupabase();
 
-    let headerData: PurchaseRow | null = null;
-    let itemsData: PurchaseItemRow[] = [];
-    let paymentsData: PurchasePayment[] = [];
+      let headerData: PurchaseRow | null = null;
+      let itemsData: PurchaseItemRow[] = [];
+      let paymentsData: PurchasePayment[] = [];
 
-    const headerRes = await (client.from('purchase_history' as any) as any).select('*').eq('id',id).single();
-    if (!headerRes.error && headerRes.data) {
-      headerData = headerRes.data as unknown as PurchaseRow;
-      const itemsRes = await (client.from('purchase_item_details' as any) as any).select('*').eq('purchase_id',id).order('created_at');
-      if (!itemsRes.error && itemsRes.data) itemsData = itemsRes.data as unknown as PurchaseItemRow[];
-      const paymentsRes = await (client.from('purchase_payment_history' as any) as any).select('*').eq('purchase_id',id).order('payment_date');
-      if (!paymentsRes.error && paymentsRes.data) paymentsData = paymentsRes.data as unknown as PurchasePayment[];
+      const headerRes = await (client.from('purchase_history' as any) as any).select('*').eq('id',id).single();
+      if (!headerRes.error && headerRes.data) {
+        headerData = headerRes.data as unknown as PurchaseRow;
+        const itemsRes = await (client.from('purchase_item_details' as any) as any).select('*').eq('purchase_id',id).order('created_at');
+        if (!itemsRes.error && itemsRes.data) itemsData = itemsRes.data as unknown as PurchaseItemRow[];
+        const paymentsRes = await (client.from('purchase_payment_history' as any) as any).select('*').eq('purchase_id',id).order('payment_date');
+        if (!paymentsRes.error && paymentsRes.data) paymentsData = paymentsRes.data as unknown as PurchasePayment[];
 
-      return { header: headerData, items: itemsData, payments: paymentsData };
-    }
-  } catch {}
+        return { header: headerData, items: itemsData, payments: paymentsData };
+      }
+    } catch {}
+  }
 
-  const match = MOCK_PURCHASES_DATA.find(p => p.header.id === id) ?? MOCK_PURCHASES_DATA[0]
+  const all = getAllLocalPurchases()
+  const match = all.find(p => p.header.id === id) ?? all[0]
   if (!match) {
     throw new Error(`Purchase record not found: ${id}`)
   }
@@ -1122,7 +1325,9 @@ export async function purchaseAction(
     if (!error && data) return data as PurchaseActionResult
   } catch {}
 
-  const target = MOCK_PURCHASES_DATA.find(p => p.header.id === id)
+  const all = getAllLocalPurchases()
+  const target = all.find(p => p.header.id === id)
+  const inMemTarget = MOCK_PURCHASES_DATA.find(p => p.header.id === id)
   const statusMap: Record<string, any> = {
     submit: 'submitted',
     approve: 'approved',
@@ -1131,10 +1336,52 @@ export async function purchaseAction(
     reverse: 'reversed',
   }
   const newStatus = statusMap[action] || 'posted'
+  const postedAt = action === 'post' ? new Date().toISOString() : target?.header.posted_at ?? null
+
   if (target) {
     target.header.status = newStatus
-    if (action === 'post') {
-      target.header.posted_at = new Date().toISOString()
+    target.header.posted_at = postedAt
+  }
+  if (inMemTarget) {
+    inMemTarget.header.status = newStatus
+    inMemTarget.header.posted_at = postedAt
+  }
+
+  // Persist updated status to localStorage
+  const persisted = loadPersistedPurchases()
+  const pIdx = persisted.findIndex(p => p.header.id === id)
+  if (pIdx >= 0 && persisted[pIdx]) {
+    persisted[pIdx].header.status = newStatus
+    persisted[pIdx].header.posted_at = postedAt
+    savePersistedPurchases(persisted)
+  }
+
+  // When posting a purchase, increment local stock balance overrides so CurrentStockPage reflects received stock immediately
+  if (action === 'post' && target) {
+    const overrides = getStockBalanceOverrides()
+    for (const item of target.items) {
+      const varId = item.product_variant_id
+      const existingOv = overrides[varId]
+      const mockProd = MOCK_PRODUCTS.find(mp => mp.id === varId)
+      const currentOnHand = existingOv?.quantity_on_hand !== undefined
+        ? existingOv.quantity_on_hand
+        : Number(mockProd?.available_quantity ?? 20)
+      const addedQty = Number(item.quantity || 0) + Number(item.free_quantity || 0)
+      const newOnHand = currentOnHand + addedQty
+      const reserved = existingOv?.reserved_quantity ?? 0
+      const unitCost = (item.final_unit_cost && item.final_unit_cost > 0) ? item.final_unit_cost : Number(item.unit_cost || mockProd?.cost_price || 1000)
+      saveStockBalanceOverride({
+        key: varId,
+        quantity_on_hand: newOnHand,
+        reserved_quantity: reserved,
+        available_quantity: Math.max(0, newOnHand - reserved),
+        weighted_average_cost: unitCost,
+        retail_price: existingOv?.retail_price ?? Number(mockProd?.retail_price ?? unitCost * 1.35),
+        reorder_level: existingOv?.reorder_level ?? 10,
+        minimum_stock: existingOv?.minimum_stock ?? 5,
+        updated_at: new Date().toISOString(),
+        last_reason: `Purchase GRN ${target.header.purchase_number}`,
+      })
     }
   }
 
@@ -1145,7 +1392,418 @@ export async function purchaseAction(
     grand_total: target?.header.grand_total || 0,
   }
 }
-export async function createReturnDraft(header:Record<string,unknown>,items:Record<string,unknown>[]){const{data,error}=await rpc('create_purchase_return_draft',{p_header:header,p_items:items});throwOnError(error);return data as PurchaseActionResult}
+const CUSTOM_PURCHASE_RETURNS_KEY = 'bb_purchase_returns_v1'
+
+export const MOCK_PURCHASE_RETURNS_DATA: Array<{
+  header: PurchaseReturnRow
+  items: PurchaseReturnItemDetail[]
+}> = [
+  {
+    header: {
+      id: 'pret-201',
+      branch_id: 'branch-colombo',
+      warehouse_id: 'wh-colombo-main',
+      stock_location_id: 'loc-floor-col',
+      return_number: 'PRN-2026-0018',
+      purchase_id: 'pur-101',
+      vendor_id: 'vend-softlogic',
+      return_date: new Date(Date.now() - 1 * 86400 * 1000).toISOString().split('T')[0] ?? '',
+      status: 'posted',
+      subtotal: 13200,
+      discount_total: 0,
+      tax_total: 0,
+      grand_total: 13200,
+      settlement_type: 'reduce_payable',
+      refund_amount: 0,
+      balance_adjustment: 13200,
+      reason: 'Defective / Damaged Goods',
+      notes: '6 outer glass bottles had cracked silicone collars upon unpacking batch AVT-2026-01.',
+      reversal_of_id: null,
+      vendor_code: 'VEND-001',
+      vendor_name: 'Softlogic Baby Essentials Ltd',
+      branch_name: 'Main Flagship Store - Colombo 03',
+      warehouse_name: 'Colombo Central Warehouse',
+      location_name: 'Ground Floor Racks A & B',
+      purchase_number: 'PO-2026-0048',
+    },
+    items: [
+      {
+        id: 'pri-201-1',
+        company_id: 'company-babybloom',
+        purchase_return_id: 'pret-201',
+        original_purchase_item_id: 'pi-101-1',
+        product_variant_id: 'pv-001',
+        quantity: 6,
+        unit_cost: 2200,
+        discount_amount: 0,
+        tax_amount: 0,
+        line_total: 13200,
+        batch_reference: 'AVT-2026-01',
+        reason: 'Cracked outer collar on arrival',
+        condition: 'damaged',
+        product_code: 'AVT-BTL',
+        product_name: 'Philips Avent Natural Baby Bottle 260ml',
+        variant_name: 'Single Pack / Clear Glass',
+        sku: 'AVT-BTL-260-GLS',
+        barcode: '88510001',
+      },
+    ],
+  },
+  {
+    header: {
+      id: 'pret-202',
+      branch_id: 'branch-colombo',
+      warehouse_id: 'wh-colombo-main',
+      stock_location_id: 'loc-floor-col',
+      return_number: 'PRN-2026-0017',
+      purchase_id: 'pur-102',
+      vendor_id: 'vend-kidscorner',
+      return_date: new Date(Date.now() - 3 * 86400 * 1000).toISOString().split('T')[0] ?? '',
+      status: 'posted',
+      subtotal: 24500,
+      discount_total: 0,
+      tax_total: 0,
+      grand_total: 24500,
+      settlement_type: 'supplier_credit',
+      refund_amount: 0,
+      balance_adjustment: 24500,
+      reason: 'Excess Stock Return',
+      notes: 'Supplier issued official Credit Note CN-KC-882 for excess pink bottle packs.',
+      reversal_of_id: null,
+      vendor_code: 'VEND-002',
+      vendor_name: 'Kids Corner Imports Sri Lanka',
+      branch_name: 'Main Flagship Store - Colombo 03',
+      warehouse_name: 'Colombo Central Warehouse',
+      location_name: 'Ground Floor Racks A & B',
+      purchase_number: 'PO-2026-0047',
+    },
+    items: [
+      {
+        id: 'pri-202-1',
+        company_id: 'company-babybloom',
+        purchase_return_id: 'pret-202',
+        original_purchase_item_id: 'pi-102-2',
+        product_variant_id: 'pv-002',
+        quantity: 5,
+        unit_cost: 3000,
+        discount_amount: 0,
+        tax_amount: 0,
+        line_total: 15000,
+        batch_reference: 'DRB-2026-03',
+        reason: 'Excess seasonal allocation returned in sealed master carton',
+        condition: 'good',
+        product_code: 'DRB-BTL',
+        product_name: "Dr. Brown's Options+ Anti-Colic Bottle 270ml",
+        variant_name: 'Pack of 2 / Pink Edition',
+        sku: 'DRB-BTL-270-PNK',
+        barcode: '88510002',
+      },
+      {
+        id: 'pri-202-2',
+        company_id: 'company-babybloom',
+        purchase_return_id: 'pret-202',
+        original_purchase_item_id: 'pi-102-1',
+        product_variant_id: 'pv-004',
+        quantity: 2,
+        unit_cost: 4750,
+        discount_amount: 0,
+        tax_amount: 0,
+        line_total: 9500,
+        batch_reference: 'PG-SKN-2026',
+        reason: 'Outer box dented in transit',
+        condition: 'damaged',
+        product_code: 'PG-SKN',
+        product_name: 'Pigeon Newborn Pure Skincare Gift Set',
+        variant_name: '4-Piece Hypoallergenic Kit',
+        sku: 'PG-SKN-GFT-04',
+        barcode: '88510004',
+      },
+    ],
+  },
+  {
+    header: {
+      id: 'pret-203',
+      branch_id: 'branch-kandy',
+      warehouse_id: 'wh-kandy-store',
+      stock_location_id: 'loc-floor-col',
+      return_number: 'PRN-2026-0016',
+      purchase_id: 'pur-103',
+      vendor_id: 'vend-singer',
+      return_date: new Date(Date.now() - 5 * 86400 * 1000).toISOString().split('T')[0] ?? '',
+      status: 'approved',
+      subtotal: 9800,
+      discount_total: 0,
+      tax_total: 0,
+      grand_total: 9800,
+      settlement_type: 'reduce_payable',
+      refund_amount: 0,
+      balance_adjustment: 9800,
+      reason: 'Quality / Specification Reject',
+      notes: '1 Piano Gym musical module non-responsive during Kandy QA inspection.',
+      reversal_of_id: null,
+      vendor_code: 'VEND-003',
+      vendor_name: 'Singer Sri Lanka Baby Care Dept',
+      branch_name: 'Kandy City Centre Branch',
+      warehouse_name: 'Kandy Retail Storage',
+      location_name: 'Main Storage Shelf',
+      purchase_number: 'PO-2026-0046',
+    },
+    items: [
+      {
+        id: 'pri-203-1',
+        company_id: 'company-babybloom',
+        purchase_return_id: 'pret-203',
+        original_purchase_item_id: 'pi-103-1',
+        product_variant_id: 'pv-006',
+        quantity: 1,
+        unit_cost: 9800,
+        discount_amount: 0,
+        tax_amount: 0,
+        line_total: 9800,
+        batch_reference: 'FP-GYM-2026',
+        reason: 'Sound board defect',
+        condition: 'damaged',
+        product_code: 'FP-GYM',
+        product_name: 'Fisher-Price Kick & Play Piano Gym',
+        variant_name: 'Deluxe Multi-Color Activity Mat',
+        sku: 'FP-GYM-KCK-DLX',
+        barcode: '88510006',
+      },
+    ],
+  },
+  {
+    header: {
+      id: 'pret-204',
+      branch_id: 'branch-colombo',
+      warehouse_id: 'wh-colombo-main',
+      stock_location_id: 'loc-floor-col',
+      return_number: 'PRN-2026-0015',
+      purchase_id: 'pur-104',
+      vendor_id: 'vend-colomboplastic',
+      return_date: new Date(Date.now() - 9 * 86400 * 1000).toISOString().split('T')[0] ?? '',
+      status: 'posted',
+      subtotal: 3000,
+      discount_total: 0,
+      tax_total: 0,
+      grand_total: 3000,
+      settlement_type: 'supplier_refund',
+      refund_amount: 3000,
+      balance_adjustment: 0,
+      reason: 'Short Delivery / Wrong Item',
+      notes: 'Cash refund collected from supplier delivery rep for wrong stage pacifier pack.',
+      reversal_of_id: null,
+      vendor_code: 'VEND-004',
+      vendor_name: 'Colombo Plastic & Nursery Goods',
+      branch_name: 'Main Flagship Store - Colombo 03',
+      warehouse_name: 'Colombo Central Warehouse',
+      location_name: 'Ground Floor Racks A & B',
+      purchase_number: 'PO-2026-0045',
+    },
+    items: [
+      {
+        id: 'pri-204-1',
+        company_id: 'company-babybloom',
+        purchase_return_id: 'pret-204',
+        original_purchase_item_id: 'pi-104-2',
+        product_variant_id: 'pv-003',
+        quantity: 2,
+        unit_cost: 1500,
+        discount_amount: 0,
+        tax_amount: 0,
+        line_total: 3000,
+        batch_reference: 'DRB-PAC-2026',
+        reason: 'Wrong stage delivered (Stage 2 instead of Stage 1)',
+        condition: 'good',
+        product_code: 'DRB-PAC',
+        product_name: "Dr. Brown's Advantage Pacifier Stage 1",
+        variant_name: 'Pack of 2 / Pastel Blue',
+        sku: 'DRB-PAC-S1-BLU',
+        barcode: '88510003',
+      },
+    ],
+  },
+  {
+    header: {
+      id: 'pret-205',
+      branch_id: 'branch-colombo',
+      warehouse_id: 'wh-colombo-main',
+      stock_location_id: 'loc-floor-col',
+      return_number: 'PRN-2026-0019',
+      purchase_id: null,
+      vendor_id: 'vend-softlogic',
+      return_date: new Date().toISOString().split('T')[0] ?? '',
+      status: 'submitted',
+      subtotal: 6000,
+      discount_total: 0,
+      tax_total: 0,
+      grand_total: 6000,
+      settlement_type: 'supplier_credit',
+      refund_amount: 0,
+      balance_adjustment: 6000,
+      reason: 'Expired / Near Expiry',
+      notes: 'Standalone batch return of near-expiry skincare lotions for supplier replacement credit.',
+      reversal_of_id: null,
+      vendor_code: 'VEND-001',
+      vendor_name: 'Softlogic Baby Essentials Ltd',
+      branch_name: 'Main Flagship Store - Colombo 03',
+      warehouse_name: 'Colombo Central Warehouse',
+      location_name: 'Ground Floor Racks A & B',
+      purchase_number: null,
+    },
+    items: [
+      {
+        id: 'pri-205-1',
+        company_id: 'company-babybloom',
+        purchase_return_id: 'pret-205',
+        original_purchase_item_id: null,
+        product_variant_id: 'pv-008',
+        quantity: 3,
+        unit_cost: 2000,
+        discount_amount: 0,
+        tax_amount: 0,
+        line_total: 6000,
+        batch_reference: 'BB-SWD-2025-Q4',
+        reason: 'Shelf-life rotation agreement',
+        condition: 'expired',
+        product_code: 'BB-SWD',
+        product_name: 'Baby-Bloom Thermal Bamboo Swaddle Wrap',
+        variant_name: 'Pack of 2 / Cloud White',
+        sku: 'BB-SWD-BAM-02',
+        barcode: '88510008',
+      },
+    ],
+  },
+]
+
+function loadPersistedReturns(): Array<{
+  header: PurchaseReturnRow
+  items: PurchaseReturnItemDetail[]
+}> {
+  try {
+    const raw = localStorage.getItem(CUSTOM_PURCHASE_RETURNS_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed : []
+  } catch {
+    return []
+  }
+}
+
+function savePersistedReturns(
+  list: Array<{
+    header: PurchaseReturnRow
+    items: PurchaseReturnItemDetail[]
+  }>
+) {
+  try {
+    localStorage.setItem(CUSTOM_PURCHASE_RETURNS_KEY, JSON.stringify(list))
+  } catch {}
+}
+
+function getAllLocalReturns(): Array<{
+  header: PurchaseReturnRow
+  items: PurchaseReturnItemDetail[]
+}> {
+  const persisted = loadPersistedReturns()
+  const persistedIds = new Set(persisted.map((r) => r.header.id))
+  const defaults = MOCK_PURCHASE_RETURNS_DATA.filter((r) => !persistedIds.has(r.header.id))
+  return [...persisted, ...defaults]
+}
+
+export async function createReturnDraft(header:Record<string,unknown>,items:Record<string,unknown>[]){
+  try {
+    const{data,error}=await rpc('create_purchase_return_draft',{p_header:header,p_items:items});
+    if (!error && data) return data as PurchaseActionResult;
+  } catch {}
+
+  const newId = `pret-${Date.now()}`
+  const docNum = `PRN-2026-${Math.floor(1000 + Math.random() * 9000)}`
+  const vendorId = (header.vendor_id as string) || 'vend-softlogic'
+  const vendor = MOCK_VENDORS.find(v => v.id === vendorId) ?? MOCK_VENDORS[0] ?? { id: vendorId, name: 'Supplier', vendor_code: 'VEND' }
+  const branchId = (header.branch_id as string) || 'branch-colombo'
+  const branch = MOCK_BRANCHES.find(b => b.id === branchId) ?? MOCK_BRANCHES[0] ?? { id: branchId, name: 'Main Flagship Store - Colombo 03' }
+  const warehouseId = (header.warehouse_id as string) || 'wh-colombo-main'
+  const warehouse = MOCK_WAREHOUSES.find(w => w.id === warehouseId) ?? MOCK_WAREHOUSES[0] ?? { id: warehouseId, name: 'Colombo Central Warehouse' }
+  const locationId = (header.stock_location_id as string) || 'loc-floor-col'
+  const location = MOCK_LOCATIONS.find(l => l.id === locationId) ?? MOCK_LOCATIONS[0] ?? { id: locationId, name: 'Ground Floor Racks A & B' }
+
+  const purchaseId = (header.purchase_id as string) || null
+  const linkedPurchase = purchaseId ? getAllLocalPurchases().find(p => p.header.id === purchaseId) : null
+
+  const mappedItems: PurchaseReturnItemDetail[] = items.map((it, idx) => {
+    const qty = Number(it.quantity || 1)
+    const unitCost = Number(it.unit_cost || 0)
+    const discAmt = Number(it.discount_amount || 0)
+    const taxAmt = Number(it.tax_amount || 0)
+    const lineTotal = Math.max(0, qty * unitCost - discAmt + taxAmt)
+    const mockProd = MOCK_PRODUCTS.find(mp => mp.id === it.product_variant_id)
+    const linkedItem = linkedPurchase?.items.find(li => li.id === it.original_purchase_item_id || li.product_variant_id === it.product_variant_id)
+
+    return {
+      id: `pri-${Date.now()}-${idx}`,
+      company_id: 'company-babybloom',
+      purchase_return_id: newId,
+      original_purchase_item_id: (it.original_purchase_item_id as string) || null,
+      product_variant_id: (it.product_variant_id as string) || 'pv-001',
+      quantity: qty,
+      unit_cost: unitCost,
+      discount_amount: discAmt,
+      tax_amount: taxAmt,
+      line_total: lineTotal,
+      batch_reference: (it.batch_reference as string) || linkedItem?.batch_reference || null,
+      reason: (it.reason as string) || (header.reason as string) || 'Defective / Damaged Goods',
+      condition: (it.condition as string) || 'good',
+      created_at: new Date().toISOString(),
+      product_code: (it.product_code as string) || linkedItem?.product_code || (mockProd?.sku ? mockProd.sku.split('-').slice(0, 2).join('-') : 'PRD'),
+      product_name: (it.product_name as string) || linkedItem?.product_name || mockProd?.product_name || 'Product Item',
+      variant_name: (it.variant_name as string) || linkedItem?.variant_name || mockProd?.variant_name || 'Standard Pack',
+      sku: (it.sku as string) || linkedItem?.sku || mockProd?.sku || 'SKU-001',
+      barcode: (it.barcode as string) || linkedItem?.barcode || mockProd?.barcode || null,
+    }
+  })
+
+  const subtotal = mappedItems.reduce((s, i) => s + Number(i.line_total || 0), 0)
+  const settlementType = ((header.settlement_type as string) || 'reduce_payable') as 'reduce_payable' | 'supplier_credit' | 'supplier_refund'
+
+  const newReturn: { header: PurchaseReturnRow; items: PurchaseReturnItemDetail[] } = {
+    header: {
+      id: newId,
+      branch_id: branch.id,
+      warehouse_id: warehouse.id,
+      stock_location_id: location.id,
+      return_number: docNum,
+      purchase_id: purchaseId,
+      vendor_id: vendor.id,
+      return_date: (header.return_date as string) || (new Date().toISOString().split('T')[0] ?? ''),
+      status: 'draft',
+      subtotal,
+      discount_total: 0,
+      tax_total: 0,
+      grand_total: subtotal,
+      settlement_type: settlementType,
+      refund_amount: settlementType === 'supplier_refund' ? subtotal : 0,
+      balance_adjustment: settlementType !== 'supplier_refund' ? subtotal : 0,
+      reason: (header.reason as string) || 'Defective / Damaged Goods',
+      notes: (header.notes as string) || null,
+      reversal_of_id: null,
+      vendor_code: vendor.vendor_code,
+      vendor_name: vendor.name,
+      branch_name: branch.name,
+      warehouse_name: warehouse.name,
+      location_name: location.name,
+      purchase_number: linkedPurchase?.header.purchase_number || null,
+    },
+    items: mappedItems,
+  }
+
+  MOCK_PURCHASE_RETURNS_DATA.unshift(newReturn)
+  const persisted = loadPersistedReturns()
+  persisted.unshift(newReturn)
+  savePersistedReturns(persisted)
+
+  return { id: newId, document_number: docNum, status: 'draft' as const, grand_total: subtotal }
+}
+
 export async function listReturns(options?: ListReturnsOptions | number, pageSizeParam = 20): Promise<Page<PurchaseReturnRow>> {
   let page = 1
   let pageSize = pageSizeParam
@@ -1165,46 +1823,92 @@ export async function listReturns(options?: ListReturnsOptions | number, pageSiz
     vendorId = options.vendorId ?? ''
   }
 
-  let q = requireSupabase()
-    .from('purchase_return_history')
-    .select('*', { count: 'exact' })
-    .order('return_date', { ascending: false })
-    .order('created_at', { ascending: false })
+  if (!isBackendOffline()) {
+    try {
+      let q = requireSupabase()
+        .from('purchase_return_history')
+        .select('*', { count: 'exact' })
+        .order('return_date', { ascending: false })
+        .order('created_at', { ascending: false })
 
+      if (status && status !== 'all') {
+        q = q.eq('status', status)
+      }
+      if (branchId) {
+        q = q.eq('branch_id', branchId)
+      }
+      if (vendorId) {
+        q = q.eq('vendor_id', vendorId)
+      }
+      if (search) {
+        const s = safe(search)
+        q = q.or(`return_number.ilike.%${s}%,purchase_number.ilike.%${s}%,vendor_name.ilike.%${s}%,vendor_code.ilike.%${s}%`)
+      }
+
+      const from = (page - 1) * pageSize
+      const { data, error, count } = await q.range(from, from + pageSize - 1)
+      if (!error && data && data.length > 0) {
+        return { rows: data as unknown as PurchaseReturnRow[], count: count ?? 0 }
+      }
+    } catch {}
+  }
+
+  let list = getAllLocalReturns().map(r => r.header)
   if (status && status !== 'all') {
-    q = q.eq('status', status)
+    list = list.filter(r => r.status === status)
   }
-  if (branchId) {
-    q = q.eq('branch_id', branchId)
+  if (branchId && branchId !== 'all') {
+    list = list.filter(r => r.branch_id === branchId)
   }
-  if (vendorId) {
-    q = q.eq('vendor_id', vendorId)
+  if (vendorId && vendorId !== 'all') {
+    list = list.filter(r => r.vendor_id === vendorId)
   }
   if (search) {
-    const s = safe(search)
-    q = q.or(`return_number.ilike.%${s}%,purchase_number.ilike.%${s}%,vendor_name.ilike.%${s}%,vendor_code.ilike.%${s}%`)
+    const s = search.toLowerCase()
+    list = list.filter(r =>
+      r.return_number.toLowerCase().includes(s) ||
+      (r.purchase_number && r.purchase_number.toLowerCase().includes(s)) ||
+      r.vendor_name.toLowerCase().includes(s) ||
+      r.vendor_code.toLowerCase().includes(s) ||
+      (r.reason && r.reason.toLowerCase().includes(s))
+    )
   }
 
   const from = (page - 1) * pageSize
-  const { data, error, count } = await q.range(from, from + pageSize - 1)
-  throwOnError(error)
-  return { rows: (data ?? []) as unknown as PurchaseReturnRow[], count: count ?? 0 }
+  return {
+    rows: list.slice(from, from + pageSize),
+    count: list.length,
+  }
 }
+
 export async function fetchPurchaseReturnDetails(returnId: string): Promise<{
   header: PurchaseReturnRow
   items: PurchaseReturnItemDetail[]
 }> {
-  const [headerRes, itemsRes] = await Promise.all([
-    requireSupabase().from('purchase_return_history').select('*').eq('id', returnId).single(),
-    requireSupabase().from('purchase_return_item_details').select('*').eq('purchase_return_id', returnId).order('id')
-  ])
-  throwOnError(headerRes.error)
-  throwOnError(itemsRes.error)
+  if (!isBackendOffline() && isUuid(returnId)) {
+    try {
+      const [headerRes, itemsRes] = await Promise.all([
+        requireSupabase().from('purchase_return_history').select('*').eq('id', returnId).single(),
+        requireSupabase().from('purchase_return_item_details').select('*').eq('purchase_return_id', returnId).order('id')
+      ])
+      if (!headerRes.error && headerRes.data) {
+        return {
+          header: headerRes.data as unknown as PurchaseReturnRow,
+          items: (itemsRes.data ?? []) as unknown as PurchaseReturnItemDetail[],
+        }
+      }
+    } catch {}
+  }
+
+  const all = getAllLocalReturns()
+  const match = all.find(r => r.header.id === returnId) ?? all[0]
+  if (!match) throw new Error(`Purchase return not found: ${returnId}`)
   return {
-    header: headerRes.data as unknown as PurchaseReturnRow,
-    items: (itemsRes.data ?? []) as unknown as PurchaseReturnItemDetail[],
+    header: match.header,
+    items: match.items,
   }
 }
+
 export async function createAndPostPurchaseReturn(
   header: Record<string, unknown>,
   items: Record<string, unknown>[]
@@ -1215,25 +1919,47 @@ export async function createAndPostPurchaseReturn(
   await returnAction('approve', draft.id)
   return returnAction('post', draft.id)
 }
+
 export async function returnEligibility(purchaseId: string): Promise<ReturnEligibility[]> {
   const getMockEligibility = (): ReturnEligibility[] => {
-    const mock = MOCK_PURCHASES_DATA.find((p) => p.header.id === purchaseId)
+    const allPurchases = getAllLocalPurchases()
+    const mock = allPurchases.find((p) => p.header.id === purchaseId)
     if (!mock) return []
-    return mock.items.map((item) => ({
-      original_purchase_item_id: item.id,
-      purchase_id: purchaseId,
-      product_variant_id: item.product_variant_id,
-      purchased_quantity: item.quantity,
-      returned_quantity: 0,
-      eligible_quantity: item.quantity,
-      historical_unit_cost: item.unit_cost,
-      batch_reference: item.batch_reference || null,
-      product_code: 'PRD-001',
-      product_name: 'Baby Feeding Accessory',
-      variant_name: 'Default',
-      sku: 'SKU-001',
-      barcode: null,
-    }))
+
+    // Calculate already-returned quantities across non-reversed returns for this purchase
+    const activeReturns = getAllLocalReturns().filter(
+      (r) => r.header.purchase_id === purchaseId && r.header.status !== 'reversed' && r.header.status !== 'cancelled'
+    )
+    const returnedByItemId = new Map<string, number>()
+    for (const ret of activeReturns) {
+      for (const ri of ret.items) {
+        const key = ri.original_purchase_item_id || ri.product_variant_id
+        returnedByItemId.set(key, (returnedByItemId.get(key) || 0) + Number(ri.quantity || 0))
+      }
+    }
+
+    return mock.items
+      .map((item) => {
+        const alreadyRet =
+          returnedByItemId.get(item.id) ?? returnedByItemId.get(item.product_variant_id) ?? 0
+        const eligibleQty = Math.max(0, Number(item.quantity || 0) - alreadyRet)
+        return {
+          original_purchase_item_id: item.id,
+          purchase_id: purchaseId,
+          product_variant_id: item.product_variant_id,
+          purchased_quantity: item.quantity,
+          returned_quantity: alreadyRet,
+          eligible_quantity: eligibleQty,
+          historical_unit_cost: item.final_unit_cost ?? item.unit_cost ?? 0,
+          batch_reference: item.batch_reference || null,
+          product_code: item.product_code || 'PRD-001',
+          product_name: item.product_name || 'Product Item',
+          variant_name: item.variant_name || 'Standard',
+          sku: item.sku || item.product_code || 'SKU-001',
+          barcode: item.barcode || null,
+        }
+      })
+      .filter((x) => x.eligible_quantity > 0)
   }
 
   if (!isUuid(purchaseId)) {
@@ -1248,7 +1974,7 @@ export async function returnEligibility(purchaseId: string): Promise<ReturnEligi
       .gt('eligible_quantity', 0)
       .order('product_name')
 
-    if (error || !data) {
+    if (error || !data || data.length === 0) {
       return getMockEligibility()
     }
     return (data ?? []) as unknown as ReturnEligibility[]
@@ -1256,9 +1982,709 @@ export async function returnEligibility(purchaseId: string): Promise<ReturnEligi
     return getMockEligibility()
   }
 }
-export async function returnAction(action:'submit'|'approve'|'post'|'reverse',id:string,reason=''){const names={submit:'submit_purchase_return',approve:'approve_purchase_return',post:'post_purchase_return',reverse:'reverse_purchase_return'};const args=action==='reverse'?{p_return_id:id,p_reason:reason}:{p_return_id:id};const{data,error}=await rpc(names[action],args);throwOnError(error);return data as PurchaseActionResult}
-export async function listSupplierBalances(search=''):Promise<SupplierBalance[]>{let q=requireSupabase().from('supplier_balance').select('*').order('vendor_name');if(search)q=q.or(`vendor_code.ilike.%${safe(search)}%,vendor_name.ilike.%${safe(search)}%`);const{data,error}=await q;throwOnError(error);return(data??[]) as unknown as SupplierBalance[]}
-export async function listSupplierStatement(vendorId:string,dateFrom?:string,dateTo?:string,branchId?:string,entryType?:string,outstandingOnly=false):Promise<SupplierStatement[]>{let q=requireSupabase().from('supplier_statement').select('*').eq('vendor_id',vendorId).order('entry_date').order('created_at').order('id');if(dateFrom)q=q.gte('entry_date',dateFrom);if(dateTo)q=q.lte('entry_date',dateTo);if(branchId)q=q.eq('branch_id',branchId);if(entryType)q=q.eq('entry_type',entryType);if(outstandingOnly)q=q.gt('running_balance',0);const{data,error}=await q;throwOnError(error);return(data??[]) as unknown as SupplierStatement[]}
-export async function listSupplierPayments():Promise<PurchasePayment[]>{const{data,error}=await requireSupabase().from('purchase_payment_history').select('*').order('payment_date',{ascending:false}).limit(100);throwOnError(error);return(data??[]) as unknown as PurchasePayment[]}
-export async function createSupplierPayment(input:Record<string,unknown>){const{data,error}=await rpc('create_supplier_payment',{p_input:input});throwOnError(error);return data as PurchaseActionResult}
-export async function paymentAction(action:'post'|'reverse',id:string,reason=''){const{data,error}=await rpc(action==='post'?'post_supplier_payment':'reverse_supplier_payment',action==='post'?{p_payment_id:id}:{p_payment_id:id,p_reason:reason});throwOnError(error);return data as PurchaseActionResult}
+
+export async function returnAction(
+  action: 'submit' | 'approve' | 'post' | 'reverse',
+  id: string,
+  reason = ''
+): Promise<PurchaseActionResult> {
+  const names = {
+    submit: 'submit_purchase_return',
+    approve: 'approve_purchase_return',
+    post: 'post_purchase_return',
+    reverse: 'reverse_purchase_return',
+  }
+  const args = action === 'reverse' ? { p_return_id: id, p_reason: reason } : { p_return_id: id }
+
+  try {
+    const { data, error } = await rpc(names[action], args)
+    if (!error && data) return data as PurchaseActionResult
+  } catch {}
+
+  const statusMap: Record<string, PurchaseRow['status']> = {
+    submit: 'submitted',
+    approve: 'approved',
+    post: 'posted',
+    reverse: 'reversed',
+  }
+  const newStatus = statusMap[action] || 'posted'
+
+  const all = getAllLocalReturns()
+  const target = all.find((r) => r.header.id === id)
+  const inMem = MOCK_PURCHASE_RETURNS_DATA.find((r) => r.header.id === id)
+
+  if (target) {
+    target.header.status = newStatus
+    if (action === 'reverse' && reason) {
+      target.header.notes = `${target.header.notes ? target.header.notes + ' | ' : ''}Reversed: ${reason}`
+    }
+  }
+  if (inMem) {
+    inMem.header.status = newStatus
+  }
+
+  const persisted = loadPersistedReturns()
+  const pIdx = persisted.findIndex((r) => r.header.id === id)
+  if (pIdx >= 0 && persisted[pIdx]) {
+    persisted[pIdx].header.status = newStatus
+    if (action === 'reverse' && reason) {
+      persisted[pIdx].header.notes = target?.header.notes || reason
+    }
+    savePersistedReturns(persisted)
+  } else if (target) {
+    persisted.unshift(target)
+    savePersistedReturns(persisted)
+  }
+
+  // Synchronize inventory stock overrides & linked purchase returned_amount on POST or REVERSE
+  if ((action === 'post' || action === 'reverse') && target) {
+    const overrides = getStockBalanceOverrides()
+    const direction = action === 'post' ? -1 : 1
+    for (const item of target.items) {
+      const varId = item.product_variant_id
+      const existingOv = overrides[varId]
+      const mockProd = MOCK_PRODUCTS.find((mp) => mp.id === varId)
+      const currentOnHand =
+        existingOv?.quantity_on_hand !== undefined
+          ? existingOv.quantity_on_hand
+          : Number(mockProd?.available_quantity ?? 20)
+      const newOnHand = Math.max(0, currentOnHand + direction * Number(item.quantity || 0))
+      const reserved = existingOv?.reserved_quantity ?? 0
+      saveStockBalanceOverride({
+        key: varId,
+        quantity_on_hand: newOnHand,
+        reserved_quantity: reserved,
+        available_quantity: Math.max(0, newOnHand - reserved),
+        weighted_average_cost: existingOv?.weighted_average_cost ?? Number(item.unit_cost || mockProd?.cost_price || 1000),
+        retail_price: existingOv?.retail_price ?? Number(mockProd?.retail_price || 1500),
+        reorder_level: existingOv?.reorder_level ?? 10,
+        minimum_stock: existingOv?.minimum_stock ?? 5,
+        updated_at: new Date().toISOString(),
+        last_reason: `Purchase Return ${target.header.return_number} (${action})`,
+      })
+    }
+
+    if (target.header.purchase_id) {
+      const returnTotal = Number(target.header.grand_total || 0)
+      const linkedInMem = MOCK_PURCHASES_DATA.find((p) => p.header.id === target.header.purchase_id)
+      if (linkedInMem) {
+        linkedInMem.header.returned_amount = Math.max(
+          0,
+          Number(linkedInMem.header.returned_amount || 0) + (action === 'post' ? returnTotal : -returnTotal)
+        )
+      }
+      const persistedPurchases = loadPersistedPurchases()
+      const lpIdx = persistedPurchases.findIndex((p) => p.header.id === target.header.purchase_id)
+      if (lpIdx >= 0 && persistedPurchases[lpIdx]) {
+        persistedPurchases[lpIdx].header.returned_amount = Math.max(
+          0,
+          Number(persistedPurchases[lpIdx].header.returned_amount || 0) +
+            (action === 'post' ? returnTotal : -returnTotal)
+        )
+        savePersistedPurchases(persistedPurchases)
+      }
+    }
+  }
+
+  return {
+    id,
+    document_number: target?.header.return_number || `PRN-${id}`,
+    status: newStatus,
+    grand_total: Number(target?.header.grand_total || 0),
+  }
+}
+
+// ─── Supplier Aging Breakdown ────────────────────────────────────────────────
+
+export interface SupplierAgingRow {
+  vendor_id: string
+  vendor_code: string
+  vendor_name: string
+  phone: string | null
+  email: string | null
+  bucket_0_30: number
+  bucket_31_60: number
+  bucket_61_90: number
+  bucket_90_plus: number
+  unapplied_returns: number
+  total_outstanding: number
+  overdue_amount: number
+  oldest_bill_days: number
+  open_bill_count: number
+}
+
+export async function getSupplierAgingBreakdown(search = ''): Promise<SupplierAgingRow[]> {
+  const allBalances = await listSupplierBalances(search)
+  const allPurchases = getAllLocalPurchases().filter(p => p.header.status === 'posted')
+  const allReturns = getAllLocalReturns().filter(r => r.header.status === 'posted')
+  const nowMs = Date.now()
+  const todayStr = new Date().toISOString().slice(0, 10)
+
+  let rows: SupplierAgingRow[] = allBalances.map(v => {
+    const vPurchases = allPurchases.filter(p => p.header.vendor_id === v.vendor_id && Number(p.header.balance_amount || 0) > 0)
+    const vReturns = allReturns.filter(r => r.header.vendor_id === v.vendor_id)
+    const returnTotal = vReturns.reduce((s, r) => s + Number(r.header.balance_adjustment || 0), 0)
+
+    let b0_30 = v.opening_balance > 0 ? v.opening_balance : 0
+    let b31_60 = 0
+    let b61_90 = 0
+    let b90_plus = 0
+    let overdue = 0
+    let oldestDays = 0
+
+    for (const pur of vPurchases) {
+      const purMs = new Date(pur.header.purchase_date).getTime()
+      const ageDays = Math.max(0, Math.floor((nowMs - purMs) / (86400 * 1000)))
+      if (ageDays > oldestDays) oldestDays = ageDays
+      const bal = Number(pur.header.balance_amount || 0)
+
+      if (ageDays <= 30) b0_30 += bal
+      else if (ageDays <= 60) b31_60 += bal
+      else if (ageDays <= 90) b61_90 += bal
+      else b90_plus += bal
+
+      if (pur.header.due_date && pur.header.due_date < todayStr) {
+        overdue += bal
+      }
+    }
+
+    const grossOpen = b0_30 + b31_60 + b61_90 + b90_plus
+    const netOutstanding = Math.max(0, grossOpen - returnTotal)
+
+    return {
+      vendor_id: v.vendor_id,
+      vendor_code: v.vendor_code,
+      vendor_name: v.vendor_name,
+      phone: v.phone,
+      email: v.email,
+      bucket_0_30: b0_30,
+      bucket_31_60: b31_60,
+      bucket_61_90: b61_90,
+      bucket_90_plus: b90_plus,
+      unapplied_returns: returnTotal,
+      total_outstanding: netOutstanding,
+      overdue_amount: Math.min(netOutstanding, overdue || v.overdue_amount),
+      oldest_bill_days: oldestDays || (v.total_outstanding > 0 ? 35 : 0),
+      open_bill_count: vPurchases.length,
+    }
+  })
+
+  if (search.trim()) {
+    const q = search.trim().toLowerCase()
+    rows = rows.filter(r => r.vendor_name.toLowerCase().includes(q) || r.vendor_code.toLowerCase().includes(q))
+  }
+
+  return rows.sort((a, b) => b.total_outstanding - a.total_outstanding)
+}
+
+const CUSTOM_SUPPLIER_PAYMENTS_KEY = 'bb_supplier_payments_v1'
+
+export function getStoredSupplierPayments(): PurchasePayment[] {
+  try {
+    const raw = localStorage.getItem(CUSTOM_SUPPLIER_PAYMENTS_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw)
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed
+    }
+  } catch {}
+
+  const defaultPayments: PurchasePayment[] = [
+    {
+      id: 'sp-mock-01',
+      payment_number: 'SP-2026-0012',
+      payment_date: new Date(Date.now() - 24 * 3600 * 1000).toISOString().split('T')[0],
+      payment_method: 'bank',
+      amount: 125000,
+      status: 'posted',
+      reference_number: 'TXN-COMBANK-98102',
+      notes: 'Settlement for Avent Bottles consignment',
+      vendor_id: 'vend-avent',
+      vendor_name: 'Philips Avent Sri Lanka (Pvt) Ltd',
+      vendor_code: 'VEND-001',
+      branch_id: 'branch-colombo',
+      branch_name: 'Main Flagship Store - Colombo 03',
+      purchase_id: 'pur-01',
+      purchase_number: 'PO-2026-0048',
+      bank_account_name: 'Commercial Bank Operating A/C 8001928374',
+      clearing_status: 'cleared',
+      created_user: 'Zaid (System Administrator)',
+      created_at: new Date(Date.now() - 24 * 3600 * 1000).toISOString(),
+    },
+    {
+      id: 'sp-mock-02',
+      payment_number: 'SP-2026-0011',
+      payment_date: new Date(Date.now() - 3 * 24 * 3600 * 1000).toISOString().split('T')[0],
+      payment_method: 'cheque',
+      amount: 85000,
+      status: 'posted',
+      reference_number: 'CHQ-890123',
+      notes: 'Advance for Pampers shipment',
+      vendor_id: 'vend-pampers',
+      vendor_name: 'P&G Distribution Lanka',
+      vendor_code: 'VEND-002',
+      branch_id: 'branch-colombo',
+      branch_name: 'Main Flagship Store - Colombo 03',
+      purchase_id: 'pur-02',
+      purchase_number: 'PO-2026-0045',
+      bank_account_name: 'Commercial Bank Operating A/C 8001928374',
+      clearing_status: 'cleared',
+      created_user: 'Zaid (System Administrator)',
+      created_at: new Date(Date.now() - 3 * 24 * 3600 * 1000).toISOString(),
+    },
+  ]
+
+  try {
+    localStorage.setItem(CUSTOM_SUPPLIER_PAYMENTS_KEY, JSON.stringify(defaultPayments))
+  } catch {}
+  return defaultPayments
+}
+
+export function saveStoredSupplierPayments(payments: PurchasePayment[]) {
+  try {
+    localStorage.setItem(CUSTOM_SUPPLIER_PAYMENTS_KEY, JSON.stringify(payments))
+  } catch {}
+}
+
+export async function listSupplierBalances(search=''):Promise<SupplierBalance[]>{
+  let remoteRows: SupplierBalance[] = []
+  if (!isBackendOffline()) {
+    try {
+      let q=requireSupabase().from('supplier_balance').select('*').order('vendor_name');
+      if(search)q=q.or(`vendor_code.ilike.%${safe(search)}%,vendor_name.ilike.%${safe(search)}%`);
+      const{data,error}=await q;
+      if (!error && data && data.length > 0) remoteRows = data as unknown as SupplierBalance[]
+    } catch {}
+  }
+
+  const allPurchases = getAllLocalPurchases()
+  const allReturns = getAllLocalReturns()
+  const storedPayments = getStoredSupplierPayments().filter(p => p.status === 'posted')
+
+  // Build complete vendor directory (MOCK_VENDORS + Supabase vendors + any vendors in local posted purchases)
+  const vendorPool = new Map<string, { id: string; vendor_code: string; name: string; phone: string | null; email: string | null; current_balance: number }>()
+  for (const v of MOCK_VENDORS) {
+    vendorPool.set(v.id, {
+      id: v.id,
+      vendor_code: v.vendor_code,
+      name: v.name,
+      phone: v.phone || null,
+      email: v.email || null,
+      current_balance: Number(v.current_balance || 0),
+    })
+  }
+  if (!isBackendOffline()) {
+    try {
+      const { data: vList, error: vErr } = await requireSupabase()
+        .from('vendors')
+        .select('id, vendor_code, name, phone, email, current_balance')
+        .eq('is_active', true)
+      if (!vErr && vList) {
+        for (const v of vList as unknown as Array<{ id: string; vendor_code?: string; name?: string; phone?: string | null; email?: string | null; current_balance?: number }>) {
+          if (!vendorPool.has(v.id)) {
+            vendorPool.set(v.id, {
+              id: v.id,
+              vendor_code: v.vendor_code || 'VEND',
+              name: v.name || 'Supplier',
+              phone: v.phone || null,
+              email: v.email || null,
+              current_balance: Number(v.current_balance || 0),
+            })
+          }
+        }
+      }
+    } catch {}
+  }
+  for (const p of allPurchases) {
+    if (p.header.vendor_id && !vendorPool.has(p.header.vendor_id)) {
+      vendorPool.set(p.header.vendor_id, {
+        id: p.header.vendor_id,
+        vendor_code: p.header.vendor_code || 'VEND',
+        name: p.header.vendor_name || 'Supplier',
+        phone: null,
+        email: null,
+        current_balance: 0,
+      })
+    }
+  }
+
+  let postedVendorNotes: Array<{ entity_type: string; entity_id: string; note_type: string; status: string; amount: number }> = []
+  try {
+    const rawNotes = localStorage.getItem('bb_debit_credit_notes_list')
+    if (rawNotes) {
+      const parsed = JSON.parse(rawNotes)
+      if (Array.isArray(parsed)) postedVendorNotes = parsed
+    }
+  } catch {}
+
+  let rows: SupplierBalance[] = Array.from(vendorPool.values()).map(v => {
+    const vPurchases = allPurchases.filter(p => p.header.vendor_id === v.id && p.header.status === 'posted')
+    const vReturns = allReturns.filter(r => r.header.vendor_id === v.id && r.header.status === 'posted')
+    const vPayments = storedPayments.filter(p => p.vendor_id === v.id)
+    const vNotes = postedVendorNotes.filter(n => n.entity_type === 'vendor' && n.entity_id === v.id && n.status === 'posted')
+    const vendorDebitNotes = vNotes.filter(n => n.note_type === 'debit_note').reduce((s, n) => s + Number(n.amount || 0), 0)
+    const vendorCreditNotes = vNotes.filter(n => n.note_type === 'credit_note').reduce((s, n) => s + Number(n.amount || 0), 0)
+
+    const purchaseTotal = vPurchases.reduce((s, p) => s + Number(p.header.grand_total || 0), 0)
+    const paidViaPurchases = vPurchases.reduce((s, p) => s + Number(p.header.paid_amount || 0), 0)
+    const paidDirect = vPayments.reduce((s, p) => s + Number(p.amount || 0), 0)
+    const paidTotal = paidViaPurchases + paidDirect
+    const returnTotal = vReturns.reduce((s, r) => s + Number(r.header.balance_adjustment || 0), 0)
+    const openingBal = Number(v.current_balance || 0)
+    const rawOutstanding = openingBal + purchaseTotal + vendorCreditNotes - paidTotal - returnTotal - vendorDebitNotes
+    const outstanding = Math.max(0, rawOutstanding)
+    const advance = rawOutstanding < 0 ? Math.abs(rawOutstanding) : 0
+
+    const dueDates = vPurchases
+      .filter(p => Number(p.header.balance_amount || 0) > 0 && p.header.due_date)
+      .map(p => p.header.due_date)
+      .sort()
+    const todayStr = new Date().toISOString().slice(0, 10)
+    const overdueAmt = vPurchases
+      .filter(p => Number(p.header.balance_amount || 0) > 0 && p.header.due_date && p.header.due_date < todayStr)
+      .reduce((s, p) => s + Number(p.header.balance_amount || 0), 0)
+    const allDates = [
+      ...vPurchases.map(p => p.header.purchase_date),
+      ...vPayments.map(p => p.payment_date),
+      ...vReturns.map(r => r.header.return_date),
+    ].filter(Boolean).sort()
+
+    return {
+      vendor_id: v.id,
+      vendor_code: v.vendor_code,
+      vendor_name: v.name,
+      phone: v.phone || null,
+      email: v.email || null,
+      opening_balance: openingBal,
+      purchase_balance: purchaseTotal,
+      purchase_return_balance: returnTotal,
+      payment_balance: paidTotal,
+      cheque_return_balance: 0,
+      supplier_advance: advance,
+      total_outstanding: rawOutstanding,
+      overdue_amount: Math.min(outstanding, overdueAmt),
+      next_due_date: dueDates[0] ?? null,
+      last_transaction_date: allDates[allDates.length - 1] ?? todayStr,
+    }
+  })
+
+  if (remoteRows.length > 0) {
+    const localMap = new Map(rows.map(r => [r.vendor_id, r]))
+    const merged = remoteRows.map(rr => {
+      const lr = localMap.get(rr.vendor_id)
+      if (!lr) return rr
+      if (lr.purchase_balance > rr.purchase_balance && lr.total_outstanding > rr.total_outstanding) {
+        return {
+          ...rr,
+          purchase_balance: lr.purchase_balance,
+          payment_balance: lr.payment_balance,
+          total_outstanding: lr.total_outstanding,
+          overdue_amount: lr.overdue_amount,
+          next_due_date: lr.next_due_date || rr.next_due_date,
+          last_transaction_date: lr.last_transaction_date || rr.last_transaction_date,
+        }
+      }
+      return rr
+    })
+    const seen = new Set(remoteRows.map(rr => rr.vendor_id))
+    for (const lr of rows) {
+      if (!seen.has(lr.vendor_id) && (lr.total_outstanding > 0 || lr.purchase_balance > 0)) {
+        merged.push(lr)
+      }
+    }
+    rows = merged
+  }
+
+  if (search.trim()) {
+    const q = search.trim().toLowerCase()
+    rows = rows.filter(r => r.vendor_name.toLowerCase().includes(q) || r.vendor_code.toLowerCase().includes(q))
+  }
+  return rows
+}
+
+export async function listSupplierStatement(vendorId:string,dateFrom?:string,dateTo?:string,branchId?:string,entryType?:string,outstandingOnly=false):Promise<SupplierStatement[]>{
+  let remoteStmt: SupplierStatement[] = []
+  if (!isBackendOffline()) {
+    try {
+      let q=requireSupabase().from('supplier_statement').select('*').eq('vendor_id',vendorId).order('entry_date').order('created_at').order('id');
+      if(dateFrom)q=q.gte('entry_date',dateFrom);
+      if(dateTo)q=q.lte('entry_date',dateTo);
+      if(branchId)q=q.eq('branch_id',branchId);
+      if(entryType)q=q.eq('entry_type',entryType);
+      if(outstandingOnly)q=q.gt('running_balance',0);
+      const{data,error}=await q;
+      if (!error && data && data.length > 0) remoteStmt = data as unknown as SupplierStatement[]
+    } catch {}
+  }
+
+  const allPurchases = getAllLocalPurchases().filter(p => p.header.vendor_id === vendorId && p.header.status === 'posted')
+  if (remoteStmt.length > 0) {
+    const seenRefs = new Set(remoteStmt.map(s => s.reference_number))
+    const extraPurchases = allPurchases.filter(p => !seenRefs.has(p.header.purchase_number))
+    if (extraPurchases.length === 0) return remoteStmt
+
+    let running = remoteStmt[remoteStmt.length - 1]?.running_balance ?? 0
+    const extraRows: SupplierStatement[] = extraPurchases.map(p => {
+      const creditAmt = Number(p.header.grand_total || 0)
+      const debitAmt = Number(p.header.paid_amount || 0)
+      running += creditAmt - debitAmt
+      return {
+        id: `stmt-p-${p.header.id}`,
+        vendor_id: vendorId,
+        entry_date: p.header.purchase_date,
+        entry_type: 'purchase',
+        reference_type: 'purchase',
+        reference_id: p.header.id,
+        reference_number: p.header.purchase_number,
+        debit_amount: debitAmt,
+        credit_amount: creditAmt,
+        due_date: p.header.due_date,
+        notes: p.header.notes || 'Goods Received & Purchase Bill Posted',
+        branch_name: p.header.branch_name,
+        created_user: p.header.created_user,
+        overdue: false,
+        running_balance: running,
+      }
+    })
+    return [...remoteStmt, ...extraRows]
+  }
+  const allReturns = getAllLocalReturns().filter(r => r.header.vendor_id === vendorId && r.header.status === 'posted')
+  const storedPayments = getStoredSupplierPayments().filter(p => p.vendor_id === vendorId && p.status === 'posted')
+  const vendor = MOCK_VENDORS.find(v => v.id === vendorId)
+
+  interface RawStatementItem {
+    id: string
+    vendor_id: string
+    entry_date: string
+    entry_type: 'purchase' | 'payment' | 'purchase_return' | 'opening_balance' | 'supplier_advance' | 'reversal'
+    reference_type: string
+    reference_id: string
+    reference_number: string
+    debit_amount: number
+    credit_amount: number
+    due_date?: string | null
+    notes?: string | null
+    branch_name?: string | null
+    created_user?: string | null
+    overdue: boolean
+    sortKey: string
+  }
+
+  const rawItems: RawStatementItem[] = []
+
+  // 1. Opening Balance
+  if (vendor && Number(vendor.current_balance || 0) > 0) {
+    const openDate = new Date(Date.now() - 90 * 86400 * 1000).toISOString().slice(0, 10)
+    rawItems.push({
+      id: `stmt-open-${vendorId}`,
+      vendor_id: vendorId,
+      entry_date: openDate,
+      entry_type: 'opening_balance',
+      reference_type: 'opening_balance',
+      reference_id: `open-${vendorId}`,
+      reference_number: 'OPEN-BAL-2026',
+      debit_amount: 0,
+      credit_amount: Number(vendor.current_balance || 0),
+      due_date: null,
+      notes: 'Brought forward opening payables balance',
+      branch_name: 'Main Flagship Store - Colombo 03',
+      created_user: 'System Ledger',
+      overdue: false,
+      sortKey: `${openDate}-00`,
+    })
+  }
+
+  // 2. Purchases (Bills) -> Credit (+) Payable, plus any immediate GRN payment -> Debit (-)
+  for (const p of allPurchases) {
+    const amt = Number(p.header.grand_total || 0)
+    rawItems.push({
+      id: `stmt-p-${p.header.id}`,
+      vendor_id: vendorId,
+      entry_date: p.header.purchase_date,
+      entry_type: 'purchase',
+      reference_type: 'purchase',
+      reference_id: p.header.id,
+      reference_number: p.header.purchase_number,
+      debit_amount: 0,
+      credit_amount: amt,
+      due_date: p.header.due_date,
+      notes: p.header.notes || 'Goods Received & Purchase Bill Posted',
+      branch_name: p.header.branch_name,
+      created_user: p.header.created_user,
+      overdue: !!(p.header.due_date && p.header.due_date < new Date().toISOString().slice(0, 10) && Number(p.header.balance_amount || 0) > 0),
+      sortKey: `${p.header.purchase_date}-10-${p.header.id}`,
+    })
+    const immediatePaid = Number(p.header.paid_amount || 0)
+    if (immediatePaid > 0 && !storedPayments.some(sp => sp.purchase_id === p.header.id)) {
+      rawItems.push({
+        id: `stmt-ppay-${p.header.id}`,
+        vendor_id: vendorId,
+        entry_date: p.header.purchase_date,
+        entry_type: 'payment',
+        reference_type: 'purchase_payment',
+        reference_id: p.header.id,
+        reference_number: `PAY-${p.header.purchase_number}`,
+        debit_amount: immediatePaid,
+        credit_amount: 0,
+        due_date: null,
+        notes: `Settlement at GRN for ${p.header.purchase_number}`,
+        branch_name: p.header.branch_name,
+        created_user: p.header.created_user,
+        overdue: false,
+        sortKey: `${p.header.purchase_date}-15-${p.header.id}`,
+      })
+    }
+  }
+
+  // 3. Purchase Returns / Supplier Credit Notes -> Debit (-) Payable
+  for (const r of allReturns) {
+    const amt = Number(r.header.grand_total || 0)
+    rawItems.push({
+      id: `stmt-r-${r.header.id}`,
+      vendor_id: vendorId,
+      entry_date: r.header.return_date,
+      entry_type: 'purchase_return',
+      reference_type: 'purchase_return',
+      reference_id: r.header.id,
+      reference_number: r.header.return_number,
+      debit_amount: amt,
+      credit_amount: 0,
+      due_date: null,
+      notes: r.header.reason || 'Supplier Return Credit Note',
+      branch_name: r.header.branch_name,
+      created_user: 'Zaid (System Administrator)',
+      overdue: false,
+      sortKey: `${r.header.return_date}-20-${r.header.id}`,
+    })
+  }
+
+  // 4. Payments Settled -> Debit (-) Payable
+  for (const sp of storedPayments) {
+    const amt = Number(sp.amount || 0)
+    rawItems.push({
+      id: `stmt-pay-${sp.id}`,
+      vendor_id: vendorId,
+      entry_date: sp.payment_date,
+      entry_type: 'payment',
+      reference_type: 'purchase_payment',
+      reference_id: sp.id,
+      reference_number: sp.payment_number,
+      debit_amount: amt,
+      credit_amount: 0,
+      due_date: null,
+      notes: sp.notes || `Supplier Settlement (${sp.payment_method.toUpperCase()}${sp.reference_number ? ` Ref: ${sp.reference_number}` : ''})`,
+      branch_name: sp.branch_name || 'Main Flagship Store - Colombo 03',
+      created_user: sp.created_user || 'Zaid (System Administrator)',
+      overdue: false,
+      sortKey: `${sp.payment_date}-30-${sp.id}`,
+    })
+  }
+
+  // Sort chronologically
+  rawItems.sort((a, b) => a.sortKey.localeCompare(b.sortKey))
+
+  let running = 0
+  let statementRows: SupplierStatement[] = rawItems.map(({ sortKey: _sk, ...item }) => {
+    running += item.credit_amount - item.debit_amount
+    return {
+      ...item,
+      running_balance: running,
+    }
+  })
+
+  if (dateFrom) statementRows = statementRows.filter(s => s.entry_date >= dateFrom)
+  if (dateTo) statementRows = statementRows.filter(s => s.entry_date <= dateTo)
+  if (entryType) statementRows = statementRows.filter(s => s.entry_type === entryType)
+  if (outstandingOnly) statementRows = statementRows.filter(s => s.running_balance > 0)
+
+  return statementRows
+}
+
+export async function listSupplierPayments():Promise<PurchasePayment[]>{
+  if (!isBackendOffline()) {
+    try {
+      const{data,error}=await requireSupabase().from('purchase_payment_history').select('*').order('payment_date',{ascending:false}).limit(100);
+      if (!error && data && data.length > 0) return data as unknown as PurchasePayment[]
+    } catch {}
+  }
+  const purchasePayments = getAllLocalPurchases().flatMap(p => p.payments)
+  const stored = getStoredSupplierPayments()
+  const combined = [...stored]
+  for (const pp of purchasePayments) {
+    if (!combined.some(c => c.id === pp.id || c.payment_number === pp.payment_number)) {
+      combined.push(pp)
+    }
+  }
+  return combined.sort((a, b) => (b.payment_date || '').localeCompare(a.payment_date || ''))
+}
+
+export async function createSupplierPayment(input:Record<string,unknown>){
+  if (!isBackendOffline()) {
+    try {
+      const{data,error}=await rpc('create_supplier_payment',{p_input:input});
+      if (!error && data) return data as PurchaseActionResult;
+    } catch {}
+  }
+
+  const newId = `sp-${Date.now()}`
+  const docNum = `SP-2026-${Math.floor(1000 + Math.random() * 9000)}`
+  const vendorId = input.vendor_id as string
+  const vendor = MOCK_VENDORS.find(v => v.id === vendorId)
+  const branchId = (input.branch_id as string) || 'branch-colombo'
+  const branch = MOCK_BRANCHES.find(b => b.id === branchId)
+
+  const newPayment: PurchasePayment = {
+    id: newId,
+    payment_number: docNum,
+    payment_date: (input.payment_date as string) || new Date().toISOString().slice(0, 10),
+    payment_method: (input.payment_method as any) || 'cash',
+    amount: Number(input.amount || 0),
+    status: 'posted',
+    reference_number: (input.reference_number as string) || undefined,
+    notes: (input.notes as string) || undefined,
+    vendor_id: vendorId,
+    vendor_name: vendor?.name || 'Supplier',
+    vendor_code: vendor?.vendor_code || 'VEND',
+    branch_id: branchId,
+    branch_name: branch?.name || 'Main Flagship Store - Colombo 03',
+    purchase_id: (input.purchase_id as string) || undefined,
+    bank_account_id: (input.bank_account_id as string) || undefined,
+    clearing_status: 'cleared',
+    created_user: 'Zaid (System Administrator)',
+    created_at: new Date().toISOString(),
+  }
+
+  const existing = getStoredSupplierPayments()
+  saveStoredSupplierPayments([newPayment, ...existing])
+
+  return {
+    id: newId,
+    document_number: docNum,
+    status: 'posted' as const,
+    grand_total: Number(input.amount || 0),
+  }
+}
+
+export async function paymentAction(action:'post'|'reverse',id:string,reason=''){
+  if (!isBackendOffline()) {
+    try {
+      const{data,error}=await rpc(action==='post'?'post_supplier_payment':'reverse_supplier_payment',action==='post'?{p_payment_id:id}:{p_payment_id:id,p_reason:reason});
+      if (!error && data) return data as PurchaseActionResult
+    } catch {}
+  }
+
+  const existing = getStoredSupplierPayments()
+  const found = existing.find(p => p.id === id)
+  if (found) {
+    found.status = action === 'post' ? 'posted' : 'reversed'
+    if (action === 'reverse') {
+      found.notes = reason ? `Reversed: ${reason}` : 'Reversed'
+    }
+    saveStoredSupplierPayments(existing)
+  }
+
+  return {
+    id,
+    document_number: found?.payment_number || `SP-${id}`,
+    status: action === 'post' ? ('posted' as const) : ('reversed' as const),
+  }
+}

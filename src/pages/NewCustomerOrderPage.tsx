@@ -20,6 +20,11 @@ import {
   ExternalLink,
   Plus,
   ShoppingBag,
+  UserPlus,
+  Search,
+  Sparkles,
+  Boxes,
+  X,
 } from 'lucide-react'
 import {
   fetchCustomersLookup,
@@ -29,6 +34,7 @@ import {
   fetchCustomerCreditStatus,
   fetchCustomerTierPrice,
   createCustomerOrder,
+  registerQuickCustomer,
 } from '../services/orderService'
 import type {
   CustomerCreditStatus,
@@ -60,6 +66,7 @@ const POPULAR_COURIERS = [
   'Koombiyo Delivery',
   'Certis Lanka Courier',
   'CityPak Logistics',
+  'Baby-Bloom Direct Fleet (WP-CAB-4821)',
   'Fardar Express',
   'Pronto Lanka',
   'Sri Lanka Post (EMS)',
@@ -88,9 +95,18 @@ export function NewCustomerOrderPage() {
   const [deliveryAddress, setDeliveryAddress] = useState('')
   const [contactPhone, setContactPhone] = useState('')
   const [expectedDeliveryDate, setExpectedDeliveryDate] = useState(
-    new Date(Date.now() + 86400000 * 2).toISOString().split('T')[0]
+    new Date(Date.now() + 86400000 * 2).toISOString().split('T')[0]!
   )
   const [notes, setNotes] = useState('')
+
+  // ── Quick Customer Modal State ────────────────────────────────────────────
+  const [newCustomerModal, setNewCustomerModal] = useState(false)
+  const [ncName, setNcName] = useState('')
+  const [ncPhone, setNcPhone] = useState('')
+  const [ncEmail, setNcEmail] = useState('')
+  const [ncAddress, setNcAddress] = useState('')
+  const [ncCreditLimit, setNcCreditLimit] = useState(75000)
+  const [ncTier, setNcTier] = useState<PricingTier>('retail')
 
   // ── Payment & Advance State ───────────────────────────────────────────────
   const [advancePaid, setAdvancePaid] = useState<number>(0)
@@ -99,6 +115,7 @@ export function NewCustomerOrderPage() {
   // ── Items State ───────────────────────────────────────────────────────────
   const [lines, setLines] = useState<OrderLineDraft[]>([])
   const [selectedVariantId, setSelectedVariantId] = useState('')
+  const [skuSearch, setSkuSearch] = useState('')
 
   // ── Lookups ───────────────────────────────────────────────────────────────
   const { data: branches = [] } = useQuery({
@@ -107,17 +124,17 @@ export function NewCustomerOrderPage() {
   })
 
   // Active Locations
-  const activeBranchId = branchId || (branches[0]?.id ?? '')
+  const activeBranchId = branchId || (branches[0]?.id ?? 'branch-colombo')
   const { data: whLocData } = useQuery({
     queryKey: ['lookup', 'warehouses-locations', activeBranchId],
     queryFn: () => fetchWarehousesAndLocations(activeBranchId),
     enabled: !!activeBranchId,
   })
 
-  const activeWarehouseId = warehouseId || (whLocData?.warehouses?.[0]?.id ?? '')
-  const activeLocationId = locationId || (whLocData?.locations?.[0]?.id ?? '')
+  const activeWarehouseId = warehouseId || (whLocData?.warehouses?.[0]?.id ?? 'wh-colombo-main')
+  const activeLocationId = locationId || (whLocData?.locations?.[0]?.id ?? 'loc-floor-col')
 
-  const { data: customers = [] } = useQuery({
+  const { data: customers = [], refetch: refetchCustomers } = useQuery({
     queryKey: ['lookup', 'customers'],
     queryFn: fetchCustomersLookup,
   })
@@ -127,6 +144,18 @@ export function NewCustomerOrderPage() {
     queryFn: () => fetchVariantsLookup(activeLocationId),
     enabled: !!activeLocationId,
   })
+
+  const filteredVariants = useMemo(() => {
+    if (!skuSearch.trim()) return variants
+    const q = skuSearch.toLowerCase().trim()
+    return variants.filter(
+      (v) =>
+        v.sku.toLowerCase().includes(q) ||
+        v.variant_name.toLowerCase().includes(q) ||
+        v.product?.name?.toLowerCase().includes(q) ||
+        v.barcode?.toLowerCase().includes(q)
+    )
+  }, [variants, skuSearch])
 
   // Customer Credit Status
   const { data: creditStatus, isLoading: creditLoading } = useQuery<CustomerCreditStatus | null>({
@@ -147,6 +176,32 @@ export function NewCustomerOrderPage() {
         }
       }
     }
+  }
+
+  const handleQuickRegisterCustomer = () => {
+    if (!ncName.trim() || !ncPhone.trim()) {
+      notify('Customer Name and Phone Number are required', true)
+      return
+    }
+    const created = registerQuickCustomer({
+      name: ncName,
+      phone: ncPhone,
+      email: ncEmail,
+      address: ncAddress,
+      credit_limit: ncCreditLimit,
+      pricing_tier: ncTier,
+    })
+    refetchCustomers()
+    setCustomerId(created.id)
+    setDeliveryAddress(created.address || '')
+    setContactPhone(created.phone || '')
+    setPricingTier(ncTier)
+    setNewCustomerModal(false)
+    setNcName('')
+    setNcPhone('')
+    setNcEmail('')
+    setNcAddress('')
+    notify(`Registered customer ${created.name} (${created.customer_code})!`)
   }
 
   // ── Financial Calculations ────────────────────────────────────────────────
@@ -194,7 +249,8 @@ export function NewCustomerOrderPage() {
       }
     } else {
       if (pricingTier === 'wholesale') resolvedPrice = v.wholesale_price || v.retail_price
-      if (pricingTier === 'special' || pricingTier === 'tier_1') resolvedPrice = v.special_price || v.retail_price
+      if (pricingTier === 'special' || pricingTier === 'tier_1')
+        resolvedPrice = v.special_price || v.retail_price
     }
 
     const availableStock = v.available_quantity ?? 50
@@ -222,7 +278,10 @@ export function NewCustomerOrderPage() {
     if (field === 'unit_price') current.unit_price = value
     if (field === 'discount_amount') current.discount_amount = value
 
-    current.line_total = Math.max(0, current.ordered_quantity * current.unit_price - current.discount_amount)
+    current.line_total = Math.max(
+      0,
+      current.ordered_quantity * current.unit_price - current.discount_amount
+    )
     next[index] = current
     setLines(next)
   }
@@ -236,10 +295,11 @@ export function NewCustomerOrderPage() {
     mutationFn: (payload: Record<string, unknown>) => createCustomerOrder(payload),
     onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ['customer-orders'] })
+      queryClient.invalidateQueries({ queryKey: ['current-stock'] })
       notify(`Order ${data.order_number} confirmed & inventory reserved!`)
       setTimeout(() => {
-        navigate('/sales/orders')
-      }, 1200)
+        navigate('/inventory/customer-orders')
+      }, 1000)
     },
     onError: (err: Error) => {
       notify(err.message || 'Failed to book customer order', true)
@@ -269,7 +329,10 @@ export function NewCustomerOrderPage() {
       pricing_tier: pricingTier,
       delivery_type: deliveryType,
       courier_name: deliveryType === 'courier' ? courierName : null,
-      tracking_number: deliveryType === 'courier' ? trackingNumber : null,
+      tracking_number:
+        deliveryType === 'courier'
+          ? trackingNumber || `PRX-${Math.floor(1000000 + Math.random() * 8999999)}`
+          : null,
       delivery_address: deliveryAddress,
       contact_phone: contactPhone,
       expected_delivery_date: expectedDeliveryDate || null,
@@ -283,6 +346,8 @@ export function NewCustomerOrderPage() {
       notes,
       items: lines.map((l) => ({
         product_variant_id: l.product_variant_id,
+        variant_name: l.variant_name,
+        sku: l.sku,
         ordered_quantity: l.ordered_quantity,
         unit_price: l.unit_price,
         discount_amount: l.discount_amount,
@@ -310,16 +375,47 @@ export function NewCustomerOrderPage() {
               : 'bg-[#062320] border-[#164e48] text-[#38d4c5]'
           }`}
         >
-          {toast.isError ? <AlertCircle className="w-5 h-5 shrink-0" /> : <CheckCircle2 className="w-5 h-5 shrink-0" />}
+          {toast.isError ? (
+            <AlertCircle className="w-5 h-5 shrink-0" />
+          ) : (
+            <CheckCircle2 className="w-5 h-5 shrink-0" />
+          )}
           <span className="text-sm font-medium">{toast.message}</span>
         </div>
       )}
+
+      {/* ── SUB-NAVIGATION BAR ──────────────────────────────────────────────── */}
+      <div className="flex flex-wrap items-center justify-between gap-3 bg-[#041917]/90 border border-[#164e48] rounded-xl px-4 py-2.5 backdrop-blur-md">
+        <div className="flex flex-wrap items-center gap-2">
+          <Link
+            to="/inventory/customer-orders"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-[#8fa89e] hover:text-white hover:bg-[#0c2e2a] transition-all"
+          >
+            <Package size={14} /> Customer Orders Register
+          </Link>
+          <Link
+            to="/inventory/order-delivery"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-[#8fa89e] hover:text-white hover:bg-[#0c2e2a] transition-all"
+          >
+            <Truck size={14} /> Order Delivery & Dispatch Board
+          </Link>
+          <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-[#10b981] text-[#021110] shadow-sm">
+            <Plus size={14} /> New Customer Order Booking
+          </span>
+          <Link
+            to="/inventory/current-stock"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-[#8fa89e] hover:text-white hover:bg-[#0c2e2a] transition-all"
+          >
+            <Boxes size={14} /> Current Stock
+          </Link>
+        </div>
+      </div>
 
       {/* ── TOP HEADER ──────────────────────────────────────────────────────── */}
       <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4 border-b border-[#164e48] pb-6">
         <div className="flex items-center gap-3">
           <Link
-            to="/sales/orders"
+            to="/inventory/customer-orders"
             className="p-2.5 bg-[#0c2e2a] hover:bg-[#12423c] border border-[#164e48] rounded-xl text-[#a0c4c0] hover:text-white transition-colors"
             title="Back to Customer Orders List"
           >
@@ -346,7 +442,7 @@ export function NewCustomerOrderPage() {
         {/* Action Buttons */}
         <div className="flex items-center gap-2.5">
           <button
-            onClick={() => navigate('/sales/orders')}
+            onClick={() => navigate('/inventory/customer-orders')}
             className="flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium rounded-lg bg-[#0c2e2a] hover:bg-[#12423c] border border-[#164e48] text-[#38d4c5] transition-colors"
           >
             <ShoppingBag className="w-4 h-4" />
@@ -368,7 +464,9 @@ export function NewCustomerOrderPage() {
         {/* 1. Items in Order */}
         <div className="bg-[#061e1c]/80 border border-[#164e48] rounded-xl p-4 shadow-sm backdrop-blur-md">
           <div className="flex items-center justify-between">
-            <span className="text-xs uppercase tracking-wider font-semibold text-[#7aa5a0]">Order Items</span>
+            <span className="text-xs uppercase tracking-wider font-semibold text-[#7aa5a0]">
+              Order Items
+            </span>
             <div className="p-2 rounded-lg bg-[#0a2f2b] text-[#38d4c5]">
               <Package className="w-4 h-4" />
             </div>
@@ -386,7 +484,9 @@ export function NewCustomerOrderPage() {
         {/* 2. Net Grand Total */}
         <div className="bg-[#061e1c]/80 border border-[#164e48] rounded-xl p-4 shadow-sm backdrop-blur-md">
           <div className="flex items-center justify-between">
-            <span className="text-xs uppercase tracking-wider font-semibold text-[#7aa5a0]">Order Value</span>
+            <span className="text-xs uppercase tracking-wider font-semibold text-[#7aa5a0]">
+              Order Value
+            </span>
             <div className="p-2 rounded-lg bg-[#0a2f2b] text-emerald-400">
               <DollarSign className="w-4 h-4" />
             </div>
@@ -405,7 +505,9 @@ export function NewCustomerOrderPage() {
         {/* 3. Advance Deposited */}
         <div className="bg-[#061e1c]/80 border border-[#164e48] rounded-xl p-4 shadow-sm backdrop-blur-md">
           <div className="flex items-center justify-between">
-            <span className="text-xs uppercase tracking-wider font-semibold text-[#7aa5a0]">Advance Deposit</span>
+            <span className="text-xs uppercase tracking-wider font-semibold text-[#7aa5a0]">
+              Advance Deposit
+            </span>
             <div className="p-2 rounded-lg bg-[#0a2f2b] text-blue-400">
               <CreditCard className="w-4 h-4" />
             </div>
@@ -416,14 +518,17 @@ export function NewCustomerOrderPage() {
             </span>
           </div>
           <div className="text-xs text-[#7aa5a0] mt-1.5 capitalize">
-            Payment Method: <span className="text-white font-medium">{paymentMethod.replace('_', ' ')}</span>
+            Payment Method:{' '}
+            <span className="text-white font-medium">{paymentMethod.replace('_', ' ')}</span>
           </div>
         </div>
 
         {/* 4. Balance upon Handover */}
         <div className="bg-[#061e1c]/80 border border-[#164e48] rounded-xl p-4 shadow-sm backdrop-blur-md">
           <div className="flex items-center justify-between">
-            <span className="text-xs uppercase tracking-wider font-semibold text-[#7aa5a0]">COD Balance</span>
+            <span className="text-xs uppercase tracking-wider font-semibold text-[#7aa5a0]">
+              COD Balance
+            </span>
             <div className="p-2 rounded-lg bg-[#0a2f2b] text-amber-400">
               <Truck className="w-4 h-4" />
             </div>
@@ -452,7 +557,13 @@ export function NewCustomerOrderPage() {
                   Customer & Commercial Credit Control
                 </h2>
               </div>
-              <span className="text-xs text-[#7aa5a0]">Live Ledger Verification</span>
+              <button
+                type="button"
+                onClick={() => setNewCustomerModal(true)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold bg-[#0c2e2a] hover:bg-[#12423c] text-[#38d4c5] border border-[#164e48]"
+              >
+                <UserPlus size={13} /> + Quick Register Customer
+              </button>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -468,7 +579,10 @@ export function NewCustomerOrderPage() {
                   <option value="">-- Choose Registered Customer --</option>
                   {customers.map((c) => (
                     <option key={c.id} value={c.id}>
-                      {c.name} ({c.customer_code}) {c.credit_limit > 0 ? `• Limit: LKR ${formatCurrency(c.credit_limit)}` : ''}
+                      {c.name} ({c.customer_code}){' '}
+                      {c.credit_limit > 0
+                        ? `• Limit: LKR ${formatCurrency(c.credit_limit)}`
+                        : ''}
                     </option>
                   ))}
                 </select>
@@ -527,15 +641,21 @@ export function NewCustomerOrderPage() {
 
                   <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-1 border-t border-white/10 font-mono text-[11px]">
                     <div>
-                      <span className="text-[#a0c4c0] block text-[10px] uppercase font-sans">Current Outstanding:</span>
+                      <span className="text-[#a0c4c0] block text-[10px] uppercase font-sans">
+                        Current Outstanding:
+                      </span>
                       LKR {formatCurrency(currentOutstanding)}
                     </div>
                     <div>
-                      <span className="text-[#a0c4c0] block text-[10px] uppercase font-sans">Order Balance:</span>
+                      <span className="text-[#a0c4c0] block text-[10px] uppercase font-sans">
+                        Order Balance:
+                      </span>
                       LKR {formatCurrency(balanceAmount)}
                     </div>
                     <div>
-                      <span className="text-[#a0c4c0] block text-[10px] uppercase font-sans">Projected Balance:</span>
+                      <span className="text-[#a0c4c0] block text-[10px] uppercase font-sans">
+                        Projected Balance:
+                      </span>
                       LKR {formatCurrency(projectedBalance)}
                     </div>
                   </div>
@@ -567,8 +687,8 @@ export function NewCustomerOrderPage() {
                   className="w-full px-3 py-2 bg-[#0c2e2a] border border-[#164e48] rounded-lg text-sm text-white focus:outline-none focus:ring-1 focus:ring-[#38d4c5]"
                 >
                   <option value="courier">Courier Parcel Delivery</option>
-                  <option value="pickup">Store / Branch Pickup</option>
-                  <option value="direct">Direct Company Vehicle</option>
+                  <option value="store_pickup">Store / Branch Pickup</option>
+                  <option value="internal_delivery">Direct Company Vehicle</option>
                 </select>
               </div>
 
@@ -592,9 +712,22 @@ export function NewCustomerOrderPage() {
                   </div>
 
                   <div>
-                    <label className="block text-xs font-semibold text-[#a0c4c0] mb-1.5">
-                      Tracking / AWB #
-                    </label>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <label className="block text-xs font-semibold text-[#a0c4c0]">
+                        Tracking / AWB #
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setTrackingNumber(
+                            `PRX-${Math.floor(1000000 + Math.random() * 8999999)}`
+                          )
+                        }
+                        className="text-[10px] text-[#38d4c5] hover:underline"
+                      >
+                        Auto AWB
+                      </button>
+                    </div>
                     <input
                       type="text"
                       value={trackingNumber}
@@ -668,34 +801,48 @@ export function NewCustomerOrderPage() {
               </span>
             </div>
 
-            {/* Product Variant Picker Dropdown */}
-            <div className="flex gap-2">
-              <select
-                value={selectedVariantId}
-                onChange={(e) => setSelectedVariantId(e.target.value)}
-                className="flex-1 px-3.5 py-2.5 bg-[#0c2e2a] border border-[#164e48] rounded-lg text-sm text-white focus:outline-none focus:ring-1 focus:ring-[#38d4c5]"
-              >
-                <option value="">-- Choose Product Variant to Add --</option>
-                {variants.map((v) => (
-                  <option key={v.id} value={v.id}>
-                    {v.product?.name} - {v.variant_name} ({v.sku}) • Available: {v.available_quantity ?? 50}
-                  </option>
-                ))}
-              </select>
+            {/* Product Search & Variant Picker Dropdown */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <div className="relative">
+                <Search className="w-4 h-4 text-[#7aa5a0] absolute left-3 top-3" />
+                <input
+                  type="text"
+                  value={skuSearch}
+                  onChange={(e) => setSkuSearch(e.target.value)}
+                  placeholder="Filter by SKU, Barcode or Name..."
+                  className="w-full pl-9 pr-3 py-2.5 bg-[#0c2e2a] border border-[#164e48] rounded-lg text-xs text-white focus:outline-none focus:ring-1 focus:ring-[#38d4c5]"
+                />
+              </div>
 
-              <button
-                type="button"
-                onClick={() => {
-                  if (selectedVariantId) {
-                    handleAddLine(selectedVariantId)
-                  } else {
-                    notify('Please select a product variant from the list', true)
-                  }
-                }}
-                className="px-4 py-2 bg-[#00b4d8] hover:bg-[#0096c7] text-[#031413] rounded-lg text-sm font-bold flex items-center gap-1.5 transition-colors shadow-md shadow-[#00b4d8]/20"
-              >
-                <Plus className="w-4 h-4" /> Add Item
-              </button>
+              <div className="sm:col-span-2 flex gap-2">
+                <select
+                  value={selectedVariantId}
+                  onChange={(e) => setSelectedVariantId(e.target.value)}
+                  className="flex-1 px-3.5 py-2.5 bg-[#0c2e2a] border border-[#164e48] rounded-lg text-sm text-white focus:outline-none focus:ring-1 focus:ring-[#38d4c5]"
+                >
+                  <option value="">-- Choose Product Variant to Add --</option>
+                  {filteredVariants.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.product?.name} - {v.variant_name} ({v.sku}) • LKR{' '}
+                      {formatCurrency(v.retail_price)} • Avail: {v.available_quantity ?? 50}
+                    </option>
+                  ))}
+                </select>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (selectedVariantId) {
+                      handleAddLine(selectedVariantId)
+                    } else {
+                      notify('Please select a product variant from the list', true)
+                    }
+                  }}
+                  className="px-4 py-2 bg-[#00b4d8] hover:bg-[#0096c7] text-[#031413] rounded-lg text-sm font-bold flex items-center gap-1.5 transition-colors shadow-md shadow-[#00b4d8]/20 shrink-0"
+                >
+                  <Plus className="w-4 h-4" /> Add Item
+                </button>
+              </div>
             </div>
 
             {/* Line Items Table */}
@@ -715,10 +862,15 @@ export function NewCustomerOrderPage() {
                   </thead>
                   <tbody className="divide-y divide-[#164e48]/50 text-white">
                     {lines.map((line, idx) => (
-                      <tr key={line.product_variant_id} className="hover:bg-[#0a2e2a]/50 transition-colors">
+                      <tr
+                        key={line.product_variant_id}
+                        className="hover:bg-[#0a2e2a]/50 transition-colors"
+                      >
                         <td className="p-3">
                           <div className="font-semibold text-white">{line.variant_name}</div>
-                          <div className="font-mono text-[11px] text-[#7aa5a0]">{line.sku}</div>
+                          <div className="font-mono text-[11px] text-[#7aa5a0]">
+                            {line.sku}
+                          </div>
                         </td>
 
                         <td className="p-3 text-center">
@@ -742,7 +894,11 @@ export function NewCustomerOrderPage() {
                             step="1"
                             value={line.ordered_quantity}
                             onChange={(e) =>
-                              updateLine(idx, 'ordered_quantity', Math.max(1, parseFloat(e.target.value) || 1))
+                              updateLine(
+                                idx,
+                                'ordered_quantity',
+                                Math.max(1, parseFloat(e.target.value) || 1)
+                              )
                             }
                             className="w-16 px-2 py-1 bg-[#0c2e2a] border border-[#164e48] rounded text-center font-bold text-white font-mono focus:outline-none focus:ring-1 focus:ring-[#38d4c5]"
                           />
@@ -755,7 +911,11 @@ export function NewCustomerOrderPage() {
                             step="0.01"
                             value={line.unit_price}
                             onChange={(e) =>
-                              updateLine(idx, 'unit_price', Math.max(0, parseFloat(e.target.value) || 0))
+                              updateLine(
+                                idx,
+                                'unit_price',
+                                Math.max(0, parseFloat(e.target.value) || 0)
+                              )
                             }
                             className="w-24 px-2 py-1 bg-[#0c2e2a] border border-[#164e48] rounded text-right font-mono font-medium text-white focus:outline-none focus:ring-1 focus:ring-[#38d4c5]"
                           />
@@ -768,7 +928,11 @@ export function NewCustomerOrderPage() {
                             step="0.01"
                             value={line.discount_amount}
                             onChange={(e) =>
-                              updateLine(idx, 'discount_amount', Math.max(0, parseFloat(e.target.value) || 0))
+                              updateLine(
+                                idx,
+                                'discount_amount',
+                                Math.max(0, parseFloat(e.target.value) || 0)
+                              )
                             }
                             className="w-20 px-2 py-1 bg-[#0c2e2a] border border-[#164e48] rounded text-right font-mono text-emerald-300 focus:outline-none focus:ring-1 focus:ring-[#38d4c5]"
                           />
@@ -796,8 +960,12 @@ export function NewCustomerOrderPage() {
             ) : (
               <div className="p-8 text-center border border-dashed border-[#164e48] rounded-xl text-[#7aa5a0]">
                 <Package className="w-10 h-10 mx-auto text-[#164e48] mb-2" />
-                <p className="text-sm font-semibold text-white">No Items Added to Order Yet</p>
-                <p className="text-xs mt-1">Select a product variant above to add to this customer booking.</p>
+                <p className="text-sm font-semibold text-white">
+                  No Items Added to Order Yet
+                </p>
+                <p className="text-xs mt-1">
+                  Select a product variant above to add to this customer booking.
+                </p>
               </div>
             )}
           </div>
@@ -815,7 +983,9 @@ export function NewCustomerOrderPage() {
             </div>
 
             <div>
-              <label className="block text-xs font-semibold text-[#a0c4c0] mb-1">Dispatch Branch</label>
+              <label className="block text-xs font-semibold text-[#a0c4c0] mb-1">
+                Dispatch Branch
+              </label>
               <select
                 value={branchId || activeBranchId}
                 onChange={(e) => setBranchId(e.target.value)}
@@ -831,7 +1001,9 @@ export function NewCustomerOrderPage() {
 
             <div className="grid grid-cols-2 gap-2.5">
               <div>
-                <label className="block text-xs font-semibold text-[#a0c4c0] mb-1">Warehouse</label>
+                <label className="block text-xs font-semibold text-[#a0c4c0] mb-1">
+                  Warehouse
+                </label>
                 <select
                   value={warehouseId || activeWarehouseId}
                   onChange={(e) => setWarehouseId(e.target.value)}
@@ -846,7 +1018,9 @@ export function NewCustomerOrderPage() {
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-[#a0c4c0] mb-1">Bin / Location</label>
+                <label className="block text-xs font-semibold text-[#a0c4c0] mb-1">
+                  Bin / Location
+                </label>
                 <select
                   value={locationId || activeLocationId}
                   onChange={(e) => setLocationId(e.target.value)}
@@ -874,11 +1048,15 @@ export function NewCustomerOrderPage() {
             <div className="space-y-2 text-xs">
               <div className="flex justify-between text-[#a0c4c0]">
                 <span>Gross Subtotal:</span>
-                <span className="font-mono font-semibold text-white">LKR {formatCurrency(subtotal)}</span>
+                <span className="font-mono font-semibold text-white">
+                  LKR {formatCurrency(subtotal)}
+                </span>
               </div>
               <div className="flex justify-between text-[#a0c4c0]">
                 <span>Discount Allowance:</span>
-                <span className="font-mono font-semibold text-[#38d4c5]">- LKR {formatCurrency(discountTotal)}</span>
+                <span className="font-mono font-semibold text-[#38d4c5]">
+                  - LKR {formatCurrency(discountTotal)}
+                </span>
               </div>
               <div className="flex justify-between text-[#a0c4c0]">
                 <span>Estimated Sales Tax:</span>
@@ -887,7 +1065,9 @@ export function NewCustomerOrderPage() {
 
               <div className="pt-2 border-t border-[#164e48] flex justify-between text-base font-bold text-white">
                 <span>Grand Total:</span>
-                <span className="font-mono text-emerald-400">LKR {formatCurrency(grandTotal)}</span>
+                <span className="font-mono text-emerald-400">
+                  LKR {formatCurrency(grandTotal)}
+                </span>
               </div>
             </div>
 
@@ -948,7 +1128,11 @@ export function NewCustomerOrderPage() {
                   </label>
                   <select
                     value={paymentMethod}
-                    onChange={(e) => setPaymentMethod(e.target.value as any)}
+                    onChange={(e) =>
+                      setPaymentMethod(
+                        e.target.value as 'cash' | 'card' | 'bank_transfer' | 'cheque'
+                      )
+                    }
                     className="w-full px-3 py-2 bg-[#0c2e2a] border border-[#164e48] rounded-lg text-xs text-white focus:outline-none focus:ring-1 focus:ring-[#38d4c5]"
                   >
                     <option value="cash">Cash Tender</option>
@@ -963,7 +1147,9 @@ export function NewCustomerOrderPage() {
               <div className="p-3 bg-[#0a2724] border border-[#164e48] rounded-xl text-xs space-y-1.5 font-mono">
                 <div className="flex justify-between text-[#a0c4c0]">
                   <span>Advance Received:</span>
-                  <span className="font-bold text-[#38d4c5]">LKR {formatCurrency(advancePaid)}</span>
+                  <span className="font-bold text-[#38d4c5]">
+                    LKR {formatCurrency(advancePaid)}
+                  </span>
                 </div>
                 <div className="flex justify-between text-white font-bold pt-1 border-t border-[#164e48]">
                   <span>Balance on Delivery:</span>
@@ -993,7 +1179,9 @@ export function NewCustomerOrderPage() {
                 className="w-full py-3.5 bg-[#00b4d8] hover:bg-[#0096c7] text-[#031413] rounded-xl font-bold text-sm shadow-lg shadow-[#00b4d8]/20 transition-all flex items-center justify-center gap-2 disabled:opacity-50"
               >
                 <CheckCircle2 className="w-5 h-5" />
-                {createMutation.isPending ? 'Confirming Order...' : 'Confirm Order & Reserve Stock'}
+                {createMutation.isPending
+                  ? 'Confirming Order...'
+                  : 'Confirm Order & Reserve Stock'}
               </button>
 
               <div className="text-[11px] text-[#7aa5a0] text-center">
@@ -1003,6 +1191,131 @@ export function NewCustomerOrderPage() {
           </div>
         </div>
       </div>
+
+      {/* ── MODAL: Quick Register Customer ──────────────────────────────── */}
+      {newCustomerModal && (
+        <div className="fixed inset-0 bg-black/75 backdrop-blur-md z-50 flex items-center justify-center p-4">
+          <div className="bg-[#082321] rounded-2xl shadow-2xl border border-[#164e48] max-w-md w-full overflow-hidden text-white">
+            <div className="flex items-center justify-between px-6 py-4 border-b border-[#164e48] bg-[#0c2e2a]">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 bg-[#0a2f2b] border border-[#164e48] rounded-xl text-[#38d4c5]">
+                  <UserPlus size={18} />
+                </div>
+                <h3 className="text-base font-bold text-white">
+                  Quick Register Customer
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setNewCustomerModal(false)}
+                className="text-[#7aa5a0] hover:text-white p-1"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-3.5">
+              <div>
+                <label className="block text-xs font-semibold text-[#a0c4c0] mb-1">
+                  Full Name *
+                </label>
+                <input
+                  type="text"
+                  value={ncName}
+                  onChange={(e) => setNcName(e.target.value)}
+                  placeholder="Customer full name..."
+                  className="w-full px-3 py-2 bg-[#031413] border border-[#164e48] rounded-xl text-sm text-white"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-[#a0c4c0] mb-1">
+                    Phone Number *
+                  </label>
+                  <input
+                    type="text"
+                    value={ncPhone}
+                    onChange={(e) => setNcPhone(e.target.value)}
+                    placeholder="+94 77..."
+                    className="w-full px-3 py-2 bg-[#031413] border border-[#164e48] rounded-xl text-xs text-white font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#a0c4c0] mb-1">
+                    Email
+                  </label>
+                  <input
+                    type="text"
+                    value={ncEmail}
+                    onChange={(e) => setNcEmail(e.target.value)}
+                    placeholder="customer@email.com"
+                    className="w-full px-3 py-2 bg-[#031413] border border-[#164e48] rounded-xl text-xs text-white"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-[#a0c4c0] mb-1">
+                  Delivery Address
+                </label>
+                <input
+                  type="text"
+                  value={ncAddress}
+                  onChange={(e) => setNcAddress(e.target.value)}
+                  placeholder="Street, City..."
+                  className="w-full px-3 py-2 bg-[#031413] border border-[#164e48] rounded-xl text-xs text-white"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-[#a0c4c0] mb-1">
+                    Credit Limit (LKR)
+                  </label>
+                  <input
+                    type="number"
+                    value={ncCreditLimit}
+                    onChange={(e) => setNcCreditLimit(Number(e.target.value) || 0)}
+                    className="w-full px-3 py-2 bg-[#031413] border border-[#164e48] rounded-xl text-xs text-white font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#a0c4c0] mb-1">
+                    Pricing Tier
+                  </label>
+                  <select
+                    value={ncTier}
+                    onChange={(e) => setNcTier(e.target.value as PricingTier)}
+                    className="w-full px-3 py-2 bg-[#031413] border border-[#164e48] rounded-xl text-xs text-white"
+                  >
+                    <option value="retail">Retail</option>
+                    <option value="wholesale">Wholesale</option>
+                    <option value="special">Special</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 px-6 py-4 border-t border-[#164e48] bg-[#0c2e2a]">
+              <button
+                type="button"
+                onClick={() => setNewCustomerModal(false)}
+                className="px-4 py-2 border border-[#164e48] rounded-xl text-xs text-[#a0c4c0]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleQuickRegisterCustomer}
+                className="px-4 py-2 bg-[#10b981] hover:bg-[#059669] text-[#021110] rounded-xl text-xs font-bold"
+              >
+                Save & Select Customer
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

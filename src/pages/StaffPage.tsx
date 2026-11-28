@@ -1,4 +1,5 @@
-import React, { useState } from 'react'
+import React, { useState, useMemo, useEffect } from 'react'
+import { useNavigate, useParams } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   Search,
@@ -6,8 +7,35 @@ import {
   X,
   FileText,
   User,
+  Users,
   CreditCard,
   AlertTriangle,
+  Plus,
+  RefreshCw,
+  Download,
+  Printer,
+  ShieldCheck,
+  Building,
+  Mail,
+  Phone,
+  Calendar,
+  CheckCircle2,
+  XCircle,
+  Eye,
+  SlidersHorizontal,
+  LayoutGrid,
+  List,
+  BadgeCheck,
+  Award,
+  Truck,
+  Key,
+  FolderTree,
+  BookOpen,
+  Wallet,
+  Landmark,
+  Scale,
+  Receipt,
+  UserCheck,
 } from 'lucide-react'
 import { listStaff, createStaff, updateStaff, toggleStaffStatus } from '../services/staffService'
 import { listLookup } from '../services/masterData'
@@ -66,9 +94,11 @@ const defaultStaffFormData: StaffFormData = {
 }
 
 const DEFAULT_BRANCH_OPTIONS = [
+  'Colombo Main Branch',
   'EASY BABY - STORE',
   'EASY BABY - BUTTALA',
   'EASY BABY - MOUNT LAVINIA',
+  'Kandy Central Branch',
 ]
 
 const DEPARTMENT_OPTIONS = [
@@ -87,6 +117,8 @@ const ROLE_OPTIONS = [
   'Sales Manager',
   'Cashier',
   'Sales Rep',
+  'Store Keeper',
+  'Accountant',
   'Other',
 ]
 
@@ -98,21 +130,30 @@ const SALARY_TYPE_OPTIONS = [
 ]
 
 export const StaffPage: React.FC = () => {
+  const navigate = useNavigate()
+  const params = useParams()
   const queryClient = useQueryClient()
 
   // Filters & State
   const [searchTerm, setSearchTerm] = useState('')
   const [appliedSearch, setAppliedSearch] = useState('')
   const [statusFilter, setStatusFilter] = useState<'active' | 'all' | 'inactive'>('active')
+  const [departmentFilter, setDepartmentFilter] = useState<string>('all')
+  const [roleFilter, setRoleFilter] = useState<string>('all')
+  const [viewMode, setViewMode] = useState<'table' | 'grid'>('table')
   const [page, setPage] = useState(1)
   const pageSize = 15
 
   // Modal State
   const [showModal, setShowModal] = useState(false)
-  const [activeTab, setActiveTab] = useState<'general' | 'more_info'>('general')
+  const [activeTab, setActiveTab] = useState<'general' | 'compensation' | 'branches'>('general')
   const [formData, setFormData] = useState<StaffFormData>(defaultStaffFormData)
   const [isEditing, setIsEditing] = useState(false)
   const [modalError, setModalError] = useState<string | null>(null)
+
+  // Details Modal
+  const [detailsModalStaff, setDetailsModalStaff] = useState<StaffProfile | null>(null)
+  const [statusConfirmStaff, setStatusConfirmStaff] = useState<StaffProfile | null>(null)
 
   // Notification Toast
   const [toast, setToast] = useState<{ message: string; isError?: boolean } | null>(null)
@@ -121,7 +162,7 @@ export const StaffPage: React.FC = () => {
     setTimeout(() => setToast(null), 3500)
   }
 
-  // Load Branches from DB Lookup if available
+  // Load Branches Lookup
   const { data: dbBranches = [] } = useQuery({
     queryKey: ['lookup', 'branches'],
     queryFn: () => listLookup('branches', 'name'),
@@ -139,13 +180,55 @@ export const StaffPage: React.FC = () => {
         status: statusFilter,
         search: appliedSearch || undefined,
       }),
+    staleTime: 0,
+    refetchOnMount: 'always',
   })
 
   const staffList = staffQuery.data ?? []
-  const filteredStaff = staffList
+
+  // Check URL param to open details drawer automatically
+  useEffect(() => {
+    const staffIdParam = params.id
+    if (staffIdParam && staffList.length > 0 && !detailsModalStaff) {
+      const match = staffList.find(
+        (s) => s.id === staffIdParam || s.staff_code === staffIdParam
+      )
+      if (match) {
+        setDetailsModalStaff(match)
+      }
+    }
+  }, [params.id, staffList])
+
+  // Filtered staff based on departmental and role selectors
+  const filteredStaff = useMemo(() => {
+    return staffList.filter((s) => {
+      const matchDept = departmentFilter === 'all' || s.department_name === departmentFilter
+      const matchRole = roleFilter === 'all' || s.role_level === roleFilter || s.designation === roleFilter
+      return matchDept && matchRole
+    })
+  }, [staffList, departmentFilter, roleFilter])
 
   const totalPages = Math.max(1, Math.ceil(filteredStaff.length / pageSize))
   const paginatedStaff = filteredStaff.slice((page - 1) * pageSize, page * pageSize)
+
+  // KPI Calculations
+  const kpis = useMemo(() => {
+    const total = staffList.length
+    const active = staffList.filter((s) => s.is_active).length
+    const cashiers = staffList.filter((s) => s.role_level === 'Cashier' || s.department_name === 'Cashier Counter').length
+    const management = staffList.filter((s) => s.role_level === 'LEVEL 1' || s.role_level === 'Sales Manager' || s.department_name === 'Management').length
+    const salesReps = staffList.filter((s) => s.role_level === 'Sales Rep' || s.sales_in).length
+    const multiBranch = staffList.filter((s) => Array.isArray(s.branches) && s.branches.length > 1).length
+
+    return {
+      total,
+      active,
+      cashiers,
+      management,
+      salesReps,
+      multiBranch,
+    }
+  }, [staffList])
 
   // Auto-generate code
   const getNextStaffCode = () => {
@@ -186,7 +269,7 @@ export const StaffPage: React.FC = () => {
       is_active: staff.is_active,
       sales_in: staff.sales_in ?? true,
       sales_target: staff.sales_target ?? false,
-      branches: Array.isArray(staff.branches) && staff.branches.length > 0 ? staff.branches : ['EASY BABY - STORE'],
+      branches: Array.isArray(staff.branches) && staff.branches.length > 0 ? staff.branches : ['Colombo Main Branch'],
       joined_date: staff.joined_date || '',
       department_name: staff.department_name || 'Sales',
       role_level: staff.role_level || 'LEVEL 1',
@@ -267,6 +350,8 @@ export const StaffPage: React.FC = () => {
       queryClient.invalidateQueries({ queryKey: ['staff-profiles-list'] })
       queryClient.invalidateQueries({ queryKey: ['staff-profiles'] })
       queryClient.invalidateQueries({ queryKey: ['staff-list'] })
+      queryClient.invalidateQueries({ queryKey: ['staff-privilege-users'] })
+      queryClient.invalidateQueries({ queryKey: ['audit-trail'] })
       notify(isEditing ? 'Staff details updated successfully' : 'Staff registered successfully')
       setShowModal(false)
     },
@@ -284,6 +369,9 @@ export const StaffPage: React.FC = () => {
       queryClient.invalidateQueries({ queryKey: ['staff-profiles-list'] })
       queryClient.invalidateQueries({ queryKey: ['staff-profiles'] })
       queryClient.invalidateQueries({ queryKey: ['staff-list'] })
+      queryClient.invalidateQueries({ queryKey: ['staff-privilege-users'] })
+      queryClient.invalidateQueries({ queryKey: ['audit-trail'] })
+      setStatusConfirmStaff(null)
       notify('Staff status updated successfully')
     },
     onError: (err) => {
@@ -301,90 +389,316 @@ export const StaffPage: React.FC = () => {
     })
   }
 
+  // Export CSV
+  const handleExportCSV = () => {
+    if (!filteredStaff.length) {
+      notify('No staff records to export', true)
+      return
+    }
+
+    const headers = [
+      'Staff Code',
+      'Full Name',
+      'NIC',
+      'Mobile Number',
+      'Email',
+      'Department',
+      'Role / Designation',
+      'Branches',
+      'Joined Date',
+      'Salary Type',
+      'Commission Rate %',
+      'Status',
+    ]
+
+    const csvRows = [headers.join(',')]
+    filteredStaff.forEach((s) => {
+      const row = [
+        `"${s.staff_code}"`,
+        `"${s.first_name} ${s.last_name || ''}"`,
+        `"${s.nic || ''}"`,
+        `"${s.mobile_number}"`,
+        `"${s.email || ''}"`,
+        `"${s.department_name || ''}"`,
+        `"${s.role_level || s.designation || ''}"`,
+        `"${(Array.isArray(s.branches) ? s.branches.join('; ') : s.branch_name || '').replace(/"/g, '""')}"`,
+        `"${s.joined_date || ''}"`,
+        `"${s.salary_type || ''}"`,
+        Number(s.commission_rate || 0).toFixed(2),
+        `"${s.is_active ? 'ACTIVE' : 'INACTIVE'}"`,
+      ]
+      csvRows.push(row.join(','))
+    })
+
+    const blob = new Blob([csvRows.join('\n')], { type: 'text/csv;charset=utf-8;' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.setAttribute('download', `staff_directory_${new Date().toISOString().split('T')[0]}.csv`)
+    document.body.appendChild(link)
+    link.click()
+    document.body.removeChild(link)
+    notify('Staff directory exported to CSV successfully.')
+  }
+
+  const handlePrint = () => {
+    window.print()
+  }
+
   return (
-    <div
-      style={{
-        background: 'radial-gradient(circle at 50% 20%, #0e3b37 0%, #082321 55%, #031413 100%)',
-        minHeight: 'calc(100vh - 80px)',
-        color: '#e2e8f0',
-        padding: '20px 24px',
-        borderRadius: '8px',
-        boxShadow: 'inset 0 0 40px rgba(0,0,0,0.5)',
-        fontFamily: 'Inter, system-ui, sans-serif',
-      }}
-    >
-      {/* ── Top Header ──────────────────────────────────────────────────────── */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '20px' }}>
-        <div>
-          <h2 style={{ margin: 0, fontSize: '20px', fontWeight: 800, color: '#ffffff', letterSpacing: '-0.01em' }}>
-            Staff Details
-          </h2>
-          <div style={{ marginTop: '12px' }}>
-            <button
-              type="button"
-              onClick={handleOpenAdd}
-              style={{
-                backgroundColor: '#00b4d8',
-                color: '#ffffff',
-                border: 'none',
-                borderRadius: '4px',
-                padding: '8px 22px',
-                fontWeight: 800,
-                fontSize: '12px',
-                letterSpacing: '0.05em',
-                cursor: 'pointer',
-                boxShadow: '0 2px 8px rgba(0, 180, 216, 0.4)',
-                transition: 'all 0.15s ease',
-              }}
-              onMouseEnter={(e) => (e.currentTarget.style.backgroundColor = '#0096c7')}
-              onMouseLeave={(e) => (e.currentTarget.style.backgroundColor = '#00b4d8')}
-            >
-              ADD STAFF
-            </button>
+    <div className="min-h-screen text-[#e2f1ef] p-6 space-y-6">
+      {/* Toast Notification */}
+      {toast && (
+        <div
+          className={`fixed bottom-6 right-6 z-50 flex items-center gap-2 px-5 py-3 rounded-xl shadow-2xl backdrop-blur-md animate-fade-in text-sm font-medium border ${
+            toast.isError
+              ? 'bg-rose-950/90 border-rose-500/50 text-rose-300'
+              : 'bg-[#082321] border-[#38d4c5]/40 text-[#38d4c5]'
+          }`}
+        >
+          {toast.isError ? (
+            <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0" />
+          ) : (
+            <CheckCircle2 className="w-5 h-5 text-[#38d4c5] shrink-0" />
+          )}
+          <span>{toast.message}</span>
+        </div>
+      )}
+
+      {/* Top 10-Module Governance & Administration Navigation Hub */}
+      <div className="bg-[#082321]/80 border border-[#164e48] rounded-2xl p-3 backdrop-blur-md shadow-xl flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-1.5 text-xs font-medium">
+          <button
+            onClick={() => navigate('/admin/staff')}
+            className="px-3 py-1.5 rounded-lg bg-[#164e48] text-[#38d4c5] font-semibold border border-[#38d4c5]/40 shadow-sm flex items-center gap-1.5"
+          >
+            <UserCheck className="w-3.5 h-3.5" />
+            Staff Details & Directory
+          </button>
+
+          <button
+            onClick={() => navigate('/admin/security')}
+            className="px-3 py-1.5 rounded-lg text-[#9cbab6] hover:bg-[#0c2f2c] hover:text-[#e2f1ef] transition-all flex items-center gap-1.5"
+          >
+            <ShieldCheck className="w-3.5 h-3.5" />
+            User Privilege Matrix
+          </button>
+
+          <button
+            onClick={() => navigate('/admin/audit-trail')}
+            className="px-3 py-1.5 rounded-lg text-[#9cbab6] hover:bg-[#0c2f2c] hover:text-[#e2f1ef] transition-all flex items-center gap-1.5"
+          >
+            <FileText className="w-3.5 h-3.5" />
+            Security Audit Trail
+          </button>
+
+          <button
+            onClick={() => navigate('/admin/counters')}
+            className="px-3 py-1.5 rounded-lg text-[#9cbab6] hover:bg-[#0c2f2c] hover:text-[#e2f1ef] transition-all flex items-center gap-1.5"
+          >
+            <Building className="w-3.5 h-3.5" />
+            Branch & Shift Admin
+          </button>
+
+          <button
+            onClick={() => navigate('/chart-of-accounts')}
+            className="px-3 py-1.5 rounded-lg text-[#9cbab6] hover:bg-[#0c2f2c] hover:text-[#e2f1ef] transition-all flex items-center gap-1.5"
+          >
+            <FolderTree className="w-3.5 h-3.5" />
+            Chart of Accounts
+          </button>
+
+          <button
+            onClick={() => navigate('/finance/general-ledger')}
+            className="px-3 py-1.5 rounded-lg text-[#9cbab6] hover:bg-[#0c2f2c] hover:text-[#e2f1ef] transition-all flex items-center gap-1.5"
+          >
+            <BookOpen className="w-3.5 h-3.5" />
+            General Ledger
+          </button>
+
+          <button
+            onClick={() => navigate('/finance/journals')}
+            className="px-3 py-1.5 rounded-lg text-[#9cbab6] hover:bg-[#0c2f2c] hover:text-[#e2f1ef] transition-all flex items-center gap-1.5"
+          >
+            <FileText className="w-3.5 h-3.5" />
+            Journal Entries
+          </button>
+
+          <button
+            onClick={() => navigate('/finance/cash-book')}
+            className="px-3 py-1.5 rounded-lg text-[#9cbab6] hover:bg-[#0c2f2c] hover:text-[#e2f1ef] transition-all flex items-center gap-1.5"
+          >
+            <Wallet className="w-3.5 h-3.5" />
+            Cash Book (GL 1010)
+          </button>
+
+          <button
+            onClick={() => navigate('/finance/bank-book')}
+            className="px-3 py-1.5 rounded-lg text-[#9cbab6] hover:bg-[#0c2f2c] hover:text-[#e2f1ef] transition-all flex items-center gap-1.5"
+          >
+            <Landmark className="w-3.5 h-3.5" />
+            Bank Book (GL 1020)
+          </button>
+
+          <button
+            onClick={() => navigate('/finance/bank-reconciliation')}
+            className="px-3 py-1.5 rounded-lg text-[#9cbab6] hover:bg-[#0c2f2c] hover:text-[#e2f1ef] transition-all flex items-center gap-1.5"
+          >
+            <Scale className="w-3.5 h-3.5" />
+            Bank Reconciliation
+          </button>
+        </div>
+
+        <div className="flex items-center gap-3 text-xs border-l border-[#164e48] pl-3">
+          <div className="flex items-center gap-1.5">
+            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
+            <span className="text-emerald-300 font-semibold">{kpis.active} Active Personnel</span>
+          </div>
+        </div>
+      </div>
+
+      {/* Header Banner */}
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-gradient-to-r from-[#082321] via-[#0a2f2b] to-[#041a18] border border-[#164e48] rounded-2xl p-6 shadow-2xl relative overflow-hidden">
+        <div className="absolute top-0 right-0 w-96 h-96 bg-[#38d4c5]/5 rounded-full blur-3xl pointer-events-none -mr-20 -mt-20"></div>
+
+        <div className="relative z-10 flex items-center gap-4">
+          <div className="w-14 h-14 rounded-2xl bg-[#0c2f2c] border border-[#38d4c5]/30 flex items-center justify-center text-[#38d4c5] shadow-lg shadow-[#38d4c5]/10 shrink-0">
+            <Users className="w-7 h-7" />
+          </div>
+          <div>
+            <div className="flex items-center gap-2.5">
+              <h1 className="text-2xl font-bold tracking-tight text-[#e2f1ef]">
+                Staff Details & Personnel Directory
+              </h1>
+              <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[#164e48] text-[#38d4c5] border border-[#38d4c5]/30">
+                HR & Operations
+              </span>
+            </div>
+            <p className="text-sm text-[#9cbab6] mt-1 max-w-xl">
+              Employee profiles, branch authorizations, compensation structures, sales parameters, and security clearance tracking.
+            </p>
           </div>
         </div>
 
-        {/* Filter Dropdown + Search Box on Right */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-          {/* Status Dropdown */}
-          <select
-            value={statusFilter}
-            onChange={(e) => {
-              setStatusFilter(e.target.value as 'active' | 'all' | 'inactive')
-              setPage(1)
-            }}
-            style={{
-              backgroundColor: '#0c2e2a',
-              border: '1px solid #164e48',
-              borderRadius: '4px',
-              color: '#ffffff',
-              padding: '8px 14px',
-              fontSize: '13px',
-              outline: 'none',
-              cursor: 'pointer',
-              boxShadow: '0 2px 6px rgba(0,0,0,0.2)',
-            }}
+        <div className="relative z-10 flex flex-wrap items-center gap-2.5">
+          <button
+            onClick={() => staffQuery.refetch()}
+            disabled={staffQuery.isRefetching}
+            className="px-3.5 py-2 rounded-xl bg-[#082321] hover:bg-[#0c2f2c] text-[#9cbab6] hover:text-[#38d4c5] border border-[#164e48] transition-all flex items-center gap-2 text-sm font-medium shadow-sm"
+            title="Refresh Directory"
           >
-            <option value="active" style={{ backgroundColor: '#041c19', color: '#ffffff' }}>Active</option>
-            <option value="all" style={{ backgroundColor: '#041c19', color: '#ffffff' }}>All</option>
-            <option value="inactive" style={{ backgroundColor: '#041c19', color: '#ffffff' }}>Inactive</option>
-          </select>
+            <RefreshCw className={`w-4 h-4 ${staffQuery.isRefetching ? 'animate-spin text-[#38d4c5]' : ''}`} />
+            <span>Refresh</span>
+          </button>
 
-          {/* Search Box */}
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              backgroundColor: '#0c2e2a',
-              border: '1px solid #164e48',
-              borderRadius: '4px',
-              overflow: 'hidden',
-              boxShadow: '0 2px 6px rgba(0,0,0,0.2)',
-            }}
+          <button
+            onClick={handleExportCSV}
+            className="px-3.5 py-2 rounded-xl bg-[#082321] hover:bg-[#0c2f2c] text-[#e2f1ef] border border-[#164e48] hover:border-[#38d4c5]/40 transition-all flex items-center gap-2 text-sm font-medium shadow-sm"
           >
+            <Download className="w-4 h-4 text-[#38d4c5]" />
+            <span>Export CSV</span>
+          </button>
+
+          <button
+            onClick={handlePrint}
+            className="px-3.5 py-2 rounded-xl bg-[#082321] hover:bg-[#0c2f2c] text-[#e2f1ef] border border-[#164e48] hover:border-[#38d4c5]/40 transition-all flex items-center gap-2 text-sm font-medium shadow-sm"
+          >
+            <Printer className="w-4 h-4 text-[#38d4c5]" />
+            <span>Print Directory</span>
+          </button>
+
+          <button
+            onClick={handleOpenAdd}
+            className="px-4 py-2 rounded-xl bg-gradient-to-r from-teal-600 to-emerald-600 hover:from-teal-500 hover:to-emerald-500 text-white font-semibold shadow-lg shadow-teal-900/40 hover:shadow-teal-800/60 transition-all flex items-center gap-2 text-sm"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Register Staff</span>
+          </button>
+        </div>
+      </div>
+
+      {/* 5 Executive KPI Metric Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+        {/* 1. Active Headcount */}
+        <div className="bg-[#082321]/90 border border-[#164e48] rounded-2xl p-4 shadow-xl relative overflow-hidden backdrop-blur-md">
+          <div className="flex items-center justify-between text-xs text-[#9cbab6] font-semibold uppercase tracking-wider">
+            <span>Staff Headcount</span>
+            <Users className="w-4 h-4 text-emerald-400" />
+          </div>
+          <div className="mt-3">
+            <p className="text-xs text-[#9cbab6]">Active workforce</p>
+            <p className="text-xl font-bold font-mono text-emerald-400 mt-0.5">
+              {kpis.active} <span className="text-xs font-normal text-[#9cbab6]">/ {kpis.total} Total</span>
+            </p>
+          </div>
+        </div>
+
+        {/* 2. Cashiers & Retail */}
+        <div className="bg-[#082321]/90 border border-[#164e48] rounded-2xl p-4 shadow-xl relative overflow-hidden backdrop-blur-md">
+          <div className="flex items-center justify-between text-xs text-sky-400 font-semibold uppercase tracking-wider">
+            <span>POS Cashiers</span>
+            <CreditCard className="w-4 h-4 text-sky-400" />
+          </div>
+          <div className="mt-3">
+            <p className="text-xs text-[#9cbab6]">Counter till operators</p>
+            <p className="text-xl font-bold font-mono text-sky-400 mt-0.5">
+              {kpis.cashiers} <span className="text-xs font-normal text-[#9cbab6]">Cashiers</span>
+            </p>
+          </div>
+        </div>
+
+        {/* 3. Management & Admin */}
+        <div className="bg-[#082321]/90 border border-[#164e48] rounded-2xl p-4 shadow-xl relative overflow-hidden backdrop-blur-md">
+          <div className="flex items-center justify-between text-xs text-amber-400 font-semibold uppercase tracking-wider">
+            <span>Management</span>
+            <BadgeCheck className="w-4 h-4 text-amber-400" />
+          </div>
+          <div className="mt-3">
+            <p className="text-xs text-[#9cbab6]">Supervisors & Leads</p>
+            <p className="text-xl font-bold font-mono text-amber-400 mt-0.5">
+              {kpis.management} <span className="text-xs font-normal text-[#9cbab6]">Officers</span>
+            </p>
+          </div>
+        </div>
+
+        {/* 4. Sales Reps */}
+        <div className="bg-[#082321]/90 border border-[#164e48] rounded-2xl p-4 shadow-xl relative overflow-hidden backdrop-blur-md">
+          <div className="flex items-center justify-between text-xs text-indigo-400 font-semibold uppercase tracking-wider">
+            <span>Sales Force</span>
+            <Award className="w-4 h-4 text-indigo-400" />
+          </div>
+          <div className="mt-3">
+            <p className="text-xs text-[#9cbab6]">Commission enabled</p>
+            <p className="text-xl font-bold font-mono text-indigo-300 mt-0.5">
+              {kpis.salesReps} <span className="text-xs font-normal text-[#9cbab6]">Reps</span>
+            </p>
+          </div>
+        </div>
+
+        {/* 5. Multi-Branch Authorized */}
+        <div className="bg-gradient-to-br from-[#0a2f2b] to-[#041a18] border border-[#38d4c5]/40 rounded-2xl p-4 shadow-2xl relative overflow-hidden backdrop-blur-md">
+          <div className="flex items-center justify-between text-xs text-[#38d4c5] font-semibold uppercase tracking-wider">
+            <span>Cross-Branch Staff</span>
+            <Building className="w-4 h-4 text-[#38d4c5]" />
+          </div>
+          <div className="mt-3">
+            <p className="text-xs text-[#9cbab6]">Multi-store clearance</p>
+            <p className="text-xl font-bold font-mono text-[#38d4c5] mt-0.5">
+              {kpis.multiBranch} <span className="text-xs font-normal text-[#9cbab6]">Authorized</span>
+            </p>
+          </div>
+        </div>
+      </div>
+
+      {/* Control Filter Toolbar */}
+      <div className="bg-[#082321]/90 border border-[#164e48] rounded-2xl p-4 shadow-xl space-y-4 backdrop-blur-md">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          {/* Search */}
+          <div className="relative flex-1 max-w-md">
+            <Search className="w-4 h-4 text-[#9cbab6] absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
-              placeholder="Search Staff"
+              placeholder="Search staff name, code (e.g. 001), mobile, or NIC..."
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
               onKeyDown={(e) => {
@@ -393,996 +707,1195 @@ export const StaffPage: React.FC = () => {
                   setPage(1)
                 }
               }}
-              style={{
-                backgroundColor: 'transparent',
-                border: 'none',
-                color: '#ffffff',
-                padding: '8px 14px',
-                fontSize: '13px',
-                width: '220px',
-                outline: 'none',
-              }}
+              className="w-full pl-9 pr-4 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-[#e2f1ef] placeholder-[#9cbab6]/50 focus:ring-2 focus:ring-[#38d4c5] focus:outline-none"
             />
-            <button
-              type="button"
-              onClick={() => {
-                setAppliedSearch(searchTerm)
+          </div>
+
+          {/* Quick Filters */}
+          <div className="flex flex-wrap items-center gap-3">
+            {/* Department Filter */}
+            <select
+              value={departmentFilter}
+              onChange={(e) => {
+                setDepartmentFilter(e.target.value)
                 setPage(1)
               }}
-              style={{
-                backgroundColor: '#13443e',
-                border: 'none',
-                color: '#94a3b8',
-                padding: '8px 12px',
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-              }}
+              className="px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-xs text-[#e2f1ef] font-semibold focus:ring-2 focus:ring-[#38d4c5] focus:outline-none"
             >
-              <Search size={16} />
-            </button>
+              <option value="all" className="bg-[#082321]">All Departments</option>
+              {DEPARTMENT_OPTIONS.map((d) => (
+                <option key={d} value={d} className="bg-[#082321]">{d}</option>
+              ))}
+            </select>
+
+            {/* Role Filter */}
+            <select
+              value={roleFilter}
+              onChange={(e) => {
+                setRoleFilter(e.target.value)
+                setPage(1)
+              }}
+              className="px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-xs text-[#e2f1ef] font-semibold focus:ring-2 focus:ring-[#38d4c5] focus:outline-none"
+            >
+              <option value="all" className="bg-[#082321]">All Roles</option>
+              {ROLE_OPTIONS.map((r) => (
+                <option key={r} value={r} className="bg-[#082321]">{r}</option>
+              ))}
+            </select>
+
+            {/* Status Filter */}
+            <select
+              value={statusFilter}
+              onChange={(e) => {
+                setStatusFilter(e.target.value as any)
+                setPage(1)
+              }}
+              className="px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-xs text-[#e2f1ef] font-semibold focus:ring-2 focus:ring-[#38d4c5] focus:outline-none"
+            >
+              <option value="active" className="bg-[#082321]">Active Only</option>
+              <option value="all" className="bg-[#082321]">All Statuses</option>
+              <option value="inactive" className="bg-[#082321]">Inactive Only</option>
+            </select>
+
+            {/* View Mode Toggle */}
+            <div className="flex items-center bg-[#061e1c] border border-[#164e48] rounded-xl p-1">
+              <button
+                onClick={() => setViewMode('table')}
+                className={`p-1.5 rounded-lg transition-colors ${
+                  viewMode === 'table' ? 'bg-[#164e48] text-[#38d4c5]' : 'text-[#9cbab6] hover:text-white'
+                }`}
+                title="Table View"
+              >
+                <List className="w-4 h-4" />
+              </button>
+              <button
+                onClick={() => setViewMode('grid')}
+                className={`p-1.5 rounded-lg transition-colors ${
+                  viewMode === 'grid' ? 'bg-[#164e48] text-[#38d4c5]' : 'text-[#9cbab6] hover:text-white'
+                }`}
+                title="Profile Cards Grid"
+              >
+                <LayoutGrid className="w-4 h-4" />
+              </button>
+            </div>
           </div>
         </div>
       </div>
 
-      {/* ── Toast Banner ────────────────────────────────────────────────────── */}
-      {toast && (
-        <div
-          style={{
-            backgroundColor: toast.isError ? '#7f1d1d' : '#064e3b',
-            border: `1px solid ${toast.isError ? '#ef4444' : '#10b981'}`,
-            color: '#ffffff',
-            padding: '10px 16px',
-            borderRadius: '6px',
-            marginBottom: '16px',
-            fontSize: '13px',
-            fontWeight: 600,
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-          }}
-        >
-          <span>{toast.message}</span>
-          <button
-            type="button"
-            onClick={() => setToast(null)}
-            style={{ background: 'transparent', border: 'none', color: '#ffffff', cursor: 'pointer' }}
-          >
-            <X size={16} />
-          </button>
+      {/* Main Staff Content View */}
+      {viewMode === 'table' ? (
+        /* Table View */
+        <div className="bg-[#082321]/90 border border-[#164e48] rounded-2xl shadow-xl overflow-hidden backdrop-blur-md">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-sm border-collapse">
+              <thead>
+                <tr className="border-b border-[#164e48] text-xs font-semibold uppercase text-[#9cbab6] tracking-wider bg-[#0a2f2b]/80">
+                  <th className="py-3.5 px-4 w-20">Code</th>
+                  <th className="py-3.5 px-4">Staff Member</th>
+                  <th className="py-3.5 px-4">Mobile & Contact</th>
+                  <th className="py-3.5 px-4">Department & Role</th>
+                  <th className="py-3.5 px-4">Assigned Branches</th>
+                  <th className="py-3.5 px-4 text-center">Status</th>
+                  <th className="py-3.5 px-4 text-center">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#164e48]/60">
+                {staffQuery.isLoading ? (
+                  <tr>
+                    <td colSpan={7} className="py-16 text-center text-[#9cbab6]">
+                      <RefreshCw className="w-6 h-6 animate-spin mx-auto text-[#38d4c5] mb-2" />
+                      <span>Loading staff directory...</span>
+                    </td>
+                  </tr>
+                ) : paginatedStaff.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="py-16 text-center text-[#9cbab6]">
+                      <Users className="w-10 h-10 mx-auto text-[#164e48] mb-2" />
+                      <p className="text-base font-semibold text-white">No Staff Members Found</p>
+                      <p className="text-xs text-[#9cbab6] mt-1">Try adjusting your search query or department filters.</p>
+                    </td>
+                  </tr>
+                ) : (
+                  paginatedStaff.map((staff) => (
+                    <tr
+                      key={staff.id}
+                      onClick={() => setDetailsModalStaff(staff)}
+                      className="hover:bg-[#0c2f2c]/50 transition-colors cursor-pointer"
+                    >
+                      {/* Code */}
+                      <td className="py-3.5 px-4 font-mono font-bold text-[#38d4c5] whitespace-nowrap">
+                        {staff.staff_code}
+                      </td>
+
+                      {/* Name & NIC */}
+                      <td className="py-3.5 px-4 whitespace-nowrap">
+                        <div className="flex items-center gap-3">
+                          <div className="w-9 h-9 rounded-xl bg-[#0c2f2c] border border-[#164e48] text-[#38d4c5] font-bold text-xs flex items-center justify-center shrink-0">
+                            {staff.first_name.charAt(0)}{staff.last_name ? staff.last_name.charAt(0) : ''}
+                          </div>
+                          <div>
+                            <div className="font-bold text-white text-sm">
+                              {staff.first_name} {staff.last_name || ''}
+                            </div>
+                            <div className="text-xs text-[#9cbab6]">
+                              {staff.nic ? `NIC: ${staff.nic}` : (staff.area || 'Colombo')}
+                            </div>
+                          </div>
+                        </div>
+                      </td>
+
+                      {/* Contact */}
+                      <td className="py-3.5 px-4 whitespace-nowrap">
+                        <div className="text-xs text-[#e2f1ef] font-mono flex items-center gap-1.5">
+                          <Phone className="w-3 h-3 text-[#38d4c5]" />
+                          <span>{staff.mobile_number}</span>
+                        </div>
+                        {staff.email && (
+                          <div className="text-[11px] text-[#9cbab6] truncate max-w-[180px]">
+                            {staff.email}
+                          </div>
+                        )}
+                      </td>
+
+                      {/* Department & Role */}
+                      <td className="py-3.5 px-4 whitespace-nowrap">
+                        <span className="text-xs font-semibold text-[#e2f1ef] block">
+                          {staff.role_level || staff.designation || 'LEVEL 1'}
+                        </span>
+                        <span className="text-[11px] text-[#9cbab6]">
+                          {staff.department_name || 'Sales Department'}
+                        </span>
+                      </td>
+
+                      {/* Branches */}
+                      <td className="py-3.5 px-4 max-w-xs">
+                        <div className="flex flex-wrap gap-1">
+                          {Array.isArray(staff.branches) && staff.branches.length > 0 ? (
+                            staff.branches.slice(0, 2).map((b, i) => (
+                              <span key={i} className="text-[10px] bg-[#0c2f2c] text-[#38d4c5] px-2 py-0.5 rounded border border-[#164e48] truncate max-w-[120px]">
+                                {b}
+                              </span>
+                            ))
+                          ) : (
+                            <span className="text-[10px] bg-[#0c2f2c] text-[#38d4c5] px-2 py-0.5 rounded border border-[#164e48]">
+                              {staff.branch_name || 'Colombo Main Branch'}
+                            </span>
+                          )}
+                          {Array.isArray(staff.branches) && staff.branches.length > 2 && (
+                            <span className="text-[10px] text-[#9cbab6]">+{staff.branches.length - 2} more</span>
+                          )}
+                        </div>
+                      </td>
+
+                      {/* Status */}
+                      <td className="py-3.5 px-4 text-center whitespace-nowrap">
+                        <span className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full border ${
+                          staff.is_active
+                            ? 'bg-emerald-950/80 text-emerald-300 border-emerald-500/40'
+                            : 'bg-rose-950/80 text-rose-300 border-rose-500/40'
+                        }`}>
+                          {staff.is_active ? 'ACTIVE' : 'INACTIVE'}
+                        </span>
+                      </td>
+
+                      {/* Actions */}
+                      <td className="py-3.5 px-4 text-center whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+                        <div className="flex items-center justify-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setDetailsModalStaff(staff)}
+                            title="View Full Staff Dossier"
+                            className="px-2.5 py-1 rounded-lg bg-[#061e1c] hover:bg-[#164e48] text-[#38d4c5] border border-[#164e48] text-xs font-semibold inline-flex items-center gap-1"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                            <span>Details</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => handleOpenEdit(staff)}
+                            title="Edit Staff Member"
+                            className="p-1.5 rounded-lg bg-[#061e1c] hover:bg-[#164e48] text-[#9cbab6] hover:text-[#e2f1ef] border border-[#164e48]"
+                          >
+                            <Edit2 className="w-3.5 h-3.5" />
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => setStatusConfirmStaff(staff)}
+                            title={staff.is_active ? 'Deactivate Staff' : 'Activate Staff'}
+                            className={`p-1.5 rounded-lg border transition-colors ${
+                              staff.is_active
+                                ? 'bg-rose-950/40 hover:bg-rose-900/60 text-rose-400 border-rose-800/40'
+                                : 'bg-emerald-950/40 hover:bg-emerald-900/60 text-emerald-400 border-emerald-800/40'
+                            }`}
+                          >
+                            {staff.is_active ? <X className="w-3.5 h-3.5" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          {/* Pagination */}
+          <div className="p-4 border-t border-[#164e48] flex items-center justify-between text-xs text-[#9cbab6]">
+            <div>
+              Showing {paginatedStaff.length} of {filteredStaff.length} staff members
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                disabled={page <= 1}
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+                className="px-3 py-1 bg-[#061e1c] border border-[#164e48] rounded-lg disabled:opacity-40"
+              >
+                Previous
+              </button>
+              <span className="font-mono font-bold text-[#38d4c5] px-2">
+                {page} / {totalPages}
+              </span>
+              <button
+                disabled={page >= totalPages}
+                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                className="px-3 py-1 bg-[#061e1c] border border-[#164e48] rounded-lg disabled:opacity-40"
+              >
+                Next
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : (
+        /* Grid Profile Cards View */
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+          {paginatedStaff.map((staff) => (
+            <div
+              key={staff.id}
+              onClick={() => setDetailsModalStaff(staff)}
+              className="bg-[#082321]/90 border border-[#164e48] hover:border-[#38d4c5]/50 rounded-2xl p-5 shadow-xl space-y-4 backdrop-blur-md cursor-pointer transition-all hover:bg-[#0c2f2c]/50 relative"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <div className="w-12 h-12 rounded-2xl bg-[#0c2f2c] border border-[#38d4c5]/30 text-[#38d4c5] font-bold text-base flex items-center justify-center shadow-lg shrink-0">
+                    {staff.first_name.charAt(0)}{staff.last_name ? staff.last_name.charAt(0) : ''}
+                  </div>
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <h3 className="font-bold text-white text-base">{staff.first_name} {staff.last_name || ''}</h3>
+                      <span className="font-mono text-xs font-bold text-[#38d4c5]">#{staff.staff_code}</span>
+                    </div>
+                    <p className="text-xs text-[#9cbab6] mt-0.5">{staff.role_level || staff.designation || 'Staff Member'}</p>
+                  </div>
+                </div>
+
+                <span className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full border ${
+                  staff.is_active
+                    ? 'bg-emerald-950/80 text-emerald-300 border-emerald-500/40'
+                    : 'bg-rose-950/80 text-rose-300 border-rose-500/40'
+                }`}>
+                  {staff.is_active ? 'ACTIVE' : 'INACTIVE'}
+                </span>
+              </div>
+
+              <div className="space-y-1.5 text-xs text-[#9cbab6] border-y border-[#164e48]/50 py-3">
+                <div className="flex items-center justify-between">
+                  <span>Department:</span>
+                  <span className="text-white font-medium">{staff.department_name || 'Sales'}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span>Mobile:</span>
+                  <span className="font-mono text-[#38d4c5]">{staff.mobile_number}</span>
+                </div>
+                {staff.nic && (
+                  <div className="flex items-center justify-between">
+                    <span>NIC:</span>
+                    <span className="font-mono text-[#e2f1ef]">{staff.nic}</span>
+                  </div>
+                )}
+                <div className="flex items-center justify-between">
+                  <span>Commission:</span>
+                  <span className="text-emerald-400 font-mono font-bold">{Number(staff.commission_rate || 0)}%</span>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between pt-1">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    setDetailsModalStaff(staff)
+                  }}
+                  className="px-3 py-1.5 bg-[#061e1c] hover:bg-[#164e48] text-[#38d4c5] border border-[#164e48] rounded-xl text-xs font-semibold flex items-center gap-1.5"
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  <span>View Details</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    handleOpenEdit(staff)
+                  }}
+                  className="px-3 py-1.5 bg-[#061e1c] hover:bg-[#164e48] text-[#9cbab6] hover:text-white border border-[#164e48] rounded-xl text-xs font-medium flex items-center gap-1.5"
+                >
+                  <Edit2 className="w-3.5 h-3.5" />
+                  <span>Edit</span>
+                </button>
+              </div>
+            </div>
+          ))}
         </div>
       )}
 
-      {/* ── Main Staff Table ────────────────────────────────────────────────── */}
-      <div
-        style={{
-          border: '1px solid #144743',
-          borderRadius: '4px',
-          overflow: 'hidden',
-          backgroundColor: '#041c19',
-        }}
-      >
-        <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '12px' }}>
-          <thead>
-            <tr
-              style={{
-                borderBottom: '1px solid #144743',
-                backgroundColor: '#031413',
-                color: '#38d4c5',
-                fontWeight: 800,
-                letterSpacing: '0.05em',
-                fontSize: '11px',
-              }}
-            >
-              <th style={{ padding: '12px 14px', width: '90px' }}>CODE</th>
-              <th style={{ padding: '12px 14px' }}>NAME</th>
-              <th style={{ padding: '12px 14px', width: '140px' }}>MOBILE</th>
-              <th style={{ padding: '12px 14px' }}>ADDRESS</th>
-              <th style={{ padding: '12px 14px', width: '150px' }}>ROLE</th>
-              <th style={{ padding: '12px 14px', width: '100px', textAlign: 'center' }}>STATUS</th>
-              <th style={{ padding: '12px 14px', width: '100px', textAlign: 'center' }}>ACTION</th>
-            </tr>
-          </thead>
-          <tbody>
-            {staffQuery.isLoading ? (
-              <tr>
-                <td colSpan={7} style={{ padding: '40px', textAlign: 'center', color: '#94a3b8' }}>
-                  Loading staff members...
-                </td>
-              </tr>
-            ) : paginatedStaff.length === 0 ? (
-              <tr>
-                <td colSpan={7} style={{ padding: '40px', textAlign: 'center', color: '#94a3b8' }}>
-                  No staff members found matching criteria.
-                </td>
-              </tr>
-            ) : (
-              paginatedStaff.map((staff) => (
-                <tr
-                  key={staff.id}
-                  style={{
-                    borderBottom: '1px solid #092f2b',
-                    transition: 'background-color 0.15s',
-                  }}
-                  onMouseEnter={(e) => (e.currentTarget.style.backgroundColor = '#082d29')}
-                  onMouseLeave={(e) => (e.currentTarget.style.backgroundColor = 'transparent')}
-                >
-                  {/* Code */}
-                  <td style={{ padding: '12px 14px', fontWeight: 700, color: '#f8fafc' }}>
-                    {staff.staff_code}
-                  </td>
-
-                  {/* Name */}
-                  <td style={{ padding: '12px 14px', color: '#e2e8f0', fontWeight: 600 }}>
-                    {staff.first_name}
-                  </td>
-
-                  {/* Mobile */}
-                  <td style={{ padding: '12px 14px', color: '#cbd5e1' }}>
-                    {staff.mobile_number}
-                  </td>
-
-                  {/* Address */}
-                  <td style={{ padding: '12px 14px', color: '#94a3b8', maxWidth: '280px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {staff.address || '-'}
-                  </td>
-
-                  {/* Role */}
-                  <td style={{ padding: '12px 14px', color: '#cbd5e1' }}>
-                    {staff.role_level || staff.designation || 'LEVEL 1'}
-                  </td>
-
-                  {/* Status Capsule */}
-                  <td style={{ padding: '12px 14px', textAlign: 'center' }}>
-                    <span
-                      style={{
-                        display: 'inline-block',
-                        padding: '3px 12px',
-                        borderRadius: '12px',
-                        fontSize: '10px',
-                        fontWeight: 800,
-                        letterSpacing: '0.04em',
-                        backgroundColor: staff.is_active ? '#065f46' : '#7f1d1d',
-                        color: staff.is_active ? '#34d399' : '#f87171',
-                        border: `1px solid ${staff.is_active ? '#059669' : '#b91c1c'}`,
-                      }}
-                    >
-                      {staff.is_active ? 'ACTIVE' : 'INACTIVE'}
+      {/* ─────────────────────────────────────────────────────────────
+          MODAL 1: Full Staff Profile / Dossier Inspection
+      ───────────────────────────────────────────────────────────── */}
+      {detailsModalStaff && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fade-in">
+          <div className="bg-[#082321] border border-[#164e48] w-full max-w-2xl max-h-[90vh] rounded-2xl shadow-2xl space-y-4 text-[#e2f1ef] relative overflow-hidden flex flex-col">
+            {/* Header */}
+            <div className="p-5 border-b border-[#164e48] flex items-center justify-between shrink-0 bg-[#0a2f2b]/80">
+              <div className="flex items-center gap-3.5">
+                <div className="w-12 h-12 rounded-2xl bg-[#0c2f2c] border border-[#38d4c5]/40 text-[#38d4c5] font-bold text-lg flex items-center justify-center shadow-lg">
+                  {detailsModalStaff.first_name.charAt(0)}{detailsModalStaff.last_name ? detailsModalStaff.last_name.charAt(0) : ''}
+                </div>
+                <div>
+                  <div className="flex items-center gap-2">
+                    <h3 className="text-lg font-bold text-white">
+                      {detailsModalStaff.first_name} {detailsModalStaff.last_name || ''}
+                    </h3>
+                    <span className="font-mono text-xs font-bold text-[#38d4c5] bg-[#031413] px-2 py-0.5 rounded border border-[#164e48]">
+                      #{detailsModalStaff.staff_code}
                     </span>
-                  </td>
+                    <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                      detailsModalStaff.is_active
+                        ? 'bg-emerald-950/80 text-emerald-300 border-emerald-500/40'
+                        : 'bg-rose-950/80 text-rose-300 border-rose-500/40'
+                    }`}>
+                      {detailsModalStaff.is_active ? 'ACTIVE' : 'INACTIVE'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-[#9cbab6] mt-0.5">
+                    {detailsModalStaff.role_level || detailsModalStaff.designation || 'Staff Member'} &bull; {detailsModalStaff.department_name || 'General Operations'}
+                  </p>
+                </div>
+              </div>
 
-                  {/* Actions */}
-                  <td style={{ padding: '12px 14px', textAlign: 'center' }}>
-                    <div style={{ display: 'flex', justifyContent: 'center', gap: '6px' }}>
-                      {/* Edit Button */}
-                      <button
-                        type="button"
-                        title="Edit Staff"
-                        onClick={() => handleOpenEdit(staff)}
-                        style={{
-                          backgroundColor: '#00b4d8',
-                          color: '#ffffff',
-                          border: 'none',
-                          borderRadius: '3px',
-                          width: '24px',
-                          height: '24px',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          cursor: 'pointer',
-                        }}
-                      >
-                        <Edit2 size={13} />
-                      </button>
-
-                      {/* Deactivate/Delete Button */}
-                      <button
-                        type="button"
-                        title={staff.is_active ? 'Deactivate Staff' : 'Activate Staff'}
-                        onClick={() => {
-                          if (
-                            window.confirm(
-                              `Are you sure you want to ${staff.is_active ? 'deactivate' : 'activate'} staff "${staff.first_name}"?`
-                            )
-                          ) {
-                            toggleStatusMutation.mutate({ id: staff.id, is_active: !staff.is_active })
-                          }
-                        }}
-                        style={{
-                          backgroundColor: '#ef4444',
-                          color: '#ffffff',
-                          border: 'none',
-                          borderRadius: '3px',
-                          width: '24px',
-                          height: '24px',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          cursor: 'pointer',
-                        }}
-                      >
-                        <X size={14} />
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-              ))
-            )}
-          </tbody>
-        </table>
-
-        {/* ── Pagination ──────────────────────────────────────────────────────── */}
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            padding: '10px 16px',
-            backgroundColor: '#031413',
-            borderTop: '1px solid #144743',
-            fontSize: '12px',
-            color: '#94a3b8',
-          }}
-        >
-          <div>
-            Showing {paginatedStaff.length} of {filteredStaff.length} staff members
-          </div>
-          <div style={{ display: 'flex', gap: '6px' }}>
-            <button
-              type="button"
-              disabled={page <= 1}
-              onClick={() => setPage((p) => Math.max(1, p - 1))}
-              style={{
-                backgroundColor: page <= 1 ? '#0c2e2a' : '#144743',
-                color: page <= 1 ? '#475569' : '#ffffff',
-                border: 'none',
-                borderRadius: '3px',
-                padding: '4px 10px',
-                cursor: page <= 1 ? 'not-allowed' : 'pointer',
-                fontWeight: 600,
-              }}
-            >
-              Prev
-            </button>
-            <span style={{ padding: '4px 8px', color: '#38d4c5', fontWeight: 700 }}>
-              {page} / {totalPages}
-            </span>
-            <button
-              type="button"
-              disabled={page >= totalPages}
-              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-              style={{
-                backgroundColor: page >= totalPages ? '#0c2e2a' : '#144743',
-                color: page >= totalPages ? '#475569' : '#ffffff',
-                border: 'none',
-                borderRadius: '3px',
-                padding: '4px 10px',
-                cursor: page >= totalPages ? 'not-allowed' : 'pointer',
-                fontWeight: 600,
-              }}
-            >
-              Next
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* ── STAFF REGISTRATION MODAL ────────────────────────────────────────── */}
-      {showModal && (
-        <div
-          style={{
-            position: 'fixed',
-            inset: 0,
-            backgroundColor: 'rgba(0, 0, 0, 0.75)',
-            backdropFilter: 'blur(4px)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            zIndex: 9999,
-            padding: '20px',
-          }}
-        >
-          <div
-            style={{
-              backgroundColor: '#041c19',
-              border: '1px solid #17534c',
-              borderRadius: '6px',
-              width: '880px',
-              maxWidth: '95vw',
-              maxHeight: '90vh',
-              overflowY: 'auto',
-              boxShadow: '0 20px 60px rgba(0, 0, 0, 0.8), 0 0 30px rgba(0, 180, 216, 0.1)',
-              display: 'flex',
-              flexDirection: 'column',
-            }}
-          >
-            {/* Modal Header */}
-            <div
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                padding: '16px 20px',
-                borderBottom: '1px solid #144743',
-                backgroundColor: '#031413',
-              }}
-            >
-              <h3 style={{ margin: 0, fontSize: '18px', fontWeight: 800, color: '#ffffff', letterSpacing: '0.02em' }}>
-                STAFF REGISTRATION
-              </h3>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                {/* Register / Update Button */}
+              <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  disabled={saveStaffMutation.isPending}
-                  onClick={() => saveStaffMutation.mutate()}
-                  style={{
-                    backgroundColor: '#00b4d8',
-                    color: '#ffffff',
-                    border: 'none',
-                    borderRadius: '4px',
-                    padding: '8px 18px',
-                    fontWeight: 800,
-                    fontSize: '12px',
-                    letterSpacing: '0.05em',
-                    cursor: 'pointer',
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '6px',
-                    boxShadow: '0 2px 8px rgba(0, 180, 216, 0.4)',
-                  }}
+                  onClick={() => window.print()}
+                  className="px-3 py-1.5 rounded-lg bg-[#061e1c] hover:bg-[#164e48] text-[#38d4c5] border border-[#164e48] text-xs font-semibold flex items-center gap-1.5 transition-colors"
                 >
-                  <FileText size={14} />
-                  {saveStaffMutation.isPending ? 'SAVING...' : isEditing ? 'UPDATE' : 'REGISTER'}
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>Print Dossier</span>
                 </button>
-
-                {/* Cancel Button */}
                 <button
-                  type="button"
-                  onClick={() => setShowModal(false)}
-                  style={{
-                    backgroundColor: '#ef4444',
-                    color: '#ffffff',
-                    border: 'none',
-                    borderRadius: '4px',
-                    padding: '8px 18px',
-                    fontWeight: 800,
-                    fontSize: '12px',
-                    letterSpacing: '0.05em',
-                    cursor: 'pointer',
-                  }}
+                  onClick={() => setDetailsModalStaff(null)}
+                  className="p-1.5 text-[#9cbab6] hover:text-[#e2f1ef] rounded-lg hover:bg-[#0c2f2c] transition-colors"
                 >
-                  CANCEL
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setShowModal(false)}
-                  style={{
-                    backgroundColor: 'transparent',
-                    border: 'none',
-                    color: '#94a3b8',
-                    cursor: 'pointer',
-                    marginLeft: '6px',
-                  }}
-                >
-                  <X size={20} />
+                  <X className="w-5 h-5" />
                 </button>
               </div>
             </div>
 
-            {/* Modal Tabs Bar */}
-            <div
-              style={{
-                display: 'flex',
-                backgroundColor: '#051f1c',
-                borderBottom: '1px solid #144743',
-              }}
-            >
-              {/* Tab: GENERAL */}
+            {/* Body */}
+            <div className="p-5 overflow-y-auto space-y-4 text-xs">
+              {/* Section 1: Personal Credentials */}
+              <div className="bg-[#061e1c] p-4 rounded-xl border border-[#164e48] space-y-3">
+                <h4 className="font-bold text-[#38d4c5] uppercase tracking-wider text-[11px] flex items-center gap-1.5">
+                  <User className="w-4 h-4" />
+                  Personal Credentials & Identity
+                </h4>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 pt-1">
+                  <div>
+                    <span className="text-[#9cbab6] block">Full Legal Name</span>
+                    <span className="font-semibold text-white">{detailsModalStaff.first_name} {detailsModalStaff.last_name || '—'}</span>
+                  </div>
+                  <div>
+                    <span className="text-[#9cbab6] block">Nickname / Call Name</span>
+                    <span className="font-semibold text-white">{detailsModalStaff.nick_name || '—'}</span>
+                  </div>
+                  <div>
+                    <span className="text-[#9cbab6] block">National Identity Card (NIC)</span>
+                    <span className="font-mono font-semibold text-[#38d4c5]">{detailsModalStaff.nic || '—'}</span>
+                  </div>
+                  <div>
+                    <span className="text-[#9cbab6] block">Date of Birth</span>
+                    <span className="font-mono text-white">{detailsModalStaff.dob || '—'}</span>
+                  </div>
+                  <div>
+                    <span className="text-[#9cbab6] block">Gender</span>
+                    <span className="font-semibold text-white capitalize">{detailsModalStaff.gender || 'MALE'}</span>
+                  </div>
+                  <div>
+                    <span className="text-[#9cbab6] block">Territory / Area</span>
+                    <span className="font-semibold text-white">{detailsModalStaff.area || 'Colombo'}</span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Section 2: Contact Information */}
+              <div className="bg-[#061e1c] p-4 rounded-xl border border-[#164e48] space-y-3">
+                <h4 className="font-bold text-[#38d4c5] uppercase tracking-wider text-[11px] flex items-center gap-1.5">
+                  <Phone className="w-4 h-4" />
+                  Contact & Residential Information
+                </h4>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                  <div>
+                    <span className="text-[#9cbab6] block">Primary Mobile</span>
+                    <span className="font-mono font-bold text-emerald-400">{detailsModalStaff.mobile_number}</span>
+                  </div>
+                  <div>
+                    <span className="text-[#9cbab6] block">Fixed Telephone</span>
+                    <span className="font-mono text-white">{detailsModalStaff.telephone_no || '—'}</span>
+                  </div>
+                  <div>
+                    <span className="text-[#9cbab6] block">Corporate Email</span>
+                    <span className="text-[#38d4c5]">{detailsModalStaff.email || '—'}</span>
+                  </div>
+                  <div>
+                    <span className="text-[#9cbab6] block">Residential Address</span>
+                    <span className="text-white">{detailsModalStaff.address || '—'}</span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Section 3: Employment, Compensation & Clearance */}
+              <div className="bg-[#061e1c] p-4 rounded-xl border border-[#164e48] space-y-3">
+                <h4 className="font-bold text-[#38d4c5] uppercase tracking-wider text-[11px] flex items-center gap-1.5">
+                  <BadgeCheck className="w-4 h-4" />
+                  Employment, Compensation & Operational Clearance
+                </h4>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 pt-1">
+                  <div>
+                    <span className="text-[#9cbab6] block">Department</span>
+                    <span className="font-semibold text-white">{detailsModalStaff.department_name || 'Sales'}</span>
+                  </div>
+                  <div>
+                    <span className="text-[#9cbab6] block">Role Designation</span>
+                    <span className="font-semibold text-[#38d4c5]">{detailsModalStaff.role_level || detailsModalStaff.designation}</span>
+                  </div>
+                  <div>
+                    <span className="text-[#9cbab6] block">Date Joined</span>
+                    <span className="font-mono text-white">{detailsModalStaff.joined_date || '—'}</span>
+                  </div>
+                  <div>
+                    <span className="text-[#9cbab6] block">Salary Remuneration</span>
+                    <span className="font-semibold text-white">{detailsModalStaff.salary_type || 'Monthly'}</span>
+                  </div>
+                  <div>
+                    <span className="text-[#9cbab6] block">Sales Commission</span>
+                    <span className="font-mono font-bold text-emerald-400">{Number(detailsModalStaff.commission_rate || 0)}%</span>
+                  </div>
+                  <div>
+                    <span className="text-[#9cbab6] block">Vehicle Number</span>
+                    <span className="font-mono text-white">{detailsModalStaff.vehicle_no || '—'}</span>
+                  </div>
+                  <div>
+                    <span className="text-[#9cbab6] block">POS Sales Allowed</span>
+                    <span className={`font-bold ${detailsModalStaff.sales_in ? 'text-emerald-400' : 'text-rose-400'}`}>
+                      {detailsModalStaff.sales_in ? 'Authorized' : 'Restricted'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[#9cbab6] block">Sales Target Enforced</span>
+                    <span className="font-bold text-white">{detailsModalStaff.sales_target ? 'Active Target' : 'None'}</span>
+                  </div>
+                  <div>
+                    <span className="text-[#9cbab6] block">POS Terminal Short Key</span>
+                    <span className="font-mono font-bold text-[#38d4c5]">{detailsModalStaff.staff_short_key || '—'}</span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Section 4: Authorized Operating Branches */}
+              <div className="bg-[#061e1c] p-4 rounded-xl border border-[#164e48] space-y-2.5">
+                <h4 className="font-bold text-[#38d4c5] uppercase tracking-wider text-[11px] flex items-center gap-1.5">
+                  <Building className="w-4 h-4" />
+                  Authorized Operating Branches
+                </h4>
+                <div className="flex flex-wrap gap-2 pt-1">
+                  {Array.isArray(detailsModalStaff.branches) && detailsModalStaff.branches.length > 0 ? (
+                    detailsModalStaff.branches.map((b, i) => (
+                      <span key={i} className="px-3 py-1 bg-[#0c2f2c] border border-[#38d4c5]/40 text-[#38d4c5] font-semibold text-xs rounded-lg flex items-center gap-1.5">
+                        <Building className="w-3.5 h-3.5" />
+                        {b}
+                      </span>
+                    ))
+                  ) : (
+                    <span className="px-3 py-1 bg-[#0c2f2c] border border-[#164e48] text-[#e2f1ef] text-xs rounded-lg">
+                      {detailsModalStaff.branch_name || 'Colombo Main Branch'}
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Footer */}
+            <div className="p-4 border-t border-[#164e48] flex items-center justify-between shrink-0 bg-[#0a2f2b]/80">
               <button
                 type="button"
-                onClick={() => setActiveTab('general')}
-                style={{
-                  flex: 1,
-                  display: 'flex',
-                  flexDirection: 'column',
-                  alignItems: 'center',
-                  gap: '4px',
-                  padding: '12px 0',
-                  background: 'transparent',
-                  border: 'none',
-                  borderBottom: activeTab === 'general' ? '2px solid #00b4d8' : '2px solid transparent',
-                  cursor: 'pointer',
-                  color: activeTab === 'general' ? '#00b4d8' : '#94a3b8',
-                  transition: 'all 0.15s ease',
+                onClick={() => {
+                  const staff = detailsModalStaff
+                  setDetailsModalStaff(null)
+                  navigate('/admin/security')
                 }}
+                className="px-3.5 py-2 rounded-xl bg-[#061e1c] text-[#38d4c5] hover:text-white border border-[#164e48] hover:border-[#38d4c5]/40 text-xs font-semibold flex items-center gap-1.5 transition-all"
               >
-                <User size={18} color={activeTab === 'general' ? '#00b4d8' : '#94a3b8'} />
-                <span style={{ fontSize: '11px', fontWeight: 800, letterSpacing: '0.08em' }}>
-                  GENERAL
-                </span>
+                <ShieldCheck className="w-4 h-4" />
+                <span>Configure User Privilege Matrix</span>
               </button>
 
-              {/* Tab: MORE INFO */}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const staff = detailsModalStaff
+                    setDetailsModalStaff(null)
+                    handleOpenEdit(staff)
+                  }}
+                  className="px-4 py-2 rounded-xl bg-[#061e1c] text-[#9cbab6] hover:text-white border border-[#164e48] text-xs font-semibold flex items-center gap-1.5"
+                >
+                  <Edit2 className="w-3.5 h-3.5" />
+                  <span>Edit Profile</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setDetailsModalStaff(null)}
+                  className="px-5 py-2 rounded-xl bg-gradient-to-r from-teal-600 to-emerald-600 hover:from-teal-500 hover:to-emerald-500 text-white font-semibold text-xs shadow-lg shadow-teal-950/50"
+                >
+                  Close Dossier
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ─────────────────────────────────────────────────────────────
+          MODAL 2: Create / Edit Staff Modal
+      ───────────────────────────────────────────────────────────── */}
+      {showModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fade-in">
+          <div className="bg-[#082321] border border-[#164e48] w-full max-w-2xl max-h-[90vh] rounded-2xl shadow-2xl space-y-4 text-[#e2f1ef] relative overflow-hidden flex flex-col">
+            {/* Header */}
+            <div className="p-5 border-b border-[#164e48] flex items-center justify-between shrink-0 bg-[#0a2f2b]/80">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-[#0c2f2c] border border-[#38d4c5]/40 text-[#38d4c5] flex items-center justify-center">
+                  <UserCheck className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-white">
+                    {isEditing ? 'Edit Staff Profile' : 'Register New Staff Member'}
+                  </h3>
+                  <p className="text-xs text-[#9cbab6]">
+                    Employee credentials, branch assignments & compensation
+                  </p>
+                </div>
+              </div>
+
               <button
-                type="button"
-                onClick={() => setActiveTab('more_info')}
-                style={{
-                  flex: 1,
-                  display: 'flex',
-                  flexDirection: 'column',
-                  alignItems: 'center',
-                  gap: '4px',
-                  padding: '12px 0',
-                  background: 'transparent',
-                  border: 'none',
-                  borderBottom: activeTab === 'more_info' ? '2px solid #00b4d8' : '2px solid transparent',
-                  cursor: 'pointer',
-                  color: activeTab === 'more_info' ? '#00b4d8' : '#94a3b8',
-                  transition: 'all 0.15s ease',
-                }}
+                onClick={() => setShowModal(false)}
+                className="p-1.5 text-[#9cbab6] hover:text-[#e2f1ef] rounded-lg hover:bg-[#0c2f2c] transition-colors"
               >
-                <CreditCard size={18} color={activeTab === 'more_info' ? '#00b4d8' : '#94a3b8'} />
-                <span style={{ fontSize: '11px', fontWeight: 800, letterSpacing: '0.08em' }}>
-                  MORE INFO
-                </span>
+                <X className="w-5 h-5" />
               </button>
             </div>
 
-            {/* Error Message if any */}
             {modalError && (
-              <div
-                style={{
-                  margin: '16px 20px 0 20px',
-                  padding: '10px 14px',
-                  backgroundColor: '#450a0a',
-                  border: '1px solid #ef4444',
-                  borderRadius: '4px',
-                  color: '#fca5a5',
-                  fontSize: '12px',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '8px',
-                }}
-              >
-                <AlertTriangle size={16} />
+              <div className="mx-5 p-3 bg-rose-950/80 border border-rose-500/50 rounded-xl text-rose-300 text-xs flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
                 <span>{modalError}</span>
               </div>
             )}
 
-            {/* Modal Body */}
-            <div style={{ padding: '24px 20px' }}>
-              {activeTab === 'general' ? (
-                /* ── TAB 1: GENERAL ── */
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
-                  {/* Row 1: Code, Staff Name, Nick Name */}
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.5fr 1fr', gap: '16px' }}>
+            {/* Tabs */}
+            <div className="px-5 border-b border-[#164e48] flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setActiveTab('general')}
+                className={`py-2 px-3 text-xs font-semibold border-b-2 transition-all ${
+                  activeTab === 'general'
+                    ? 'border-[#38d4c5] text-[#38d4c5]'
+                    : 'border-transparent text-[#9cbab6] hover:text-white'
+                }`}
+              >
+                General Identity
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('compensation')}
+                className={`py-2 px-3 text-xs font-semibold border-b-2 transition-all ${
+                  activeTab === 'compensation'
+                    ? 'border-[#38d4c5] text-[#38d4c5]'
+                    : 'border-transparent text-[#9cbab6] hover:text-white'
+                }`}
+              >
+                Role & Compensation
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('branches')}
+                className={`py-2 px-3 text-xs font-semibold border-b-2 transition-all ${
+                  activeTab === 'branches'
+                    ? 'border-[#38d4c5] text-[#38d4c5]'
+                    : 'border-transparent text-[#9cbab6] hover:text-white'
+                }`}
+              >
+                Branch Clearances ({formData.branches.length})
+              </button>
+            </div>
+
+            {/* Tab Forms */}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault()
+                saveStaffMutation.mutate()
+              }}
+              className="p-5 overflow-y-auto space-y-4 text-xs flex-1"
+            >
+              {activeTab === 'general' && (
+                <div className="space-y-3.5">
+                  <div className="grid grid-cols-2 gap-3">
                     <div>
-                      <label style={{ display: 'block', fontSize: '10px', fontWeight: 800, color: '#94a3b8', marginBottom: '6px', letterSpacing: '0.05em' }}>
-                        STAFF CODE <span style={{ color: '#ef4444' }}>*</span>
+                      <label className="block font-semibold text-[#9cbab6] uppercase tracking-wider mb-1">
+                        Staff Code *
                       </label>
                       <input
                         type="text"
+                        required
                         value={formData.staff_code}
                         onChange={(e) => setFormData({ ...formData, staff_code: e.target.value })}
-                        style={{
-                          width: '100%',
-                          backgroundColor: '#0c2e2a',
-                          border: '1px solid #164e48',
-                          borderRadius: '4px',
-                          color: '#ffffff',
-                          padding: '9px 12px',
-                          fontSize: '13px',
-                          fontWeight: 600,
-                          outline: 'none',
-                          boxSizing: 'border-box',
-                        }}
+                        className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm font-mono text-[#38d4c5] focus:ring-2 focus:ring-[#38d4c5] focus:outline-none"
                       />
                     </div>
-
                     <div>
-                      <label style={{ display: 'block', fontSize: '10px', fontWeight: 800, color: '#94a3b8', marginBottom: '6px', letterSpacing: '0.05em' }}>
-                        STAFF NAME <span style={{ color: '#ef4444' }}>*</span>
+                      <label className="block font-semibold text-[#9cbab6] uppercase tracking-wider mb-1">
+                        Staff Short Key
                       </label>
                       <input
                         type="text"
-                        placeholder="Staff Name"
-                        value={formData.first_name}
-                        onChange={(e) => setFormData({ ...formData, first_name: e.target.value })}
-                        style={{
-                          width: '100%',
-                          backgroundColor: '#0c2e2a',
-                          border: '1px solid #164e48',
-                          borderRadius: '4px',
-                          color: '#ffffff',
-                          padding: '9px 12px',
-                          fontSize: '13px',
-                          outline: 'none',
-                          boxSizing: 'border-box',
-                        }}
-                      />
-                    </div>
-
-                    <div>
-                      <label style={{ display: 'block', fontSize: '10px', fontWeight: 800, color: '#94a3b8', marginBottom: '6px', letterSpacing: '0.05em' }}>
-                        NICK NAME
-                      </label>
-                      <input
-                        type="text"
-                        placeholder="Nick Name"
-                        value={formData.nick_name}
-                        onChange={(e) => setFormData({ ...formData, nick_name: e.target.value })}
-                        style={{
-                          width: '100%',
-                          backgroundColor: '#0c2e2a',
-                          border: '1px solid #164e48',
-                          borderRadius: '4px',
-                          color: '#ffffff',
-                          padding: '9px 12px',
-                          fontSize: '13px',
-                          outline: 'none',
-                          boxSizing: 'border-box',
-                        }}
+                        placeholder="e.g. ZD"
+                        value={formData.staff_short_key}
+                        onChange={(e) => setFormData({ ...formData, staff_short_key: e.target.value })}
+                        className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm font-mono text-white focus:ring-2 focus:ring-[#38d4c5] focus:outline-none"
                       />
                     </div>
                   </div>
 
-                  {/* Row 2: NIC, DOB, Gender */}
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '16px', alignItems: 'center' }}>
+                  <div className="grid grid-cols-2 gap-3">
                     <div>
-                      <label style={{ display: 'block', fontSize: '10px', fontWeight: 800, color: '#94a3b8', marginBottom: '6px', letterSpacing: '0.05em' }}>
-                        NIC
+                      <label className="block font-semibold text-[#9cbab6] uppercase tracking-wider mb-1">
+                        First / Full Name *
                       </label>
                       <input
                         type="text"
-                        placeholder="NIC (Optional)"
-                        value={formData.nic}
-                        onChange={(e) => setFormData({ ...formData, nic: e.target.value })}
-                        style={{
-                          width: '100%',
-                          backgroundColor: '#0c2e2a',
-                          border: '1px solid #164e48',
-                          borderRadius: '4px',
-                          color: '#ffffff',
-                          padding: '9px 12px',
-                          fontSize: '13px',
-                          outline: 'none',
-                          boxSizing: 'border-box',
-                        }}
+                        required
+                        value={formData.first_name}
+                        onChange={(e) => setFormData({ ...formData, first_name: e.target.value })}
+                        className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white focus:ring-2 focus:ring-[#38d4c5] focus:outline-none"
                       />
                     </div>
-
                     <div>
-                      <label style={{ display: 'block', fontSize: '10px', fontWeight: 800, color: '#94a3b8', marginBottom: '6px', letterSpacing: '0.05em' }}>
-                        DOB
+                      <label className="block font-semibold text-[#9cbab6] uppercase tracking-wider mb-1">
+                        Nickname / Call Name
+                      </label>
+                      <input
+                        type="text"
+                        value={formData.nick_name}
+                        onChange={(e) => setFormData({ ...formData, nick_name: e.target.value })}
+                        className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white focus:ring-2 focus:ring-[#38d4c5] focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-3">
+                    <div>
+                      <label className="block font-semibold text-[#9cbab6] uppercase tracking-wider mb-1">
+                        NIC Number
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="e.g. 981234567V"
+                        value={formData.nic}
+                        onChange={(e) => setFormData({ ...formData, nic: e.target.value })}
+                        className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm font-mono text-white focus:ring-2 focus:ring-[#38d4c5] focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-[#9cbab6] uppercase tracking-wider mb-1">
+                        Date of Birth
                       </label>
                       <input
                         type="date"
                         value={formData.dob}
                         onChange={(e) => setFormData({ ...formData, dob: e.target.value })}
-                        style={{
-                          width: '100%',
-                          backgroundColor: '#0c2e2a',
-                          border: '1px solid #164e48',
-                          borderRadius: '4px',
-                          color: '#ffffff',
-                          padding: '9px 12px',
-                          fontSize: '13px',
-                          outline: 'none',
-                          boxSizing: 'border-box',
-                        }}
+                        className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white focus:ring-2 focus:ring-[#38d4c5] focus:outline-none"
                       />
                     </div>
-
                     <div>
-                      <label style={{ display: 'block', fontSize: '10px', fontWeight: 800, color: '#94a3b8', marginBottom: '6px', letterSpacing: '0.05em' }}>
-                        GENDER
+                      <label className="block font-semibold text-[#9cbab6] uppercase tracking-wider mb-1">
+                        Gender
                       </label>
-                      <div style={{ display: 'flex', gap: '18px', alignItems: 'center', height: '38px' }}>
-                        <label style={{ display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer', fontSize: '12px', fontWeight: 700 }}>
-                          <input
-                            type="radio"
-                            name="gender"
-                            value="MALE"
-                            checked={formData.gender === 'MALE'}
-                            onChange={() => setFormData({ ...formData, gender: 'MALE' })}
-                            style={{ accentColor: '#00b4d8' }}
-                          />
-                          MALE
-                        </label>
-                        <label style={{ display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer', fontSize: '12px', fontWeight: 700 }}>
-                          <input
-                            type="radio"
-                            name="gender"
-                            value="FEMALE"
-                            checked={formData.gender === 'FEMALE'}
-                            onChange={() => setFormData({ ...formData, gender: 'FEMALE' })}
-                            style={{ accentColor: '#00b4d8' }}
-                          />
-                          FEMALE
-                        </label>
-                      </div>
+                      <select
+                        value={formData.gender}
+                        onChange={(e) => setFormData({ ...formData, gender: e.target.value as any })}
+                        className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white focus:ring-2 focus:ring-[#38d4c5] focus:outline-none"
+                      >
+                        <option value="MALE" className="bg-[#082321]">Male</option>
+                        <option value="FEMALE" className="bg-[#082321]">Female</option>
+                      </select>
                     </div>
                   </div>
 
-                  {/* Row 3: Address & Area */}
-                  <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: '16px' }}>
+                  <div className="grid grid-cols-2 gap-3">
                     <div>
-                      <label style={{ display: 'block', fontSize: '10px', fontWeight: 800, color: '#94a3b8', marginBottom: '6px', letterSpacing: '0.05em' }}>
-                        ADRESS <span style={{ color: '#ef4444' }}>*</span>
-                      </label>
-                      <textarea
-                        rows={2}
-                        value={formData.address}
-                        onChange={(e) => setFormData({ ...formData, address: e.target.value })}
-                        style={{
-                          width: '100%',
-                          backgroundColor: '#0c2e2a',
-                          border: '1px solid #164e48',
-                          borderRadius: '4px',
-                          color: '#ffffff',
-                          padding: '8px 12px',
-                          fontSize: '13px',
-                          outline: 'none',
-                          resize: 'none',
-                          boxSizing: 'border-box',
-                        }}
-                      />
-                    </div>
-
-                    <div>
-                      <label style={{ display: 'block', fontSize: '10px', fontWeight: 800, color: '#94a3b8', marginBottom: '6px', letterSpacing: '0.05em' }}>
-                        AREA
+                      <label className="block font-semibold text-[#9cbab6] uppercase tracking-wider mb-1">
+                        Mobile Number *
                       </label>
                       <input
                         type="text"
-                        placeholder="Staff Area"
-                        value={formData.area}
-                        onChange={(e) => setFormData({ ...formData, area: e.target.value })}
-                        style={{
-                          width: '100%',
-                          backgroundColor: '#0c2e2a',
-                          border: '1px solid #164e48',
-                          borderRadius: '4px',
-                          color: '#ffffff',
-                          padding: '9px 12px',
-                          fontSize: '13px',
-                          outline: 'none',
-                          boxSizing: 'border-box',
-                        }}
-                      />
-                    </div>
-                  </div>
-
-                  {/* Row 4: Mobile No, Telephone No, Email */}
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1.2fr', gap: '16px' }}>
-                    <div>
-                      <label style={{ display: 'block', fontSize: '10px', fontWeight: 800, color: '#94a3b8', marginBottom: '6px', letterSpacing: '0.05em' }}>
-                        MOBILE NO <span style={{ color: '#ef4444' }}>*</span>
-                      </label>
-                      <input
-                        type="text"
-                        placeholder="Staff Mobile NO"
+                        required
+                        placeholder="+94 77 123 4567"
                         value={formData.mobile_number}
                         onChange={(e) => setFormData({ ...formData, mobile_number: e.target.value })}
-                        style={{
-                          width: '100%',
-                          backgroundColor: '#0c2e2a',
-                          border: '1px solid #164e48',
-                          borderRadius: '4px',
-                          color: '#ffffff',
-                          padding: '9px 12px',
-                          fontSize: '13px',
-                          outline: 'none',
-                          boxSizing: 'border-box',
-                        }}
+                        className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm font-mono text-white focus:ring-2 focus:ring-[#38d4c5] focus:outline-none"
                       />
                     </div>
-
                     <div>
-                      <label style={{ display: 'block', fontSize: '10px', fontWeight: 800, color: '#94a3b8', marginBottom: '6px', letterSpacing: '0.05em' }}>
-                        TELEPHONE NO
+                      <label className="block font-semibold text-[#9cbab6] uppercase tracking-wider mb-1">
+                        Telephone (Landline)
                       </label>
                       <input
                         type="text"
-                        placeholder="Telephone NO"
+                        placeholder="+94 11 234 5678"
                         value={formData.telephone_no}
                         onChange={(e) => setFormData({ ...formData, telephone_no: e.target.value })}
-                        style={{
-                          width: '100%',
-                          backgroundColor: '#0c2e2a',
-                          border: '1px solid #164e48',
-                          borderRadius: '4px',
-                          color: '#ffffff',
-                          padding: '9px 12px',
-                          fontSize: '13px',
-                          outline: 'none',
-                          boxSizing: 'border-box',
-                        }}
+                        className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm font-mono text-white focus:ring-2 focus:ring-[#38d4c5] focus:outline-none"
                       />
                     </div>
+                  </div>
 
+                  <div className="grid grid-cols-2 gap-3">
                     <div>
-                      <label style={{ display: 'block', fontSize: '10px', fontWeight: 800, color: '#94a3b8', marginBottom: '6px', letterSpacing: '0.05em' }}>
-                        EMAIL
+                      <label className="block font-semibold text-[#9cbab6] uppercase tracking-wider mb-1">
+                        Corporate Email
                       </label>
                       <input
                         type="email"
-                        placeholder="abc@example.com Code"
+                        placeholder="staff@babybloom.lk"
                         value={formData.email}
                         onChange={(e) => setFormData({ ...formData, email: e.target.value })}
-                        style={{
-                          width: '100%',
-                          backgroundColor: '#0c2e2a',
-                          border: '1px solid #164e48',
-                          borderRadius: '4px',
-                          color: '#ffffff',
-                          padding: '9px 12px',
-                          fontSize: '13px',
-                          outline: 'none',
-                          boxSizing: 'border-box',
-                        }}
+                        className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white focus:ring-2 focus:ring-[#38d4c5] focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-[#9cbab6] uppercase tracking-wider mb-1">
+                        Territory / Area
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="e.g. Colombo Central"
+                        value={formData.area}
+                        onChange={(e) => setFormData({ ...formData, area: e.target.value })}
+                        className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white focus:ring-2 focus:ring-[#38d4c5] focus:outline-none"
                       />
                     </div>
                   </div>
 
-                  {/* Row 5: Flags (ACTIVE, SALES IN, SALES TARGET) */}
-                  <div style={{ display: 'flex', gap: '30px', alignItems: 'center', marginTop: '4px' }}>
-                    <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontSize: '12px', fontWeight: 800, letterSpacing: '0.04em' }}>
-                      <input
-                        type="checkbox"
-                        checked={formData.is_active}
-                        onChange={(e) => setFormData({ ...formData, is_active: e.target.checked })}
-                        style={{ accentColor: '#00b4d8', width: '16px', height: '16px' }}
-                      />
-                      ACTIVE
+                  <div>
+                    <label className="block font-semibold text-[#9cbab6] uppercase tracking-wider mb-1">
+                      Residential Address
                     </label>
-
-                    <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontSize: '12px', fontWeight: 800, letterSpacing: '0.04em' }}>
-                      <input
-                        type="checkbox"
-                        checked={formData.sales_in}
-                        onChange={(e) => setFormData({ ...formData, sales_in: e.target.checked })}
-                        style={{ accentColor: '#00b4d8', width: '16px', height: '16px' }}
-                      />
-                      SALES IN
-                    </label>
-
-                    <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontSize: '12px', fontWeight: 800, letterSpacing: '0.04em' }}>
-                      <input
-                        type="checkbox"
-                        checked={formData.sales_target}
-                        onChange={(e) => setFormData({ ...formData, sales_target: e.target.checked })}
-                        style={{ accentColor: '#00b4d8', width: '16px', height: '16px' }}
-                      />
-                      SALES TARGET
-                    </label>
-                  </div>
-
-                  {/* Row 6: Branch Checkboxes */}
-                  <div style={{ marginTop: '10px' }}>
-                    <label style={{ display: 'block', fontSize: '12px', fontWeight: 800, color: '#ffffff', marginBottom: '10px', letterSpacing: '0.02em' }}>
-                      Branch
-                    </label>
-                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '24px' }}>
-                      {availableBranches.map((br) => {
-                        const checked = formData.branches.includes(br)
-                        return (
-                          <label
-                            key={br}
-                            style={{
-                              display: 'flex',
-                              alignItems: 'center',
-                              gap: '8px',
-                              cursor: 'pointer',
-                              fontSize: '11px',
-                              fontWeight: 700,
-                              color: checked ? '#ffffff' : '#94a3b8',
-                            }}
-                          >
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={() => handleToggleBranch(br)}
-                              style={{ accentColor: '#00b4d8', width: '15px', height: '15px' }}
-                            />
-                            {br}
-                          </label>
-                        )
-                      })}
-                    </div>
+                    <textarea
+                      rows={2}
+                      placeholder="Street, Town, Province"
+                      value={formData.address}
+                      onChange={(e) => setFormData({ ...formData, address: e.target.value })}
+                      className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white focus:ring-2 focus:ring-[#38d4c5] focus:outline-none"
+                    />
                   </div>
                 </div>
-              ) : (
-                /* ── TAB 2: MORE INFO ── */
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
-                  {/* Row 1: Joined Date, Department Name, Staff Role */}
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '16px' }}>
+              )}
+
+              {activeTab === 'compensation' && (
+                <div className="space-y-3.5">
+                  <div className="grid grid-cols-2 gap-3">
                     <div>
-                      <label style={{ display: 'block', fontSize: '10px', fontWeight: 800, color: '#94a3b8', marginBottom: '6px', letterSpacing: '0.05em' }}>
-                        JOINED DATE
+                      <label className="block font-semibold text-[#9cbab6] uppercase tracking-wider mb-1">
+                        Department
+                      </label>
+                      <select
+                        value={formData.department_name}
+                        onChange={(e) => setFormData({ ...formData, department_name: e.target.value })}
+                        className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white focus:ring-2 focus:ring-[#38d4c5] focus:outline-none"
+                      >
+                        {DEPARTMENT_OPTIONS.map((d) => (
+                          <option key={d} value={d} className="bg-[#082321]">{d}</option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block font-semibold text-[#9cbab6] uppercase tracking-wider mb-1">
+                        Role Level / Designation
+                      </label>
+                      <select
+                        value={formData.role_level}
+                        onChange={(e) => setFormData({ ...formData, role_level: e.target.value })}
+                        className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white focus:ring-2 focus:ring-[#38d4c5] focus:outline-none"
+                      >
+                        {ROLE_OPTIONS.map((r) => (
+                          <option key={r} value={r} className="bg-[#082321]">{r}</option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-3">
+                    <div>
+                      <label className="block font-semibold text-[#9cbab6] uppercase tracking-wider mb-1">
+                        Joined Date
                       </label>
                       <input
                         type="date"
                         value={formData.joined_date}
                         onChange={(e) => setFormData({ ...formData, joined_date: e.target.value })}
-                        style={{
-                          width: '100%',
-                          backgroundColor: '#0c2e2a',
-                          border: '1px solid #164e48',
-                          borderRadius: '4px',
-                          color: '#ffffff',
-                          padding: '9px 12px',
-                          fontSize: '13px',
-                          outline: 'none',
-                          boxSizing: 'border-box',
-                        }}
+                        className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white focus:ring-2 focus:ring-[#38d4c5] focus:outline-none"
                       />
                     </div>
 
                     <div>
-                      <label style={{ display: 'block', fontSize: '10px', fontWeight: 800, color: '#94a3b8', marginBottom: '6px', letterSpacing: '0.05em' }}>
-                        DEPARTMENT NAME
-                      </label>
-                      <select
-                        value={formData.department_name}
-                        onChange={(e) => setFormData({ ...formData, department_name: e.target.value })}
-                        style={{
-                          width: '100%',
-                          backgroundColor: '#0c2e2a',
-                          border: '1px solid #164e48',
-                          borderRadius: '4px',
-                          color: '#ffffff',
-                          padding: '9px 12px',
-                          fontSize: '13px',
-                          outline: 'none',
-                          boxSizing: 'border-box',
-                          cursor: 'pointer',
-                        }}
-                      >
-                        <option value="" style={{ backgroundColor: '#041c19', color: '#ffffff' }}>Select</option>
-                        {DEPARTMENT_OPTIONS.map((dept) => (
-                          <option key={dept} value={dept} style={{ backgroundColor: '#041c19', color: '#ffffff' }}>
-                            {dept}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-
-                    <div>
-                      <label style={{ display: 'block', fontSize: '10px', fontWeight: 800, color: '#94a3b8', marginBottom: '6px', letterSpacing: '0.05em' }}>
-                        STAFF ROLE
-                      </label>
-                      <select
-                        value={formData.role_level}
-                        onChange={(e) => setFormData({ ...formData, role_level: e.target.value })}
-                        style={{
-                          width: '100%',
-                          backgroundColor: '#0c2e2a',
-                          border: '1px solid #164e48',
-                          borderRadius: '4px',
-                          color: '#ffffff',
-                          padding: '9px 12px',
-                          fontSize: '13px',
-                          outline: 'none',
-                          boxSizing: 'border-box',
-                          cursor: 'pointer',
-                        }}
-                      >
-                        {ROLE_OPTIONS.map((role) => (
-                          <option key={role} value={role} style={{ backgroundColor: '#041c19', color: '#ffffff' }}>
-                            {role}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  </div>
-
-                  {/* Row 2: Salary Type, Commission Percentage, Vehicle No, Staff Short Key */}
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr 1fr', gap: '16px' }}>
-                    <div>
-                      <label style={{ display: 'block', fontSize: '10px', fontWeight: 800, color: '#94a3b8', marginBottom: '6px', letterSpacing: '0.05em' }}>
-                        SALARY TYPE
+                      <label className="block font-semibold text-[#9cbab6] uppercase tracking-wider mb-1">
+                        Salary Type
                       </label>
                       <select
                         value={formData.salary_type}
                         onChange={(e) => setFormData({ ...formData, salary_type: e.target.value })}
-                        style={{
-                          width: '100%',
-                          backgroundColor: '#0c2e2a',
-                          border: '1px solid #164e48',
-                          borderRadius: '4px',
-                          color: '#ffffff',
-                          padding: '9px 12px',
-                          fontSize: '13px',
-                          outline: 'none',
-                          boxSizing: 'border-box',
-                          cursor: 'pointer',
-                        }}
+                        className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white focus:ring-2 focus:ring-[#38d4c5] focus:outline-none"
                       >
-                        <option value="" style={{ backgroundColor: '#041c19', color: '#ffffff' }}>Select</option>
-                        {SALARY_TYPE_OPTIONS.map((sal) => (
-                          <option key={sal} value={sal} style={{ backgroundColor: '#041c19', color: '#ffffff' }}>
-                            {sal}
-                          </option>
+                        {SALARY_TYPE_OPTIONS.map((s) => (
+                          <option key={s} value={s} className="bg-[#082321]">{s}</option>
                         ))}
                       </select>
                     </div>
 
                     <div>
-                      <label style={{ display: 'block', fontSize: '10px', fontWeight: 800, color: '#94a3b8', marginBottom: '6px', letterSpacing: '0.05em' }}>
-                        COMMISION PERCENTAGE
+                      <label className="block font-semibold text-[#9cbab6] uppercase tracking-wider mb-1">
+                        Commission Rate (%)
                       </label>
                       <input
                         type="number"
                         step="0.1"
-                        placeholder="Commission (%)"
-                        value={formData.commission_rate || ''}
-                        onChange={(e) => setFormData({ ...formData, commission_rate: parseFloat(e.target.value) || 0 })}
-                        style={{
-                          width: '100%',
-                          backgroundColor: '#0c2e2a',
-                          border: '1px solid #164e48',
-                          borderRadius: '4px',
-                          color: '#ffffff',
-                          padding: '9px 12px',
-                          fontSize: '13px',
-                          outline: 'none',
-                          boxSizing: 'border-box',
-                        }}
-                      />
-                    </div>
-
-                    <div>
-                      <label style={{ display: 'block', fontSize: '10px', fontWeight: 800, color: '#94a3b8', marginBottom: '6px', letterSpacing: '0.05em' }}>
-                        VEHICLE NO
-                      </label>
-                      <input
-                        type="text"
-                        placeholder="vehicle no (%)"
-                        value={formData.vehicle_no}
-                        onChange={(e) => setFormData({ ...formData, vehicle_no: e.target.value })}
-                        style={{
-                          width: '100%',
-                          backgroundColor: '#0c2e2a',
-                          border: '1px solid #164e48',
-                          borderRadius: '4px',
-                          color: '#ffffff',
-                          padding: '9px 12px',
-                          fontSize: '13px',
-                          outline: 'none',
-                          boxSizing: 'border-box',
-                        }}
-                      />
-                    </div>
-
-                    <div>
-                      <label style={{ display: 'block', fontSize: '10px', fontWeight: 800, color: '#94a3b8', marginBottom: '6px', letterSpacing: '0.05em' }}>
-                        STAFF SHORT KEY
-                      </label>
-                      <input
-                        type="text"
-                        placeholder=""
-                        value={formData.staff_short_key}
-                        onChange={(e) => setFormData({ ...formData, staff_short_key: e.target.value })}
-                        style={{
-                          width: '100%',
-                          backgroundColor: '#0c2e2a',
-                          border: '1px solid #164e48',
-                          borderRadius: '4px',
-                          color: '#ffffff',
-                          padding: '9px 12px',
-                          fontSize: '13px',
-                          outline: 'none',
-                          boxSizing: 'border-box',
-                        }}
+                        min="0"
+                        max="100"
+                        value={formData.commission_rate}
+                        onChange={(e) => setFormData({ ...formData, commission_rate: Number(e.target.value) })}
+                        className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm font-mono text-emerald-400 focus:ring-2 focus:ring-[#38d4c5] focus:outline-none"
                       />
                     </div>
                   </div>
+
+                  <div>
+                    <label className="block font-semibold text-[#9cbab6] uppercase tracking-wider mb-1">
+                      Assigned Vehicle Number
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="e.g. WP-CAD-1234"
+                      value={formData.vehicle_no}
+                      onChange={(e) => setFormData({ ...formData, vehicle_no: e.target.value })}
+                      className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm font-mono text-white focus:ring-2 focus:ring-[#38d4c5] focus:outline-none"
+                    />
+                  </div>
+
+                  <div className="pt-2 border-t border-[#164e48] space-y-2">
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={formData.sales_in}
+                        onChange={(e) => setFormData({ ...formData, sales_in: e.target.checked })}
+                        className="rounded border-[#164e48] text-[#38d4c5] focus:ring-0 bg-[#061e1c]"
+                      />
+                      <span>Authorized to perform Point of Sale (POS) and Counter Billing</span>
+                    </label>
+
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={formData.sales_target}
+                        onChange={(e) => setFormData({ ...formData, sales_target: e.target.checked })}
+                        className="rounded border-[#164e48] text-[#38d4c5] focus:ring-0 bg-[#061e1c]"
+                      />
+                      <span>Enforce Monthly Retail Sales Revenue Targets</span>
+                    </label>
+
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={formData.is_active}
+                        onChange={(e) => setFormData({ ...formData, is_active: e.target.checked })}
+                        className="rounded border-[#164e48] text-[#38d4c5] focus:ring-0 bg-[#061e1c]"
+                      />
+                      <span>Staff Account is Active</span>
+                    </label>
+                  </div>
                 </div>
               )}
+
+              {activeTab === 'branches' && (
+                <div className="space-y-3">
+                  <p className="text-[#9cbab6]">
+                    Select all branch stores where this staff member is authorized to access records and operate POS cash tills.
+                  </p>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2">
+                    {availableBranches.map((branchName) => {
+                      const isSelected = formData.branches.includes(branchName)
+                      return (
+                        <div
+                          key={branchName}
+                          onClick={() => handleToggleBranch(branchName)}
+                          className={`p-3 rounded-xl border flex items-center justify-between cursor-pointer transition-all ${
+                            isSelected
+                              ? 'bg-[#164e48] border-[#38d4c5] text-white shadow-sm'
+                              : 'bg-[#061e1c] border-[#164e48] text-[#9cbab6] hover:text-white'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2">
+                            <Building className="w-4 h-4 text-[#38d4c5]" />
+                            <span className="font-semibold">{branchName}</span>
+                          </div>
+                          <span className={`w-5 h-5 rounded-md flex items-center justify-center border ${
+                            isSelected ? 'bg-[#38d4c5] border-[#38d4c5] text-slate-950' : 'border-[#164e48]'
+                          }`}>
+                            {isSelected && <CheckCircle2 className="w-4 h-4" />}
+                          </span>
+                        </div>
+                      )
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* Submit Buttons */}
+              <div className="flex items-center justify-end gap-3 pt-4 border-t border-[#164e48]">
+                <button
+                  type="button"
+                  onClick={() => setShowModal(false)}
+                  className="px-4 py-2 rounded-xl bg-[#061e1c] text-[#9cbab6] hover:text-white border border-[#164e48]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={saveStaffMutation.isPending}
+                  className="px-5 py-2 rounded-xl bg-gradient-to-r from-teal-600 to-emerald-600 hover:from-teal-500 hover:to-emerald-500 text-white font-semibold flex items-center gap-2 shadow-lg shadow-teal-950/50"
+                >
+                  {saveStaffMutation.isPending && <RefreshCw className="w-4 h-4 animate-spin" />}
+                  <span>{isEditing ? 'Update Staff Profile' : 'Save Staff Member'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ─────────────────────────────────────────────────────────────
+          MODAL 3: Confirm Activate / Deactivate Modal
+      ───────────────────────────────────────────────────────────── */}
+      {statusConfirmStaff && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fade-in">
+          <div className="bg-[#082321] border border-[#164e48] w-full max-w-md rounded-2xl p-6 shadow-2xl space-y-4 text-[#e2f1ef] relative">
+            <div className="flex items-center gap-3 text-amber-400">
+              <AlertTriangle className="w-6 h-6" />
+              <h3 className="text-lg font-bold text-white">
+                {statusConfirmStaff.is_active ? 'Deactivate Staff Member?' : 'Activate Staff Member?'}
+              </h3>
+            </div>
+            <p className="text-sm text-[#9cbab6]">
+              Are you sure you want to {statusConfirmStaff.is_active ? 'deactivate' : 'activate'} staff member{' '}
+              <strong className="text-white">{statusConfirmStaff.first_name} {statusConfirmStaff.last_name || ''}</strong> (Code: {statusConfirmStaff.staff_code})?
+            </p>
+            <div className="flex items-center justify-end gap-3 pt-3 border-t border-[#164e48]">
+              <button
+                type="button"
+                onClick={() => setStatusConfirmStaff(null)}
+                className="px-4 py-2 rounded-xl bg-[#061e1c] text-[#9cbab6] hover:text-white border border-[#164e48] text-sm"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  toggleStatusMutation.mutate({
+                    id: statusConfirmStaff.id,
+                    is_active: !statusConfirmStaff.is_active,
+                  })
+                }
+                disabled={toggleStatusMutation.isPending}
+                className={`px-4 py-2 rounded-xl font-bold text-sm shadow-md ${
+                  statusConfirmStaff.is_active
+                    ? 'bg-rose-600 hover:bg-rose-500 text-white'
+                    : 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                }`}
+              >
+                {toggleStatusMutation.isPending ? 'Updating...' : statusConfirmStaff.is_active ? 'Yes, Deactivate' : 'Yes, Activate'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ─────────────────────────────────────────────────────────────
+          PRINTABLE TEMPLATE: Staff Directory Register
+      ───────────────────────────────────────────────────────────── */}
+      <div id="staff-directory-printable" className="hidden">
+        <div style={{ fontFamily: 'Arial, sans-serif', color: '#000', padding: '15mm' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: '2px solid #000', paddingBottom: '12px', marginBottom: '16px' }}>
+            <div>
+              <h1 style={{ fontSize: '20px', fontWeight: 'bold', margin: 0, textTransform: 'uppercase' }}>
+                Baby Bloom (Pvt) Ltd
+              </h1>
+              <p style={{ margin: '2px 0', fontSize: '11px', color: '#444' }}>
+                45/A Galle Road, Colombo 03, Sri Lanka &bull; Tel: +94 11 234 5678
+              </p>
+              <h2 style={{ fontSize: '14px', fontWeight: 'bold', margin: '8px 0 0', textTransform: 'uppercase', letterSpacing: '1px' }}>
+                Official Staff Personnel Directory
+              </h2>
+            </div>
+            <div style={{ textAlign: 'right', fontSize: '11px' }}>
+              <p style={{ margin: '2px 0' }}><strong>Total Employees:</strong> {filteredStaff.length}</p>
+              <p style={{ margin: '2px 0' }}><strong>Active:</strong> {filteredStaff.filter((s) => s.is_active).length}</p>
+              <p style={{ margin: '2px 0' }}><strong>Generated On:</strong> {new Date().toLocaleDateString()}</p>
+            </div>
+          </div>
+
+          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '10px' }}>
+            <thead>
+              <tr style={{ background: '#f5f5f5', borderBottom: '1.5px solid #000' }}>
+                <th style={{ padding: '6px 4px', textAlign: 'left', width: '8%' }}>Code</th>
+                <th style={{ padding: '6px 4px', textAlign: 'left', width: '22%' }}>Full Name</th>
+                <th style={{ padding: '6px 4px', textAlign: 'left', width: '15%' }}>Mobile</th>
+                <th style={{ padding: '6px 4px', textAlign: 'left', width: '15%' }}>Department</th>
+                <th style={{ padding: '6px 4px', textAlign: 'left', width: '15%' }}>Role</th>
+                <th style={{ padding: '6px 4px', textAlign: 'left', width: '15%' }}>Branches</th>
+                <th style={{ padding: '6px 4px', textAlign: 'center', width: '10%' }}>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filteredStaff.map((s) => (
+                <tr key={s.id} style={{ borderBottom: '1px solid #eee' }}>
+                  <td style={{ padding: '5px 4px', fontFamily: 'monospace', fontWeight: 'bold' }}>{s.staff_code}</td>
+                  <td style={{ padding: '5px 4px', fontWeight: 'bold' }}>{s.first_name} {s.last_name || ''}</td>
+                  <td style={{ padding: '5px 4px' }}>{s.mobile_number}</td>
+                  <td style={{ padding: '5px 4px' }}>{s.department_name || 'Sales'}</td>
+                  <td style={{ padding: '5px 4px' }}>{s.role_level || s.designation}</td>
+                  <td style={{ padding: '5px 4px' }}>{Array.isArray(s.branches) ? s.branches.join(', ') : s.branch_name}</td>
+                  <td style={{ padding: '5px 4px', textAlign: 'center', fontWeight: 'bold', color: s.is_active ? '#047857' : '#b91c1c' }}>
+                    {s.is_active ? 'ACTIVE' : 'INACTIVE'}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+
+          <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '48px', paddingTop: '16px', fontSize: '11px' }}>
+            <div style={{ textAlign: 'center', width: '28%', borderTop: '1px dashed #000', paddingTop: '4px' }}>
+              Prepared By (HR Administrator)
+            </div>
+            <div style={{ textAlign: 'center', width: '28%', borderTop: '1px dashed #000', paddingTop: '4px' }}>
+              Verified By (Internal Auditor)
+            </div>
+            <div style={{ textAlign: 'center', width: '28%', borderTop: '1px dashed #000', paddingTop: '4px' }}>
+              Approved By (Head of Operations / Director)
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* ─────────────────────────────────────────────────────────────
+          PRINTABLE TEMPLATE: Single Employee Bio Profile Dossier
+      ───────────────────────────────────────────────────────────── */}
+      {detailsModalStaff && (
+        <div id="staff-profile-printable" className="hidden">
+          <div style={{ fontFamily: 'Arial, sans-serif', color: '#000', padding: '15mm' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: '2px solid #000', paddingBottom: '12px', marginBottom: '16px' }}>
+              <div>
+                <h1 style={{ fontSize: '20px', fontWeight: 'bold', margin: 0, textTransform: 'uppercase' }}>
+                  Baby Bloom (Pvt) Ltd
+                </h1>
+                <p style={{ margin: '2px 0', fontSize: '11px', color: '#444' }}>
+                  45/A Galle Road, Colombo 03, Sri Lanka &bull; Tel: +94 11 234 5678
+                </p>
+                <h2 style={{ fontSize: '14px', fontWeight: 'bold', margin: '8px 0 0', textTransform: 'uppercase', letterSpacing: '1px' }}>
+                  Staff Profile & Security Clearance Dossier
+                </h2>
+              </div>
+              <div style={{ textAlign: 'right', fontSize: '11px' }}>
+                <p style={{ margin: '2px 0' }}><strong>Staff Code:</strong> {detailsModalStaff.staff_code}</p>
+                <p style={{ margin: '2px 0' }}><strong>Role:</strong> {detailsModalStaff.role_level || detailsModalStaff.designation}</p>
+                <p style={{ margin: '2px 0' }}><strong>Status:</strong> {detailsModalStaff.is_active ? 'ACTIVE' : 'INACTIVE'}</p>
+                <p style={{ margin: '2px 0' }}><strong>Printed:</strong> {new Date().toLocaleString()}</p>
+              </div>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px', marginBottom: '20px', fontSize: '11px' }}>
+              <div style={{ padding: '12px', background: '#f5f5f5', border: '1px solid #ddd' }}>
+                <h3 style={{ fontSize: '12px', fontWeight: 'bold', borderBottom: '1px solid #ccc', paddingBottom: '4px', margin: '0 0 8px' }}>
+                  Identity & Personal Details
+                </h3>
+                <p style={{ margin: '3px 0' }}><strong>Full Name:</strong> {detailsModalStaff.first_name} {detailsModalStaff.last_name || ''}</p>
+                <p style={{ margin: '3px 0' }}><strong>Nickname:</strong> {detailsModalStaff.nick_name || '—'}</p>
+                <p style={{ margin: '3px 0' }}><strong>NIC Number:</strong> {detailsModalStaff.nic || '—'}</p>
+                <p style={{ margin: '3px 0' }}><strong>Date of Birth:</strong> {detailsModalStaff.dob || '—'}</p>
+                <p style={{ margin: '3px 0' }}><strong>Gender:</strong> {detailsModalStaff.gender || 'MALE'}</p>
+                <p style={{ margin: '3px 0' }}><strong>Area:</strong> {detailsModalStaff.area || 'Colombo'}</p>
+              </div>
+
+              <div style={{ padding: '12px', background: '#f5f5f5', border: '1px solid #ddd' }}>
+                <h3 style={{ fontSize: '12px', fontWeight: 'bold', borderBottom: '1px solid #ccc', paddingBottom: '4px', margin: '0 0 8px' }}>
+                  Contact Information
+                </h3>
+                <p style={{ margin: '3px 0' }}><strong>Mobile No:</strong> {detailsModalStaff.mobile_number}</p>
+                <p style={{ margin: '3px 0' }}><strong>Telephone:</strong> {detailsModalStaff.telephone_no || '—'}</p>
+                <p style={{ margin: '3px 0' }}><strong>Email:</strong> {detailsModalStaff.email || '—'}</p>
+                <p style={{ margin: '3px 0' }}><strong>Address:</strong> {detailsModalStaff.address || '—'}</p>
+              </div>
+            </div>
+
+            <div style={{ padding: '12px', background: '#f5f5f5', border: '1px solid #ddd', marginBottom: '20px', fontSize: '11px' }}>
+              <h3 style={{ fontSize: '12px', fontWeight: 'bold', borderBottom: '1px solid #ccc', paddingBottom: '4px', margin: '0 0 8px' }}>
+                Employment, Branch Clearance & Compensation
+              </h3>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '8px' }}>
+                <p style={{ margin: '2px 0' }}><strong>Department:</strong> {detailsModalStaff.department_name}</p>
+                <p style={{ margin: '2px 0' }}><strong>Designation:</strong> {detailsModalStaff.role_level}</p>
+                <p style={{ margin: '2px 0' }}><strong>Date Joined:</strong> {detailsModalStaff.joined_date || '—'}</p>
+                <p style={{ margin: '2px 0' }}><strong>Salary Remuneration:</strong> {detailsModalStaff.salary_type || 'Monthly'}</p>
+                <p style={{ margin: '2px 0' }}><strong>Commission Rate:</strong> {Number(detailsModalStaff.commission_rate || 0)}%</p>
+                <p style={{ margin: '2px 0' }}><strong>Vehicle No:</strong> {detailsModalStaff.vehicle_no || '—'}</p>
+                <p style={{ margin: '2px 0' }}><strong>POS Billing Authorized:</strong> {detailsModalStaff.sales_in ? 'YES' : 'NO'}</p>
+                <p style={{ margin: '2px 0' }}><strong>Terminal Key:</strong> {detailsModalStaff.staff_short_key || '—'}</p>
+                <p style={{ margin: '2px 0' }}><strong>Clearance Branches:</strong> {Array.isArray(detailsModalStaff.branches) ? detailsModalStaff.branches.join(', ') : detailsModalStaff.branch_name}</p>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '60px', paddingTop: '16px', fontSize: '11px' }}>
+              <div style={{ textAlign: 'center', width: '30%', borderTop: '1px solid #000', paddingTop: '4px' }}>
+                HR Administrator
+              </div>
+              <div style={{ textAlign: 'center', width: '30%', borderTop: '1px solid #000', paddingTop: '4px' }}>
+                Head of Operations
+              </div>
+              <div style={{ textAlign: 'center', width: '30%', borderTop: '1px solid #000', paddingTop: '4px' }}>
+                Employee Signature & Date
+              </div>
             </div>
           </div>
         </div>
@@ -1390,5 +1903,4 @@ export const StaffPage: React.FC = () => {
     </div>
   )
 }
-
 export default StaffPage

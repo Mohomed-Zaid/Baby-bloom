@@ -1,7 +1,11 @@
 import { requireSupabase } from './client'
 import { isBackendOffline } from '../lib/supabase'
 import { currentCompanyId } from './masterData'
-import { getStoredChartAccountsList } from './chartOfAccounts'
+import { getStoredChartAccountsList, saveStoredChartAccountsList } from './chartOfAccounts'
+import { getStoredGlEntries, saveStoredGlEntries } from './generalLedger'
+import { logSystemAction } from './auditService'
+import { useBranchStore } from '../stores/branchStore'
+import { useAuthStore } from '../stores/authStore'
 import type {
   JournalEntry,
   DebitCreditNote,
@@ -152,10 +156,10 @@ export function getStoredJournalEntries(): JournalEntry[] {
     const raw = localStorage.getItem(STORAGE_KEY_JOURNALS)
     if (raw) {
       const parsed = JSON.parse(raw)
-      if (Array.isArray(parsed) && parsed.length > 0) return parsed as JournalEntry[]
+      if (Array.isArray(parsed)) return parsed as JournalEntry[]
     }
   } catch {}
-  return [...DEFAULT_MOCK_JOURNALS]
+  return []
 }
 
 export function saveStoredJournalEntries(list: JournalEntry[]): void {
@@ -169,10 +173,10 @@ export function getStoredDebitCreditNotes(): DebitCreditNote[] {
     const raw = localStorage.getItem(STORAGE_KEY_NOTES)
     if (raw) {
       const parsed = JSON.parse(raw)
-      if (Array.isArray(parsed) && parsed.length > 0) return parsed as DebitCreditNote[]
+      if (Array.isArray(parsed)) return parsed as DebitCreditNote[]
     }
   } catch {}
-  return [...DEFAULT_MOCK_NOTES]
+  return []
 }
 
 export function saveStoredDebitCreditNotes(list: DebitCreditNote[]): void {
@@ -184,6 +188,9 @@ export function saveStoredDebitCreditNotes(list: DebitCreditNote[]): void {
 // --- Journal Entries & Lines ---
 
 export async function fetchJournalEntries(branchId?: string): Promise<JournalEntry[]> {
+  const local = getStoredJournalEntries()
+  const coaMap = new Map(getStoredChartAccountsList().map((a) => [a.id, a]))
+
   if (!isBackendOffline()) {
     try {
       const companyId = await currentCompanyId()
@@ -204,28 +211,35 @@ export async function fetchJournalEntries(branchId?: string): Promise<JournalEnt
             >
           }
         >
-        const mapped = rows.map((entry) => ({
+        const mapped: JournalEntry[] = rows.map((entry) => ({
           ...entry,
-          lines: (entry.journal_entry_lines || []).map((line) => ({
-            account_id: line.account_id as string,
-            debit: Number(line.debit) || 0,
-            credit: Number(line.credit) || 0,
-            description: line.description as string | null,
-            account_code: line.chart_of_accounts?.account_code,
-            account_name: line.chart_of_accounts?.account_name,
-          })),
+          lines: (entry.journal_entry_lines || []).map((line) => {
+            const acc = coaMap.get(line.account_id as string)
+            return {
+              account_id: line.account_id as string,
+              debit: Number(line.debit) || 0,
+              credit: Number(line.credit) || 0,
+              description: line.description as string | null,
+              account_code: line.chart_of_accounts?.account_code || acc?.account_code,
+              account_name: line.chart_of_accounts?.account_name || acc?.account_name,
+            }
+          }),
         }))
-        saveStoredJournalEntries(mapped)
-        return mapped
+        // Merge remote + local unsynced entries without overwriting local drafts/posts
+        const remoteIds = new Set(mapped.map((m) => m.id))
+        const localOnly = local.filter((l) => !remoteIds.has(l.id))
+        const merged = [...mapped, ...localOnly].sort(
+          (a, b) => new Date(b.created_at || b.entry_date).getTime() - new Date(a.created_at || a.entry_date).getTime()
+        )
+        saveStoredJournalEntries(merged)
+        return branchId ? merged.filter((j) => j.branch_id === branchId) : merged
       }
     } catch (err) {
       console.warn('Supabase fetchJournalEntries error, using fallback:', err)
     }
   }
 
-  let local = getStoredJournalEntries()
-  if (branchId) local = local.filter((j) => j.branch_id === branchId)
-  return local
+  return branchId ? local.filter((j) => j.branch_id === branchId) : local
 }
 
 export async function createJournalEntry(payload: z.infer<typeof JournalEntrySchema>): Promise<JournalEntry> {
@@ -287,40 +301,61 @@ export async function createJournalEntry(payload: z.infer<typeof JournalEntrySch
   // Get account names/codes from stored chart of accounts
   const coaList = getStoredChartAccountsList()
   const coaMap = new Map(coaList.map((a) => [a.id, a]))
+  const mappedLines = valid.lines.map((l) => {
+    const acc = coaMap.get(l.account_id)
+    return {
+      account_id: l.account_id,
+      account_code: acc?.account_code || 'ACC',
+      account_name: acc?.account_name || 'Account',
+      debit: Number(l.debit) || 0,
+      credit: Number(l.credit) || 0,
+      description: l.description || valid.description,
+      partner_type: l.partner_type || 'none',
+      partner_id: l.partner_id || null,
+    }
+  })
 
-  const newEntry: JournalEntry = dbHeader ?? {
-    id: `je-${Date.now()}`,
-    company_id: companyId,
-    branch_id: valid.branch_id,
-    entry_number: entryNumber,
-    entry_date: entryDate,
-    description: valid.description,
-    reference_type: valid.reference_type || 'manual',
-    reference_id: null,
-    total_debit: totalDebit,
-    total_credit: totalCredit,
-    status: 'draft',
-    created_at: new Date().toISOString(),
-    created_by: null,
-    posted_at: null,
-    posted_by: null,
-    lines: valid.lines.map((l) => {
-      const acc = coaMap.get(l.account_id)
-      return {
-        account_id: l.account_id,
-        account_code: acc?.account_code || 'ACC',
-        account_name: acc?.account_name || 'Account',
-        debit: Number(l.debit) || 0,
-        credit: Number(l.credit) || 0,
-        description: l.description || valid.description,
-        partner_type: l.partner_type || 'none',
-        partner_id: l.partner_id || null,
-      }
+  const newEntry: JournalEntry = {
+    ...(dbHeader ?? {
+      id: `je-${Date.now()}`,
+      company_id: companyId,
+      branch_id: valid.branch_id,
+      entry_number: entryNumber,
+      entry_date: entryDate,
+      description: valid.description,
+      reference_type: valid.reference_type || 'manual',
+      reference_id: null,
+      total_debit: totalDebit,
+      total_credit: totalCredit,
+      status: 'draft' as const,
+      created_at: new Date().toISOString(),
+      created_by: useAuthStore.getState().user?.id || null,
+      posted_at: null,
+      posted_by: null,
     }),
+    lines: mappedLines,
   }
 
   localList.unshift(newEntry)
   saveStoredJournalEntries(localList)
+
+  await logSystemAction({
+    branchId: newEntry.branch_id,
+    eventType: 'other',
+    severity: 'info',
+    targetTable: 'journal_entries',
+    targetId: newEntry.id,
+    action: 'journal_entry_created',
+    title: `Created Journal Voucher ${newEntry.entry_number} (Draft)`,
+    details: {
+      entry_number: newEntry.entry_number,
+      description: newEntry.description,
+      total_debit: newEntry.total_debit,
+      total_credit: newEntry.total_credit,
+      line_count: mappedLines.length,
+    },
+  })
+
   return newEntry
 }
 
@@ -328,9 +363,79 @@ export async function postJournalEntryService(journalEntryId: string, userId: st
   const localList = getStoredJournalEntries()
   const entryIdx = localList.findIndex((j) => j.id === journalEntryId)
   if (entryIdx >= 0) {
-    localList[entryIdx]!.status = 'posted'
-    localList[entryIdx]!.posted_at = new Date().toISOString()
+    const je = localList[entryIdx]!
+    if (je.status === 'posted') return
+
+    const actorId = isUuid(userId) ? userId : (useAuthStore.getState().user?.id || null)
+    je.status = 'posted'
+    je.posted_at = new Date().toISOString()
+    je.posted_by = actorId
     saveStoredJournalEntries(localList)
+
+    // Synchronize to General Ledger & Chart of Accounts balances
+    try {
+      const coaList = getStoredChartAccountsList()
+      const coaMap = new Map(coaList.map((a) => [a.id, a]))
+      const branchName =
+        useBranchStore.getState().branches.find((b) => b.id === je.branch_id)?.name || 'Main Store'
+
+      const existingGl = getStoredGlEntries().filter(
+        (g) => !(g.reference_type === 'journal_entry' && g.reference_id === je.id)
+      )
+      const newGlRows = (je.lines || []).map((l, idx) => {
+        const acc = coaMap.get(l.account_id)
+        const debit = Number(l.debit) || 0
+        const credit = Number(l.credit) || 0
+
+        if (acc) {
+          const delta = acc.normal_balance === 'debit' ? debit - credit : credit - debit
+          acc.balance = Number(acc.balance || 0) + delta
+        }
+
+        return {
+          id: `gl-je-${je.id}-${idx}`,
+          entry_date: je.entry_date,
+          entry_type: 'journal',
+          reference_type: 'journal_entry',
+          reference_id: je.id,
+          reference_number: je.entry_number,
+          account_id: l.account_id,
+          account_code: acc?.account_code || l.account_code || 'JV',
+          account_name: acc?.account_name || l.account_name || 'General Journal Account',
+          account_type: acc?.account_type || 'asset',
+          normal_balance: (acc?.normal_balance || 'debit') as 'debit' | 'credit',
+          branch_id: je.branch_id,
+          branch_name: branchName,
+          debit,
+          credit,
+          narration: l.description || je.description,
+          created_at: new Date().toISOString(),
+        }
+      })
+
+      saveStoredGlEntries([...newGlRows, ...existingGl])
+      if (coaList.length > 0) {
+        saveStoredChartAccountsList(coaList)
+      }
+    } catch (err) {
+      console.warn('Failed to sync journal to GL/COA:', err)
+    }
+
+    await logSystemAction({
+      branchId: je.branch_id,
+      eventType: 'other',
+      severity: 'info',
+      targetTable: 'journal_entries',
+      targetId: je.id,
+      action: 'journal_entry_posted',
+      title: `Posted Journal Voucher ${je.entry_number} to General Ledger`,
+      newValues: {
+        entry_number: je.entry_number,
+        entry_date: je.entry_date,
+        total_debit: je.total_debit,
+        total_credit: je.total_credit,
+      },
+    })
   }
 
   if (!isBackendOffline() && isUuid(journalEntryId)) {

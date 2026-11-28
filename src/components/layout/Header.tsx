@@ -66,7 +66,6 @@ export function Header() {
         // ignore
       }
     }
-    localStorage.removeItem('bb_demo_user')
     sessionStorage.setItem('bb_logged_out', 'true')
     clearUser()
     clearBranch()

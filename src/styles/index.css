@@ -32,8 +32,16 @@ html, body, #root {
   min-width: 320px;
   min-height: 100%;
   margin: 0;
-  background: radial-gradient(circle at 50% 15%, #0e3b37 0%, #082321 45%, #031413 100%) fixed !important;
+  background: #ffffff;
   color: #e2e8f0;
+}
+@media screen {
+  html, body, #root {
+    background: radial-gradient(circle at 50% 15%, #0e3b37 0%, #082321 45%, #031413 100%) fixed !important;
+  }
+  .pos-shell {
+    background: radial-gradient(circle at 50% 25%, #0e3b37 0%, #082321 55%, #031413 100%) !important;
+  }
 }
 body { min-height: 100vh; }
 button, input { font: inherit; }
@@ -602,38 +610,58 @@ button:disabled { cursor: not-allowed; opacity: .45; }
    PRINT ARCHITECTURE: THERMAL DOCKET & A4 REPORTS
 ═══════════════════════════════════════════════════ */
 @media print {
-  /* 1. Global Reset for Clean Page Output */
-  html, body {
+  /* 1. Global Reset for Clean Page Output (remove dark app gradients, shells, borders, shadows) */
+  html,
+  body,
+  #root,
+  .app-shell,
+  .app-column,
+  .app-content,
+  .app-content > div,
+  .pos-shell,
+  div[style*="radial-gradient"] {
+    color-scheme: light !important;
     background: #ffffff !important;
+    background-image: none !important;
+    background-color: #ffffff !important;
+    background-attachment: scroll !important;
     color: #000000 !important;
     margin: 0 !important;
     padding: 0 !important;
     width: 100% !important;
     height: auto !important;
-    min-height: auto !important;
+    min-height: 0 !important;
+    border: none !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
     overflow: visible !important;
     font-size: 11pt;
   }
 
-  /* 2. Hide Web Chrome, Navigation, Sidebars & Modal Overlays */
+  /* 2. Hide Web Chrome, Navigation, Sidebars, Hidden Print Elements & POS UI Siblings */
   .no-print,
+  .print\:hidden,
   .sidebar,
   .header,
   .app-header,
+  .app-footer,
   .collapse-button,
   .sidebar-header-toggle,
   nav,
   aside,
-  button:not(.allow-print) {
+  button:not(.allow-print),
+  .pos-shell > *:not(.receipt-only),
+  .app-content > div:has(> .fixed.inset-0:not(.print\:hidden):not(.no-print)) > *:not(.fixed.inset-0) {
     display: none !important;
     visibility: hidden !important;
   }
 
-  /* 3. Modal Backdrop Reset during Print */
-  .fixed.inset-0,
-  div[class*="backdrop-blur"] {
+  /* 3. Printable Modal Backdrop Reset during Print (do NOT unhide .print:hidden or .no-print modals) */
+  .fixed.inset-0:not(.print\:hidden):not(.no-print),
+  div[class*="backdrop-blur"]:not(.print\:hidden):not(.no-print) {
     position: static !important;
-    background: transparent !important;
+    background: #ffffff !important;
+    background-image: none !important;
     backdrop-filter: none !important;
     padding: 0 !important;
     margin: 0 !important;
@@ -642,24 +670,27 @@ button:disabled { cursor: not-allowed; opacity: .45; }
     height: auto !important;
     display: block !important;
   }
-  .fixed.inset-0 > div,
-  .fixed.inset-0 > div > div {
+  .fixed.inset-0:not(.print\:hidden):not(.no-print) > div,
+  .fixed.inset-0:not(.print\:hidden):not(.no-print) > div > div,
+  .fixed.inset-0:not(.print\:hidden):not(.no-print) > div > div > div {
     max-width: 100% !important;
     width: 100% !important;
     max-height: none !important;
-    background: transparent !important;
+    background: #ffffff !important;
+    background-image: none !important;
     box-shadow: none !important;
     border: none !important;
+    border-radius: 0 !important;
     overflow: visible !important;
     padding: 0 !important;
   }
 
   /* 4. Dedicated 80mm / 76mm Continuous Thermal Receipt Docket */
+  .receipt-only,
   .thermal-receipt-docket,
   #z-report-thermal-receipt,
   .pos-receipt-print,
-  .return-slip-print,
-  .receipt-only {
+  .return-slip-print {
     display: block !important;
     visibility: visible !important;
     position: absolute !important;
@@ -671,22 +702,29 @@ button:disabled { cursor: not-allowed; opacity: .45; }
     padding: 2mm 3mm !important;
     box-shadow: none !important;
     border: none !important;
+    border-radius: 0 !important;
     background: #ffffff !important;
+    background-color: #ffffff !important;
+    background-image: none !important;
     color: #000000 !important;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif !important;
     line-height: 1.25 !important;
-    -webkit-print-color-adjust: exact !important;
-    print-color-adjust: exact !important;
     z-index: 9999999 !important;
   }
   .thermal-receipt-docket *,
   #z-report-thermal-receipt *,
   .pos-receipt-print *,
-  .return-slip-print *,
-  .receipt-only * {
+  .return-slip-print * {
     visibility: visible !important;
     color: #000000 !important;
     background: transparent !important;
+    background-color: transparent !important;
+  }
+  .receipt-only > .thermal-receipt-docket {
+    position: static !important;
+    background: #ffffff !important;
+    background-color: #ffffff !important;
+    padding: 0 !important;
   }
 
   /* 5. Standard A4 Reports, Vouchers & Shift Reconciliation Summaries */
@@ -699,6 +737,7 @@ button:disabled { cursor: not-allowed; opacity: .45; }
   #refund-voucher-printable,
   #product-catalog-printable,
   #current-stock-printable,
+  #single-stock-card-printable,
   #stock-locations-printable,
   .printable-report,
   .print-document,
@@ -716,6 +755,51 @@ button:disabled { cursor: not-allowed; opacity: .45; }
   #stock-write-off-register-printable,
   #stock-movements-register-printable,
   #stock-movement-voucher-printable,
+  #purchase-grn-printable,
+  #purchase-return-voucher-printable,
+  #purchase-returns-register-printable,
+  #customer-order-waybill-printable,
+  #customer-orders-register-printable,
+  #customer-statement-printable,
+  #customer-balances-register-printable,
+  #customer-receivables-register-printable,
+  #customer-receipts-register-printable,
+  #customer-receipt-voucher-printable,
+  #supplier-statement-printable,
+  #supplier-balances-register-printable,
+  #vendor-payables-register-printable,
+  #supplier-payments-register-printable,
+  #supplier-payment-voucher-printable,
+  #cash-book-statement-printable,
+  #cash-book-voucher-printable,
+  #bank-reconciliation-statement-printable,
+  #bank-reconciliation-report-printable,
+  #chart-of-accounts-printable,
+  #account-details-statement-printable,
+  #coa-register-printable,
+  #user-privilege-matrix-printable,
+  #staff-directory-printable,
+  #staff-profile-printable,
+  #branch-directory-printable,
+  #branch-profile-printable,
+  #shift-reconciliation-printable,
+  #shift-register-printable,
+  #security-audit-trail-printable,
+  #audit-trail-printable,
+  #income-expense-voucher-printable,
+  #income-expense-register-printable,
+  #petty-cash-voucher-printable,
+  #petty-cash-register-printable,
+  #petty-cash-summary-printable,
+  #general-ledger-printable,
+  #gl-account-summary-printable,
+  #gl-journal-voucher-printable,
+  #journal-voucher-printable,
+  #journal-register-printable,
+  #cheque-leaf-printable,
+  #cheques-register-printable,
+  #day-book-balance-report-printable,
+  #financial-reports-printable,
   .barcode-print-sheet {
     display: block !important;
     visibility: visible !important;
@@ -743,6 +827,7 @@ button:disabled { cursor: not-allowed; opacity: .45; }
   #refund-voucher-printable *,
   #product-catalog-printable *,
   #current-stock-printable *,
+  #single-stock-card-printable *,
   #stock-locations-printable *,
   .printable-report *,
   .print-document *,
@@ -760,6 +845,51 @@ button:disabled { cursor: not-allowed; opacity: .45; }
   #stock-write-off-register-printable *,
   #stock-movements-register-printable *,
   #stock-movement-voucher-printable *,
+  #purchase-grn-printable *,
+  #purchase-return-voucher-printable *,
+  #purchase-returns-register-printable *,
+  #customer-order-waybill-printable *,
+  #customer-orders-register-printable *,
+  #customer-statement-printable *,
+  #customer-balances-register-printable *,
+  #customer-receivables-register-printable *,
+  #customer-receipts-register-printable *,
+  #customer-receipt-voucher-printable *,
+  #supplier-statement-printable *,
+  #supplier-balances-register-printable *,
+  #vendor-payables-register-printable *,
+  #supplier-payments-register-printable *,
+  #supplier-payment-voucher-printable *,
+  #cash-book-statement-printable *,
+  #cash-book-voucher-printable *,
+  #bank-reconciliation-statement-printable *,
+  #bank-reconciliation-report-printable *,
+  #chart-of-accounts-printable *,
+  #account-details-statement-printable *,
+  #coa-register-printable *,
+  #user-privilege-matrix-printable *,
+  #staff-directory-printable *,
+  #staff-profile-printable *,
+  #branch-directory-printable *,
+  #branch-profile-printable *,
+  #shift-reconciliation-printable *,
+  #shift-register-printable *,
+  #security-audit-trail-printable *,
+  #audit-trail-printable *,
+  #income-expense-voucher-printable *,
+  #income-expense-register-printable *,
+  #petty-cash-voucher-printable *,
+  #petty-cash-register-printable *,
+  #petty-cash-summary-printable *,
+  #general-ledger-printable *,
+  #gl-account-summary-printable *,
+  #gl-journal-voucher-printable *,
+  #journal-voucher-printable *,
+  #journal-register-printable *,
+  #cheque-leaf-printable *,
+  #cheques-register-printable *,
+  #day-book-balance-report-printable *,
+  #financial-reports-printable *,
   .barcode-print-sheet * {
     visibility: visible !important;
     color: #000000 !important;

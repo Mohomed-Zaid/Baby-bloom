@@ -646,12 +646,28 @@ export async function listChartOfAccounts(
     accounts = local
   }
 
+  // Enrich with live GL closing balances
+  const liveBalanceMap = new Map<string, number>()
+  try {
+    const { fetchLedgerSummaryByAccount } = await import('./generalLedger')
+    const todayStr = new Date().toISOString().slice(0, 10)
+    const summary = await fetchLedgerSummaryByAccount('2000-01-01', todayStr)
+    for (const s of summary) {
+      const signed =
+        s.normal_balance === 'debit'
+          ? Number(s.closing_debit || 0) - Number(s.closing_credit || 0)
+          : Number(s.closing_credit || 0) - Number(s.closing_debit || 0)
+      liveBalanceMap.set(s.account_id, signed)
+    }
+  } catch {}
+
   // Enrich with parent codes/names
   const accountIdMap = new Map<string, ChartOfAccount>()
   accounts.forEach((a) => accountIdMap.set(a.id, a))
 
   const enriched: ChartOfAccountNode[] = accounts.map((a) => ({
     ...a,
+    balance: liveBalanceMap.has(a.id) ? liveBalanceMap.get(a.id) : (a as ChartOfAccountNode).balance || 0,
     parent_name: a.parent_account_id ? accountIdMap.get(a.parent_account_id)?.account_name : undefined,
     parent_code: a.parent_account_id ? accountIdMap.get(a.parent_account_id)?.account_code : undefined,
     children: [],
@@ -1108,7 +1124,8 @@ export async function saveAccountMapping(
 
 // ── 7. Fetch Recent Account Transactions / Ledger Audit ──────────────────────
 export async function fetchAccountLedgerDetails(
-  accountId: string
+  accountId: string,
+  accountCode?: string
 ): Promise<AccountLedgerEntry[]> {
   if (!isBackendOffline() && isUuid(accountId)) {
     try {
@@ -1131,7 +1148,7 @@ export async function fetchAccountLedgerDetails(
         .order('created_at', { ascending: false })
         .limit(40)
 
-      if (!error && data) {
+      if (!error && data && data.length > 0) {
         return ((data ?? []) as any[]).map((r) => ({
           id: r.id,
           entry_date: r.journal_entries?.entry_date || '',
@@ -1147,5 +1164,28 @@ export async function fetchAccountLedgerDetails(
     }
   }
 
-  return []
+  // Live General Ledger drill-down for this account
+  try {
+    const { fetchGeneralLedgerReport } = await import('./generalLedger')
+    const todayStr = new Date().toISOString().slice(0, 10)
+    const report = await fetchGeneralLedgerReport({
+      accountId,
+      dateFrom: '2000-01-01',
+      dateTo: todayStr,
+    })
+    return (report.transactions || [])
+      .filter((tx) => !accountCode || !tx.account_code || tx.account_code === accountCode || tx.account_id === accountId)
+      .map((tx) => ({
+        id: tx.id,
+        entry_date: tx.entry_date,
+        journal_number: tx.reference_number || tx.id,
+        entry_type: tx.entry_type,
+        description: tx.narration,
+        debit: Number(tx.debit) || 0,
+        credit: Number(tx.credit) || 0,
+      }))
+      .reverse()
+  } catch {
+    return []
+  }
 }

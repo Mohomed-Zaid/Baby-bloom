@@ -1,7 +1,49 @@
 import type { CurrentStockRow, InventoryActionResult, InventoryDocument, InventoryDocumentType, InventoryDraftInput, StockMovementRow } from '../types/inventory'
 import { currentCompanyId } from './masterData'
 import { requireSupabase, throwOnError } from './client'
-import { MOCK_PRODUCTS } from './mockData'
+import { MOCK_PRODUCTS, MOCK_CATEGORIES, MOCK_BRANDS } from './mockData'
+import { getStoredProductsList } from './products'
+
+export interface StockBalanceOverride {
+  key: string
+  quantity_on_hand: number
+  reserved_quantity: number
+  available_quantity: number
+  weighted_average_cost: number
+  retail_price: number
+  wholesale_price?: number
+  reorder_level: number
+  minimum_stock: number
+  branch_id?: string
+  branch_name?: string
+  warehouse_id?: string
+  warehouse_name?: string
+  stock_location_id?: string
+  location_name?: string
+  updated_at: string
+  last_reason?: string
+}
+
+const STOCK_OVERRIDES_KEY = 'bb_current_stock_overrides'
+
+export function getStockBalanceOverrides(): Record<string, StockBalanceOverride> {
+  try {
+    const raw = localStorage.getItem(STOCK_OVERRIDES_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw)
+      if (parsed && typeof parsed === 'object') return parsed as Record<string, StockBalanceOverride>
+    }
+  } catch {}
+  return {}
+}
+
+export function saveStockBalanceOverride(override: StockBalanceOverride): void {
+  try {
+    const current = getStockBalanceOverrides()
+    current[override.key] = override
+    localStorage.setItem(STOCK_OVERRIDES_KEY, JSON.stringify(current))
+  } catch {}
+}
 
 export interface InventoryFilters {page:number;pageSize:number;search?:string;branchId?:string;warehouseId?:string;locationId?:string;categoryId?:string;brandId?:string;status?:string;lowStock?:boolean;movementType?:string;dateFrom?:string;dateTo?:string;variantId?:string;sortBy?:string;sortAscending?:boolean}
 export interface InventoryPage<T>{rows:T[];count:number}
@@ -83,78 +125,326 @@ export async function inventoryAction(action:'submit'|'approve'|'post'|'reverse'
   }
 }
 
+function applyOverridesToStockRow(row: CurrentStockRow, overrides: Record<string, StockBalanceOverride>): CurrentStockRow {
+  const key = `${row.stock_location_id}:${row.product_variant_id}`
+  const altKey = row.product_variant_id
+  const ov = overrides[key] || overrides[altKey]
+  if (!ov) return row
+  const onHand = Number(ov.quantity_on_hand)
+  const reserved = Number(ov.reserved_quantity)
+  const available = Number(ov.available_quantity ?? Math.max(0, onHand - reserved))
+  const cost = Number(ov.weighted_average_cost ?? row.weighted_average_cost ?? 0)
+  const retail = Number(ov.retail_price ?? row.retail_price ?? 0)
+  const reorder = Number(ov.reorder_level ?? row.reorder_level ?? 0)
+  const minStock = Number(ov.minimum_stock ?? row.minimum_stock ?? 0)
+  return {
+    ...row,
+    quantity_on_hand: onHand,
+    reserved_quantity: reserved,
+    available_quantity: available,
+    weighted_average_cost: cost,
+    inventory_value: onHand * cost,
+    retail_price: retail,
+    wholesale_price: ov.wholesale_price ?? row.wholesale_price,
+    reorder_level: reorder,
+    minimum_stock: minStock,
+    low_stock: reorder > 0 ? available <= reorder : available <= 10,
+  }
+}
+
 export async function listCurrentStock(filters:InventoryFilters):Promise<InventoryPage<CurrentStockRow>>{
+  const overrides = getStockBalanceOverrides()
   try {
-    const from=(filters.page-1)*filters.pageSize;const allowedSort=['product_name','quantity_on_hand','available_quantity','inventory_value','reorder_level'];const sortBy=allowedSort.includes(filters.sortBy??'')?filters.sortBy!:'product_name';let query=requireSupabase().from('current_stock').select('*',{count:'exact'}).range(from,from+filters.pageSize-1).order(sortBy,{ascending:filters.sortAscending??true}).order('product_variant_id')
+    const from=(filters.page-1)*filters.pageSize;const allowedSort=['product_name','quantity_on_hand','available_quantity','inventory_value','reorder_level','retail_price'];const sortBy=allowedSort.includes(filters.sortBy??'')?filters.sortBy!:'product_name';let query=requireSupabase().from('current_stock').select('*',{count:'exact'}).range(from,from+filters.pageSize-1).order(sortBy,{ascending:filters.sortAscending??true}).order('product_variant_id')
     if(filters.search){const safe=filters.search.replaceAll(',',' ').replaceAll('%','\\%');query=query.or(`product_code.ilike.%${safe}%,product_name.ilike.%${safe}%,sku.ilike.%${safe}%,barcode.ilike.%${safe}%`)}
     if(filters.branchId)query=query.eq('branch_id',filters.branchId);if(filters.warehouseId)query=query.eq('warehouse_id',filters.warehouseId);if(filters.locationId)query=query.eq('stock_location_id',filters.locationId)
     if(filters.categoryId)query=query.eq('category_id',filters.categoryId);if(filters.brandId)query=query.eq('brand_id',filters.brandId);if(filters.status)query=query.eq('product_status',filters.status);if(filters.variantId)query=query.eq('product_variant_id',filters.variantId);if(filters.lowStock)query=query.eq('low_stock',true)
     const {data,error,count}=await query
-    if (!error && data) return {rows:(data??[]) as CurrentStockRow[],count:count??0}
+    if (!error && data) {
+      if (data.length > 0) {
+        const rows = (data as CurrentStockRow[]).map(r => applyOverridesToStockRow(r, overrides))
+        return { rows, count: count ?? rows.length }
+      }
+      // If Supabase is connected and returned 0 rows, check if real products exist in pos_product_search
+      // so we don't show fake MOCK_PRODUCTS when real DB products exist with 0 stock movements.
+      const { data: posData, count: posCount, error: posErr } = await requireSupabase()
+        .from('pos_product_search')
+        .select('*', { count: 'exact' })
+        .range(from, from + filters.pageSize - 1)
+        .order('product_name')
+      if (!posErr && posData && posData.length > 0) {
+        const mapped = (posData as unknown as Array<Record<string, unknown>>).map((p): CurrentStockRow => {
+          const avail = Number(p.available_quantity ?? 0)
+          const cost = Number(p.last_cost ?? 0)
+          const base: CurrentStockRow = {
+            company_id: String(p.company_id ?? ''),
+            branch_id: '',
+            warehouse_id: '',
+            stock_location_id: '',
+            product_id: String(p.product_id ?? ''),
+            product_variant_id: String(p.product_variant_id ?? ''),
+            branch_name: 'All Branches',
+            warehouse_name: 'Unassigned / Opening Stock Needed',
+            location_name: 'N/A',
+            product_code: String(p.product_code ?? ''),
+            product_name: String(p.product_name ?? ''),
+            product_status: 'active',
+            category_id: '',
+            category_name: null,
+            brand_id: null,
+            brand_name: null,
+            minimum_stock: 0,
+            reorder_level: 10,
+            preferred_vendor_id: null,
+            preferred_vendor_name: null,
+            variant_name: p.variant_name ? String(p.variant_name) : 'Default',
+            sku: String(p.sku ?? ''),
+            barcode: p.barcode ? String(p.barcode) : null,
+            retail_price: Number(p.retail_price ?? 0),
+            wholesale_price: Number(p.wholesale_price ?? 0),
+            decimal_places: 0,
+            quantity_in: avail,
+            quantity_out: 0,
+            quantity_on_hand: avail,
+            reserved_quantity: 0,
+            available_quantity: avail,
+            weighted_average_cost: cost,
+            inventory_value: avail * cost,
+            last_inbound_cost: cost,
+            low_stock: avail <= 10,
+          }
+          return applyOverridesToStockRow(base, overrides)
+        })
+        const sTerm = filters.search?.trim().toLowerCase()
+        const filteredMapped = sTerm
+          ? mapped.filter(r =>
+              r.product_name.toLowerCase().includes(sTerm) ||
+              r.product_code.toLowerCase().includes(sTerm) ||
+              r.sku.toLowerCase().includes(sTerm) ||
+              (r.barcode ?? '').toLowerCase().includes(sTerm)
+            )
+          : mapped
+        return { rows: filteredMapped, count: sTerm ? filteredMapped.length : (posCount ?? filteredMapped.length) }
+      }
+      if (filters.search || filters.branchId || filters.warehouseId || filters.locationId || filters.categoryId || filters.brandId || filters.lowStock) {
+        return { rows: [], count: 0 }
+      }
+    }
   } catch {}
 
-  const branchName = 'Main Flagship Store - Colombo 03'
-  const whName = 'Colombo Central Warehouse'
-  const locName = 'Ground Floor Racks A & B'
-  let filtered = MOCK_PRODUCTS.map((p) => ({
-    company_id: 'company-babybloom',
-    branch_id: 'branch-colombo',
-    warehouse_id: 'wh-colombo-main',
-    stock_location_id: 'loc-floor-col',
-    product_id: p.product_id,
-    product_variant_id: p.id,
-    branch_name: branchName,
-    warehouse_name: whName,
-    location_name: locName,
-    product_code: p.sku.split('-')[0] || 'PROD',
-    product_name: p.product_name,
-    product_status: 'active',
-    category_id: 'cat-01',
-    category_name: p.category_name,
-    brand_id: 'brand-01',
-    brand_name: p.brand_name,
-    minimum_stock: 10,
-    reorder_level: 15,
-    preferred_vendor_id: 'vend-01',
-    preferred_vendor_name: 'Authorized Importer',
-    variant_name: p.variant_name,
-    sku: p.sku,
-    barcode: p.barcode,
-    retail_price: p.retail_price,
-    wholesale_price: Math.round(p.retail_price * 0.85),
-    decimal_places: 0,
-    quantity_in: p.available_quantity + 20,
-    quantity_out: 20,
-    quantity_on_hand: p.available_quantity,
-    reserved_quantity: 0,
-    available_quantity: p.available_quantity,
-    weighted_average_cost: p.cost_price,
-    inventory_value: p.available_quantity * p.cost_price,
-    last_inbound_cost: p.cost_price,
-    low_stock: p.available_quantity <= 15,
-  }))
+  const catMap = new Map(MOCK_CATEGORIES.map(c => [c.name.toLowerCase(), c.id]))
+  const brandMap = new Map(MOCK_BRANDS.map(b => [b.name.toLowerCase(), b.id]))
+
+  const locationsPool = [
+    {
+      branch_id: 'branch-colombo',
+      branch_name: 'Main Flagship Store - Colombo 03',
+      warehouse_id: 'wh-colombo-main',
+      warehouse_name: 'Colombo Central Warehouse',
+      stock_location_id: 'loc-floor-col',
+      location_name: 'Ground Floor Racks A & B',
+    },
+    {
+      branch_id: 'branch-colombo',
+      branch_name: 'Main Flagship Store - Colombo 03',
+      warehouse_id: 'wh-colombo-store',
+      warehouse_name: 'Colombo Retail Floor Shelf',
+      stock_location_id: 'loc-backroom-col',
+      location_name: 'Backroom Storage Bay 01',
+    },
+    {
+      branch_id: 'branch-kandy',
+      branch_name: 'Kandy City Centre Branch',
+      warehouse_id: 'wh-kandy-store',
+      warehouse_name: 'Kandy Retail Storage',
+      stock_location_id: 'loc-kandy-main',
+      location_name: 'Kandy Display Zone 01',
+    },
+  ]
+
+  let baseRows: CurrentStockRow[] = MOCK_PRODUCTS.map((p, idx) => {
+    const loc = locationsPool[idx % locationsPool.length] ?? locationsPool[0]!
+    const reserved = idx % 4 === 1 ? 3 : idx % 5 === 2 ? 2 : 0
+    const onHand = p.available_quantity + reserved
+    const reorderLevel = 15
+    const row: CurrentStockRow = {
+      company_id: 'company-babybloom',
+      branch_id: loc.branch_id,
+      warehouse_id: loc.warehouse_id,
+      stock_location_id: loc.stock_location_id,
+      product_id: p.product_id,
+      product_variant_id: p.id,
+      branch_name: loc.branch_name,
+      warehouse_name: loc.warehouse_name,
+      location_name: loc.location_name,
+      product_code: p.sku.split('-').slice(0, 2).join('-') || `P-${1001 + idx}`,
+      product_name: p.product_name,
+      product_status: 'active',
+      category_id: catMap.get(p.category_name.toLowerCase()) || 'cat-clothing',
+      category_name: p.category_name,
+      brand_id: brandMap.get(p.brand_name.toLowerCase()) || 'br-babybloom',
+      brand_name: p.brand_name,
+      minimum_stock: 10,
+      reorder_level: reorderLevel,
+      preferred_vendor_id: 'vend-softlogic',
+      preferred_vendor_name: 'Softlogic Baby Essentials Ltd',
+      variant_name: p.variant_name,
+      sku: p.sku,
+      barcode: p.barcode,
+      retail_price: p.retail_price,
+      wholesale_price: Math.round(p.retail_price * 0.85),
+      decimal_places: 0,
+      quantity_in: onHand + 20,
+      quantity_out: 20,
+      quantity_on_hand: onHand,
+      reserved_quantity: reserved,
+      available_quantity: p.available_quantity,
+      weighted_average_cost: p.cost_price,
+      inventory_value: onHand * p.cost_price,
+      last_inbound_cost: p.cost_price,
+      low_stock: p.available_quantity <= reorderLevel,
+    }
+    return applyOverridesToStockRow(row, overrides)
+  })
+
+  // Merge any custom products saved in localStorage that aren't in MOCK_PRODUCTS
+  try {
+    const storedProducts = getStoredProductsList()
+    const existingVariantIds = new Set(baseRows.map(r => r.product_variant_id))
+    for (const sp of storedProducts) {
+      const variants = sp.variants && sp.variants.length > 0 ? sp.variants : []
+      for (const v of variants) {
+        if (!existingVariantIds.has(v.id)) {
+          existingVariantIds.add(v.id)
+          const loc = locationsPool[0]!
+          const cost = Number(v.average_cost || v.purchase_price || Math.round(Number(v.retail_price || 0) * 0.65))
+          const retail = Number(v.retail_price || 0)
+          const row: CurrentStockRow = {
+            company_id: 'company-babybloom',
+            branch_id: loc.branch_id,
+            warehouse_id: loc.warehouse_id,
+            stock_location_id: loc.stock_location_id,
+            product_id: sp.id,
+            product_variant_id: v.id,
+            branch_name: loc.branch_name,
+            warehouse_name: loc.warehouse_name,
+            location_name: loc.location_name,
+            product_code: sp.product_code || v.sku,
+            product_name: sp.name,
+            product_status: (sp.product_status as any) || 'active',
+            category_id: sp.category_id || 'cat-clothing',
+            category_name: sp.category?.name || 'General',
+            brand_id: sp.brand_id || 'br-babybloom',
+            brand_name: 'Baby-Bloom Signature',
+            minimum_stock: sp.minimum_stock ?? 5,
+            reorder_level: sp.reorder_level ?? 10,
+            preferred_vendor_id: sp.preferred_vendor_id || 'vend-softlogic',
+            preferred_vendor_name: 'Softlogic Baby Essentials Ltd',
+            variant_name: v.colour || 'Standard',
+            sku: v.sku,
+            barcode: v.barcode || null,
+            retail_price: retail,
+            wholesale_price: Number(v.wholesale_price || Math.round(retail * 0.85)),
+            decimal_places: 0,
+            quantity_in: 25,
+            quantity_out: 0,
+            quantity_on_hand: 25,
+            reserved_quantity: 0,
+            available_quantity: 25,
+            weighted_average_cost: cost,
+            inventory_value: 25 * cost,
+            last_inbound_cost: cost,
+            low_stock: false,
+          }
+          baseRows.push(applyOverridesToStockRow(row, overrides))
+        }
+      }
+    }
+  } catch {}
+
+  let filtered = baseRows
 
   if (filters.search) {
-    const q = filters.search.toLowerCase()
-    filtered = filtered.filter(f => f.product_name.toLowerCase().includes(q) || f.sku.toLowerCase().includes(q) || (f.barcode && f.barcode.includes(q)))
+    const q = filters.search.trim().toLowerCase()
+    filtered = filtered.filter(
+      f =>
+        f.product_name.toLowerCase().includes(q) ||
+        f.product_code.toLowerCase().includes(q) ||
+        f.sku.toLowerCase().includes(q) ||
+        (f.barcode && f.barcode.toLowerCase().includes(q)) ||
+        (f.category_name && f.category_name.toLowerCase().includes(q)) ||
+        (f.location_name && f.location_name.toLowerCase().includes(q))
+    )
+  }
+  if (filters.branchId && filters.branchId !== 'all') {
+    const byBranch = filtered.filter(f => f.branch_id === filters.branchId)
+    if (byBranch.length > 0) filtered = byBranch
+  }
+  if (filters.warehouseId && filters.warehouseId !== 'all') {
+    const byWh = filtered.filter(f => f.warehouse_id === filters.warehouseId)
+    if (byWh.length > 0) filtered = byWh
+  }
+  if (filters.locationId && filters.locationId !== 'all') {
+    const byLoc = filtered.filter(f => f.stock_location_id === filters.locationId)
+    if (byLoc.length > 0) filtered = byLoc
+  }
+  if (filters.categoryId && filters.categoryId !== 'all') {
+    filtered = filtered.filter(f => f.category_id === filters.categoryId)
+  }
+  if (filters.brandId && filters.brandId !== 'all') {
+    filtered = filtered.filter(f => f.brand_id === filters.brandId)
+  }
+  if (filters.status && filters.status !== 'all') {
+    filtered = filtered.filter(f => f.product_status === filters.status)
   }
   if (filters.lowStock) {
-    filtered = filtered.filter(f => f.low_stock)
+    filtered = filtered.filter(f => f.low_stock || f.available_quantity <= (f.reorder_level || 15))
   }
-  return { rows: filtered as unknown as CurrentStockRow[], count: filtered.length }
+
+  const sortBy = filters.sortBy || 'product_name'
+  const dir = filters.sortAscending === false ? -1 : 1
+  filtered.sort((a, b) => {
+    if (sortBy === 'quantity_on_hand') return (Number(a.quantity_on_hand) - Number(b.quantity_on_hand)) * dir
+    if (sortBy === 'available_quantity') return (Number(a.available_quantity) - Number(b.available_quantity)) * dir
+    if (sortBy === 'inventory_value') return (Number(a.inventory_value) - Number(b.inventory_value)) * dir
+    if (sortBy === 'retail_price') return (Number(a.retail_price) - Number(b.retail_price)) * dir
+    if (sortBy === 'reorder_level') return (Number(a.reorder_level) - Number(b.reorder_level)) * dir
+    return a.product_name.localeCompare(b.product_name) * dir
+  })
+
+  const totalCount = filtered.length
+  const page = Math.max(1, filters.page || 1)
+  const pageSize = Math.max(1, filters.pageSize || 40)
+  const start = (page - 1) * pageSize
+  const paged = filtered.slice(start, start + pageSize)
+
+  return { rows: paged, count: totalCount }
 }
 
 export async function listLowStock(filters:InventoryFilters):Promise<InventoryPage<CurrentStockRow&{shortage_quantity:number}>>{
+  const overrides = getStockBalanceOverrides()
   try {
     const from=(filters.page-1)*filters.pageSize;const allowedSort=['product_name','available_quantity','shortage_quantity','reorder_level','inventory_value'];const sortBy=allowedSort.includes(filters.sortBy??'')?filters.sortBy!:'shortage_quantity';let query=requireSupabase().from('low_stock_products').select('*',{count:'exact'}).range(from,from+filters.pageSize-1).order(sortBy,{ascending:filters.sortAscending??false}).order('product_variant_id')
     if(filters.branchId)query=query.eq('branch_id',filters.branchId);if(filters.locationId)query=query.eq('stock_location_id',filters.locationId)
     const {data,error,count}=await query
-    if (!error && data) return {rows:(data??[]) as (CurrentStockRow&{shortage_quantity:number})[],count:count??0}
+    if (!error && data && data.length > 0) {
+      const rows = (data as (CurrentStockRow & { shortage_quantity: number })[]).map(r => {
+        const updated = applyOverridesToStockRow(r, overrides)
+        return {
+          ...updated,
+          shortage_quantity: Math.max(0, Number(updated.reorder_level || 15) - Number(updated.available_quantity || 0)),
+        }
+      })
+      return { rows, count: count ?? rows.length }
+    }
   } catch {}
 
   const full = await listCurrentStock({ ...filters, lowStock: true })
-  const mapped = full.rows.map(r => ({ ...r, shortage_quantity: Math.max(0, 15 - r.available_quantity) }))
-  return { rows: mapped, count: mapped.length }
+  const mapped = full.rows.map(r => ({
+    ...r,
+    shortage_quantity: Math.max(0, Number(r.reorder_level || 15) - Number(r.available_quantity || 0)),
+  }))
+  return { rows: mapped, count: full.count }
 }
 
 export async function listStockMovements(filters:InventoryFilters):Promise<InventoryPage<StockMovementRow>>{

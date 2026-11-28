@@ -2,6 +2,9 @@ import { requireSupabase } from './client'
 import { isBackendOffline } from '../lib/supabase'
 import { currentCompanyId } from './masterData'
 import { getStoredStaffList } from './staffService'
+import { logSystemAction } from './auditService'
+import { useAuthStore } from '../stores/authStore'
+import { useBranchStore } from '../stores/branchStore'
 import { MOCK_BRANCHES } from './mockData'
 import type { PrivilegeMatrixRow, PosRegister, PosShift } from '../types/admin'
 import { PosRegisterSchema, OpenShiftSchema, CloseShiftSchema } from '../types/admin'
@@ -146,6 +149,20 @@ export const STANDARD_PERMISSIONS_CATALOGUE = [
   { id: '70000000-0000-0000-0000-000000000003', permission_key: 'audit.view', module: 'admin', name: 'View Security Audit Trail', description: 'Inspect tamper-proof user login and transaction override logs' },
   { id: '70000000-0000-0000-0000-000000000004', permission_key: 'settings.view', module: 'admin', name: 'View System Settings', description: 'Inspect branch profiles, tax tables and sequence formats' },
   { id: '70000000-0000-0000-0000-000000000005', permission_key: 'settings.update', module: 'admin', name: 'Manage System Administration', description: 'Configure user privileges, branches, staff members and security rules' },
+  { id: '70000000-0000-0000-0000-000000000006', permission_key: 'sms.update', module: 'admin', name: 'Manage SMS & Communications', description: 'Send customer SMS alerts, payment reminders and bulk campaigns' },
+
+  // Master Data & Direct Vouchers
+  { id: '80000000-0000-0000-0000-000000000001', permission_key: 'customers.view', module: 'orders', name: 'View Customers', description: 'Browse customer directory and credit profiles' },
+  { id: '80000000-0000-0000-0000-000000000002', permission_key: 'customers.create', module: 'orders', name: 'Create Customers', description: 'Register new retail and credit customers' },
+  { id: '80000000-0000-0000-0000-000000000003', permission_key: 'customers.update', module: 'orders', name: 'Update Customers', description: 'Edit customer credit limits, contact info and status' },
+  { id: '80000000-0000-0000-0000-000000000004', permission_key: 'vendors.view', module: 'purchases', name: 'View Suppliers', description: 'Access supplier directory and contact details' },
+  { id: '80000000-0000-0000-0000-000000000005', permission_key: 'vendors.create', module: 'purchases', name: 'Create Suppliers', description: 'Register new product vendors and distributors' },
+  { id: '80000000-0000-0000-0000-000000000006', permission_key: 'vendors.update', module: 'purchases', name: 'Update Suppliers', description: 'Edit supplier payment terms and bank details' },
+  { id: '80000000-0000-0000-0000-000000000007', permission_key: 'products.view', module: 'inventory', name: 'View Product Master', description: 'Browse SKU catalog, barcodes and pricing' },
+  { id: '80000000-0000-0000-0000-000000000008', permission_key: 'products.create', module: 'inventory', name: 'Create Products', description: 'Add new products and variants to catalog' },
+  { id: '80000000-0000-0000-0000-000000000009', permission_key: 'products.update', module: 'inventory', name: 'Update Products', description: 'Modify product pricing, tax and reorder levels' },
+  { id: '80000000-0000-0000-0000-000000000010', permission_key: 'income_expense.view', module: 'finance', name: 'View Direct Income & Expenses', description: 'Inspect direct income and operating expense vouchers' },
+  { id: '80000000-0000-0000-0000-000000000011', permission_key: 'income_expense.create', module: 'finance', name: 'Post Direct Income & Expenses', description: 'Record direct cash/bank income and expense vouchers' },
 ]
 
 export async function fetchUserPrivilegeMatrix(userId: string): Promise<PrivilegeMatrixRow[]> {
@@ -327,6 +344,24 @@ export async function fetchUserPrivilegeMatrix(userId: string): Promise<Privileg
   })
 }
 
+export async function getEffectivePermissionsForUser(userId: string): Promise<string[]> {
+  const matrix = await fetchUserPrivilegeMatrix(userId)
+  return matrix.filter((row) => row.effective_allowed).map((row) => row.permission_key)
+}
+
+async function syncCurrentUserPermissionsIfMatching(userId: string): Promise<void> {
+  const authState = useAuthStore.getState()
+  const currentUser = authState.user
+  if (!currentUser) return
+  if (currentUser.id === userId || (currentUser.email && getStoredStaffList().some((s) => (s.user_id === userId || s.id === userId) && s.email?.toLowerCase() === currentUser.email?.toLowerCase()))) {
+    const effective = await getEffectivePermissionsForUser(userId)
+    authState.setUser({
+      ...currentUser,
+      permissions: effective,
+    })
+  }
+}
+
 export async function toggleUserPermissionOverride(
   userId: string,
   permissionId: string,
@@ -361,6 +396,24 @@ export async function toggleUserPermissionOverride(
       console.warn('[adminService] toggleUserPermissionOverride remote sync skipped:', err)
     }
   }
+
+  await syncCurrentUserPermissionsIfMatching(userId)
+
+  const permDef = STANDARD_PERMISSIONS_CATALOGUE.find((p) => p.id === permissionId || p.permission_key === permissionId)
+  await logSystemAction({
+    eventType: 'permission_change',
+    severity: 'warning',
+    targetTable: 'user_permissions',
+    targetId: userId,
+    action: 'privilege_override_updated',
+    title: `Updated privilege "${permDef?.name || permissionId}" -> ${isAllowed === true ? 'GRANTED' : isAllowed === false ? 'REVOKED' : 'ROLE DEFAULT'}`,
+    newValues: {
+      target_user_id: userId,
+      permission_id: permissionId,
+      permission_key: permDef?.permission_key,
+      is_allowed: isAllowed,
+    },
+  })
 }
 
 export async function batchSetUserPermissionOverrides(
@@ -398,6 +451,22 @@ export async function batchSetUserPermissionOverrides(
       console.warn('[adminService] batchSetUserPermissionOverrides remote sync skipped:', err)
     }
   }
+
+  await syncCurrentUserPermissionsIfMatching(userId)
+
+  await logSystemAction({
+    eventType: 'permission_change',
+    severity: 'warning',
+    targetTable: 'user_permissions',
+    targetId: userId,
+    action: 'privilege_batch_updated',
+    title: `Batch ${isAllowed === true ? 'Granted' : isAllowed === false ? 'Revoked' : 'Reset'} ${permissionIds.length} privileges`,
+    newValues: {
+      target_user_id: userId,
+      permission_count: permissionIds.length,
+      is_allowed: isAllowed,
+    },
+  })
 }
 
 export async function fetchStaffUsersForPrivilegeMatrix(): Promise<
@@ -438,6 +507,20 @@ export async function fetchStaffUsersForPrivilegeMatrix(): Promise<
       email: s.email || undefined,
     }
   })
+
+  // Always ensure the currently logged-in user is selectable in the Privilege Matrix
+  const currentAuthUser = useAuthStore.getState().user
+  if (currentAuthUser && !staffItems.some((item) => item.value === currentAuthUser.id)) {
+    staffItems.unshift({
+      value: currentAuthUser.id,
+      label: `${currentAuthUser.displayName || currentAuthUser.email || 'Active User'} (Current Session - ${currentAuthUser.role || 'admin'})`,
+      fullName: currentAuthUser.displayName || currentAuthUser.email || 'Active User',
+      code: 'ADMIN-01',
+      designation: currentAuthUser.role === 'admin' ? 'System Administrator' : 'Staff',
+      branchName: 'Main Store',
+      email: currentAuthUser.email || undefined,
+    })
+  }
 
   // 2. If online, authenticated, and companyId is a valid UUID, query remote staff_profiles
   if (!isBackendOffline() && isUuid(companyId)) {
@@ -606,10 +689,10 @@ export function getStoredPosRegisters(): PosRegister[] {
     const raw = localStorage.getItem(STORAGE_KEY_POS_REGISTERS)
     if (raw) {
       const parsed = JSON.parse(raw)
-      if (Array.isArray(parsed) && parsed.length > 0) return parsed
+      if (Array.isArray(parsed)) return parsed
     }
   } catch {}
-  return [...DEFAULT_REGISTERS]
+  return []
 }
 
 export function saveStoredPosRegisters(items: PosRegister[]) {
@@ -623,10 +706,10 @@ export function getStoredPosShifts(): PosShift[] {
     const raw = localStorage.getItem(STORAGE_KEY_POS_SHIFTS)
     if (raw) {
       const parsed = JSON.parse(raw)
-      if (Array.isArray(parsed) && parsed.length > 0) return parsed
+      if (Array.isArray(parsed)) return parsed
     }
   } catch {}
-  return [...DEFAULT_SHIFTS]
+  return []
 }
 
 export function saveStoredPosShifts(items: PosShift[]) {
@@ -661,8 +744,11 @@ export async function fetchPosRegisters(branchId?: string): Promise<PosRegister[
               cashier_name: cashier ? `${cashier.first_name} ${cashier.last_name || ''}`.trim() : r.cashier_name,
             }
           })
-          saveStoredPosRegisters(mapped)
-          return mapped
+          const remoteIds = new Set(mapped.map((m) => m.id))
+          const localOnly = localList.filter((l) => !remoteIds.has(l.id))
+          const merged = [...mapped, ...localOnly]
+          saveStoredPosRegisters(merged)
+          return branchId ? merged.filter((r) => r.branch_id === branchId) : merged
         }
       }
     } catch {
@@ -670,13 +756,14 @@ export async function fetchPosRegisters(branchId?: string): Promise<PosRegister[
     }
   }
 
-  // Populate branch and cashier names from local references
+  // Populate branch and cashier names from live store & local references
+  const storeBranches = useBranchStore.getState().branches
   const enriched = localList.map((r) => {
-    const branch = MOCK_BRANCHES.find((b) => b.id === r.branch_id)
+    const branch = storeBranches.find((b) => b.id === r.branch_id) || MOCK_BRANCHES.find((b) => b.id === r.branch_id)
     const cashier = staff.find((s) => s.user_id === r.current_cashier_id || s.id === r.current_cashier_id)
     return {
       ...r,
-      branch_name: r.branch_name || branch?.name || 'Main Flagship Store - Colombo 03',
+      branch_name: r.branch_name || branch?.name || 'Main Store',
       cashier_name: r.cashier_name || (cashier ? `${cashier.first_name} ${cashier.last_name || ''}`.trim() : undefined),
     }
   })
@@ -687,7 +774,9 @@ export async function fetchPosRegisters(branchId?: string): Promise<PosRegister[
 export async function createPosRegister(payload: z.infer<typeof PosRegisterSchema>): Promise<PosRegister> {
   const valid = PosRegisterSchema.parse(payload)
   const companyId = await currentCompanyId()
-  const branch = MOCK_BRANCHES.find((b) => b.id === valid.branch_id)
+  const branch =
+    useBranchStore.getState().branches.find((b) => b.id === valid.branch_id) ||
+    MOCK_BRANCHES.find((b) => b.id === valid.branch_id)
 
   const newReg: PosRegister = {
     id: `reg-${Date.now()}`,
@@ -700,7 +789,7 @@ export async function createPosRegister(payload: z.infer<typeof PosRegisterSchem
     current_cashier_id: null,
     created_at: new Date().toISOString(),
     updated_at: new Date().toISOString(),
-    branch_name: branch?.name || 'Main Flagship Store - Colombo 03',
+    branch_name: branch?.name || 'Main Store',
   }
 
   // Save to local storage immediately
@@ -722,12 +811,24 @@ export async function createPosRegister(payload: z.infer<typeof PosRegisterSchem
         .single()
       if (!error && data) {
         const dbReg = data as unknown as PosRegister
-        return { ...dbReg, branch_name: newReg.branch_name }
+        newReg.id = dbReg.id
+        saveStoredPosRegisters([...existing, newReg])
       }
     } catch {
       // optimistic fallback
     }
   }
+
+  await logSystemAction({
+    branchId: newReg.branch_id,
+    eventType: 'other',
+    severity: 'info',
+    targetTable: 'pos_registers',
+    targetId: newReg.id,
+    action: 'pos_register_created',
+    title: `Created POS Register ${newReg.register_code} — ${newReg.name}`,
+    newValues: { register_code: newReg.register_code, name: newReg.name, branch_name: newReg.branch_name },
+  })
 
   return newReg
 }
@@ -735,8 +836,9 @@ export async function createPosRegister(payload: z.infer<typeof PosRegisterSchem
 export async function toggleRegisterLock(registerId: string, isLocked: boolean): Promise<void> {
   const registers = getStoredPosRegisters()
   const idx = registers.findIndex((r) => r.id === registerId)
-  if (idx !== -1 && registers[idx]) {
-    registers[idx] = { ...registers[idx]!, is_locked: isLocked, updated_at: new Date().toISOString() }
+  const target = idx !== -1 ? registers[idx] : undefined
+  if (idx !== -1 && target) {
+    registers[idx] = { ...target, is_locked: isLocked, updated_at: new Date().toISOString() }
     saveStoredPosRegisters(registers)
   }
 
@@ -745,6 +847,64 @@ export async function toggleRegisterLock(registerId: string, isLocked: boolean):
       await getTable('pos_registers')
         .update({ is_locked: isLocked, updated_at: new Date().toISOString() } as unknown as never)
         .eq('id', registerId)
+    } catch {
+      // optimistic
+    }
+  }
+
+  await logSystemAction({
+    branchId: target?.branch_id || null,
+    eventType: 'other',
+    severity: isLocked ? 'warning' : 'info',
+    targetTable: 'pos_registers',
+    targetId: registerId,
+    action: isLocked ? 'pos_register_locked' : 'pos_register_unlocked',
+    title: `${isLocked ? 'Locked' : 'Unlocked'} POS Register ${target?.register_code || registerId}`,
+  })
+}
+
+export async function updatePosRegister(
+  registerId: string,
+  payload: { name?: string; register_code?: string; is_active?: boolean; branch_id?: string }
+): Promise<PosRegister> {
+  const registers = getStoredPosRegisters()
+  const idx = registers.findIndex((r) => r.id === registerId)
+  if (idx === -1 || !registers[idx]) throw new Error('Register not found')
+  const existing = registers[idx]!
+  const updated: PosRegister = {
+    ...existing,
+    ...payload,
+    updated_at: new Date().toISOString(),
+  }
+  registers[idx] = updated
+  saveStoredPosRegisters(registers)
+
+  if (!isBackendOffline() && isUuid(registerId)) {
+    try {
+      await getTable('pos_registers')
+        .update({
+          ...(payload.name ? { name: payload.name } : {}),
+          ...(payload.register_code ? { register_code: payload.register_code } : {}),
+          ...(payload.is_active !== undefined ? { is_active: payload.is_active } : {}),
+          ...(payload.branch_id ? { branch_id: payload.branch_id } : {}),
+          updated_at: new Date().toISOString(),
+        } as unknown as never)
+        .eq('id', registerId)
+    } catch {
+      // optimistic
+    }
+  }
+  return updated
+}
+
+export async function deletePosRegister(registerId: string): Promise<void> {
+  const registers = getStoredPosRegisters()
+  const filtered = registers.filter((r) => r.id !== registerId)
+  saveStoredPosRegisters(filtered)
+
+  if (!isBackendOffline() && isUuid(registerId)) {
+    try {
+      await getTable('pos_registers').delete().eq('id', registerId)
     } catch {
       // optimistic
     }
@@ -869,12 +1029,25 @@ export async function openPosShift(
         .select()
         .single()
       if (!error && data) {
-        return { ...(data as unknown as PosShift), register_name: newShift.register_name, cashier_name: newShift.cashier_name }
+        const dbShift = data as unknown as PosShift
+        newShift.id = dbShift.id
+        saveStoredPosShifts([newShift, ...currentShifts])
       }
     } catch {
       // optimistic fallback
     }
   }
+
+  await logSystemAction({
+    branchId,
+    eventType: 'shift_open',
+    severity: 'info',
+    targetTable: 'pos_shifts',
+    targetId: newShift.id,
+    action: 'pos_shift_opened',
+    title: `Opened Shift on ${newShift.register_name} (${newShift.cashier_name}) — Float Rs. ${newShift.opening_balance.toLocaleString()}`,
+    newValues: { register_id: valid.register_id, cashier_id: cashierId, opening_balance: valid.opening_balance },
+  })
 
   return newShift
 }
@@ -950,6 +1123,17 @@ export async function closePosShiftService(
       // optimistic fallback
     }
   }
+
+  await logSystemAction({
+    branchId: shift?.branch_id || null,
+    eventType: 'shift_close',
+    severity: Math.abs(variance) > 0.01 ? 'warning' : 'info',
+    targetTable: 'pos_shifts',
+    targetId: valid.shift_id,
+    action: 'pos_shift_closed',
+    title: `Closed Shift on ${shift?.register_name || 'Register'} — Expected Rs. ${expected.toLocaleString()}, Actual Rs. ${actual.toLocaleString()} (Variance: Rs. ${variance.toLocaleString()})`,
+    newValues: { expected, actual, variance },
+  })
 
   return { expected, actual, variance }
 }

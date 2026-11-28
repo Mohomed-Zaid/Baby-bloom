@@ -675,8 +675,8 @@ export function PosInvoicePage() {
 
   // ── Product Selection & Barcode Flow ────────────────────────────────────────
   const liveProductsQuery = useQuery({
-    queryKey: ['pos-product-autocomplete', entryName, effectiveLocationId],
-    queryFn: () => listPosProducts(entryName, effectiveLocationId),
+    queryKey: ['pos-product-autocomplete', entryName, currentEntryLocationId],
+    queryFn: () => listPosProducts(entryName, currentEntryLocationId),
     enabled: entryName.trim().length >= 2 && showProductNameDropdown,
   })
 
@@ -1034,8 +1034,14 @@ export function PosInvoicePage() {
 
       let newId = newRecord.id
       try {
+        const isUuid = (v?: string | null) =>
+          !!v && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v)
+        const resolvedBranch =
+          isUuid(effectiveBranchId)
+            ? effectiveBranchId
+            : (branchesQuery.data?.find((b) => isUuid(b.value))?.value ?? '')
         newId = await createMasterRecord('customers', {
-          branch_id: effectiveBranchId || 'branch-colombo',
+          ...(resolvedBranch ? { branch_id: resolvedBranch } : {}),
           customer_code: customerCode,
           name: newCustName.trim(),
           phone: newCustPhone.trim() || null,
@@ -1181,9 +1187,13 @@ export function PosInvoicePage() {
 
   // ── Post Sales Invoice (Payment / "BILL" Button) ────────────────────────────
   const postInvoiceMutation = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (opts?: { forceCredit?: boolean }) => {
+      const isForceCredit = Boolean(opts?.forceCredit)
       if (!effectiveBranchId || !effectiveWarehouseId || !effectiveLocationId || !effectiveCustomerId) {
         throw new Error('Please select Branch, Warehouse, Location and Customer')
+      }
+      if (isForceCredit && effectiveCustomerId === 'cust-walkin') {
+        throw new Error('Please select a registered customer (not Walk-in Cash) for a Credit Sale')
       }
       if (cart.length === 0) {
         throw new Error('Active invoice cart is empty')
@@ -1191,38 +1201,40 @@ export function PosInvoicePage() {
 
       const payments: CreateSalesDraftPayment[] = []
 
-      for (const sp of splitPayments) {
-        payments.push({
-          payment_method: (sp.method === 'card' ? 'card' : sp.method === 'cheque' ? 'cheque' : 'bank_transfer') as CustomerPaymentMethod,
-          amount: sp.amount,
-          card_reference: sp.refNo || undefined,
-          bank_account_id: sp.bankAccountId || (selectedAccountId || undefined),
-          notes: `${sp.journalName} (CF: ${sp.cfPercent}%)`,
-        })
-      }
+      if (!isForceCredit) {
+        for (const sp of splitPayments) {
+          payments.push({
+            payment_method: (sp.method === 'card' ? 'card' : sp.method === 'cheque' ? 'cheque' : 'bank_transfer') as CustomerPaymentMethod,
+            amount: sp.amount,
+            card_reference: sp.refNo || undefined,
+            bank_account_id: sp.bankAccountId || (selectedAccountId || undefined),
+            notes: `${sp.journalName} (CF: ${sp.cfPercent}%)`,
+          })
+        }
 
-      if (cardAmount > 0) {
-        payments.push({
-          payment_method: 'card',
-          amount: cardAmount,
-          card_reference: cardRef || cardMachine || undefined,
-          notes: cardMachine ? `Card Machine: ${cardMachine}` : undefined,
-        })
-      }
+        if (cardAmount > 0) {
+          payments.push({
+            payment_method: 'card',
+            amount: cardAmount,
+            card_reference: cardRef || cardMachine || undefined,
+            notes: cardMachine ? `Card Machine: ${cardMachine}` : undefined,
+          })
+        }
 
-      if (chequeAmount > 0) {
-        payments.push({
-          payment_method: 'cheque',
-          amount: chequeAmount,
-          cheque_number: chequeNo || undefined,
-          cheque_date: chequeDate || invoiceDate,
-          notes: chequeBank ? `Bank: ${chequeBank}` : undefined,
-        })
+        if (chequeAmount > 0) {
+          payments.push({
+            payment_method: 'cheque',
+            amount: chequeAmount,
+            cheque_number: chequeNo || undefined,
+            cheque_date: chequeDate || invoiceDate,
+            notes: chequeBank ? `Bank: ${chequeBank}` : undefined,
+          })
+        }
       }
 
       const nonCashTotal = payments.reduce((s, p) => s + p.amount, 0)
       const remainingNeeded = Math.max(0, grandTotalAmount - nonCashTotal)
-      const cashPortion = Math.min(directCashTotal, remainingNeeded)
+      const cashPortion = isForceCredit ? 0 : Math.min(directCashTotal, remainingNeeded)
 
       // 15. TRANSACTION VALIDATION: Check active shift before creating transaction that affects cash
       if (cashPortion > 0) {
@@ -1265,6 +1277,14 @@ export function PosInvoicePage() {
           : 'none'
       const billDiscVal = billDiscountRs > 0 ? billDiscountRs : billDiscountPercent
 
+      const dueDaysNum = Math.max(0, parseInt(effectiveDueDays || '30', 10) || 0)
+      const computedDueDate = (() => {
+        const d = new Date(`${invoiceDate}T00:00:00`)
+        if (isNaN(d.getTime())) return invoiceDate
+        d.setDate(d.getDate() + dueDaysNum)
+        return d.toISOString().slice(0, 10)
+      })()
+
       // 1. Create Sales Draft
       const draft = await createSalesDraft(
         {
@@ -1272,8 +1292,10 @@ export function PosInvoicePage() {
           warehouse_id: effectiveWarehouseId || 'wh-colombo-main',
           stock_location_id: effectiveLocationId || 'loc-floor-col',
           customer_id: effectiveCustomerId || 'cust-walkin',
+          customer_name: selectedCustomer?.name,
+          customer_code: selectedCustomer?.customer_code,
           invoice_date: invoiceDate,
-          due_date: invoiceDate,
+          due_date: determinedInvoiceType === 'cash' ? invoiceDate : computedDueDate,
           invoice_type: determinedInvoiceType,
           bill_discount_type: billDiscType,
           bill_discount_value: billDiscVal,
@@ -1315,7 +1337,7 @@ export function PosInvoicePage() {
         }
       }
 
-      return { draft, postResult, payments, totalPaid: effectiveTotalPaid }
+      return { draft, postResult, payments, totalPaid: totalPaymentsGiven }
     },
     onSuccess: (res) => {
       const curBranch = MOCK_BRANCHES.find(b => b.id === effectiveBranchId)
@@ -1338,12 +1360,12 @@ export function PosInvoicePage() {
         number: res.postResult.document_number || res.draft.document_number,
         date: new Date().toISOString(),
         cashier: user?.displayName || 'POS',
-        storeName: curBranch?.name ? curBranch.name.toUpperCase() : 'CHICKEN KING',
-        addressLine1: curBranch?.address || 'No: 15, Station Road,',
-        addressLine2: 'Gelioya.',
-        phoneLine: curBranch?.phone ? `${curBranch.phone} | 0755552222` : '0775040808 | 0755552222',
-        customerName: selectedCustomer ? selectedCustomer.name.toUpperCase() : 'RIYAS WS 1',
-        customerPhone: selectedCustomer?.phone || '94760152545',
+        storeName: curBranch?.name ? curBranch.name.toUpperCase() : 'BABY BLOOM RETAIL',
+        addressLine1: curBranch?.address || 'No. 124 Galle Road, Colombo 03',
+        addressLine2: curBranch?.address ? '' : 'Sri Lanka',
+        phoneLine: curBranch?.phone || '+94 11 234 5678',
+        customerName: selectedCustomer ? selectedCustomer.name.toUpperCase() : 'WALK-IN CASH CUSTOMER',
+        customerPhone: selectedCustomer?.phone || 'N/A',
         items: cart.map(l => ({
           name: l.product_name,
           variant: l.variant_name,
@@ -1364,7 +1386,6 @@ export function PosInvoicePage() {
         previousDue: prevDue,
         outstandingDue: prevDue + balanceDue,
         footerNote: 'Thank you. Please Visit Again.',
-        softwareAttribution: 'Software By  AJ POS',
       }
 
       setLastReceipt(receiptData)
@@ -1377,13 +1398,23 @@ export function PosInvoicePage() {
       setShowProcessEndModal(false)
 
       qc.invalidateQueries({ queryKey: ['sales'] })
+      qc.invalidateQueries({ queryKey: ['day-book-balance-report'] })
+      qc.invalidateQueries({ queryKey: ['cash-bank-ledger'] })
+      qc.invalidateQueries({ queryKey: ['cash-bank-accounts'] })
       qc.invalidateQueries({ queryKey: ['current-stock'] })
       qc.invalidateQueries({ queryKey: ['pos-products'] })
+      qc.invalidateQueries({ queryKey: ['pos-product-autocomplete'] })
       qc.invalidateQueries({ queryKey: ['pos-search-modal'] })
+      qc.invalidateQueries({ queryKey: ['products-emark-list'] })
+      qc.invalidateQueries({ queryKey: ['products'] })
       qc.invalidateQueries({ queryKey: ['purchase-products'] })
       qc.invalidateQueries({ queryKey: ['purchase-stock'] })
       qc.invalidateQueries({ queryKey: ['stock-movements'] })
       qc.invalidateQueries({ queryKey: ['customer-financials'] })
+      qc.invalidateQueries({ queryKey: ['customer-balances'] })
+      qc.invalidateQueries({ queryKey: ['customer-aging'] })
+      qc.invalidateQueries({ queryKey: ['customer-statement'] })
+      qc.invalidateQueries({ queryKey: ['customers-receivables'] })
       qc.invalidateQueries({ queryKey: ['active-pos-shift'] })
       qc.invalidateQueries({ queryKey: ['shift-history'] })
       qc.invalidateQueries({ queryKey: ['cash-movements'] })
@@ -1424,10 +1455,7 @@ export function PosInvoicePage() {
   return (
     <div
       onClick={handleContainerClick}
-      className="pos-shell flex flex-col w-full text-[#e8f0ec] select-none font-sans text-xs rounded-xl border border-[#144743] shadow-2xl min-h-[calc(100vh-120px)]"
-      style={{
-        background: 'radial-gradient(circle at 50% 25%, #0e3b37 0%, #082321 55%, #031413 100%)'
-      }}
+      className="pos-shell flex flex-col w-full text-[#e8f0ec] select-none font-sans text-xs rounded-xl border border-[#144743] shadow-2xl min-h-[calc(100vh-120px)] print:border-0 print:rounded-none print:shadow-none print:bg-white print:text-black print:min-h-0"
     >
       {/* ── Notice Banner ─────────────────────────────────────────────────── */}
       {notice && (
@@ -1844,6 +1872,9 @@ export function PosInvoicePage() {
                                     <div className="font-bold text-white font-mono">Rs {Number(p.retail_price).toFixed(2)}</div>
                                     <div className={`text-[10px] font-mono ${p.available_quantity > 0 ? 'text-emerald-400' : 'text-red-400'}`}>
                                       Stock: {Number(p.available_quantity).toFixed(0)}
+                                      {p.available_quantity === 0 && (p.company_available_quantity ?? 0) > 0
+                                        ? ` (All Loc: ${Number(p.company_available_quantity).toFixed(0)})`
+                                        : ''}
                                     </div>
                                   </div>
                                 </div>
@@ -2296,8 +2327,8 @@ export function PosInvoicePage() {
                     </span>
                   </div>
 
-                  {/* Tender Summary Row: CASH, CARD, CHEQUE, OTHERS */}
-                  <div className="grid grid-cols-4 gap-1 text-[10px] pt-1 border-t border-[#1a4442] text-center">
+                  {/* Tender Summary Row: CASH, CARD, CHEQUE, OTHERS, CREDIT */}
+                  <div className="grid grid-cols-5 gap-1 text-[10px] pt-1 border-t border-[#1a4442] text-center">
                     <div className="bg-[#123634] p-1 rounded">
                       <span className="text-emerald-400 font-bold block">CASH</span>
                       <span className="text-white font-semibold font-mono">{tenderSummary.cash.toFixed(2)}</span>
@@ -2313,6 +2344,10 @@ export function PosInvoicePage() {
                     <div className="bg-[#123634] p-1 rounded">
                       <span className="text-emerald-400 font-bold block">OTHERS</span>
                       <span className="text-white font-semibold font-mono">{tenderSummary.others.toFixed(2)}</span>
+                    </div>
+                    <div className="bg-[#2c1d0a] border border-amber-500/40 p-1 rounded">
+                      <span className="text-amber-400 font-bold block">CREDIT</span>
+                      <span className="text-amber-200 font-semibold font-mono">{remainingBalance.toFixed(2)}</span>
                     </div>
                   </div>
                 </div>
@@ -2410,14 +2445,29 @@ export function PosInvoicePage() {
                   />
                 </div>
 
-                <div className="pt-1">
+                <div className="pt-1 grid grid-cols-1 sm:grid-cols-2 gap-2">
                   <button
                     type="button"
                     disabled={postInvoiceMutation.isPending}
-                    onClick={() => postInvoiceMutation.mutate()}
-                    className="w-full bg-[#00c853] hover:bg-[#00b047] text-white font-black py-2.5 px-4 rounded shadow-lg text-sm tracking-wider uppercase transition flex items-center justify-center gap-2 cursor-pointer"
+                    onClick={() => postInvoiceMutation.mutate(undefined)}
+                    className="w-full bg-[#00c853] hover:bg-[#00b047] text-white font-black py-2.5 px-3 rounded shadow-lg text-xs tracking-wider uppercase transition flex items-center justify-center gap-1.5 cursor-pointer"
                   >
                     {postInvoiceMutation.isPending ? 'PROCESSING...' : 'BILL / PAY'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={postInvoiceMutation.isPending}
+                    onClick={() => {
+                      setModalPaidAmount(0)
+                      setSplitPayments([])
+                      setCardAmount(0)
+                      setChequeAmount(0)
+                      postInvoiceMutation.mutate({ forceCredit: true })
+                    }}
+                    className="w-full bg-amber-600 hover:bg-amber-500 text-white font-black py-2.5 px-3 rounded shadow-lg text-xs tracking-wider uppercase transition flex items-center justify-center gap-1.5 cursor-pointer"
+                    title="Post full bill to Customer Credit (Customer Balances & Statement)"
+                  >
+                    {postInvoiceMutation.isPending ? 'PROCESSING...' : `CREDIT (${formatRs(grandTotalAmount)})`}
                   </button>
                 </div>
               </div>
@@ -2465,7 +2515,7 @@ export function PosInvoicePage() {
                     value={modalPaidAmount || ''}
                     onChange={(e) => setModalPaidAmount(Math.max(0, Number(e.target.value)))}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter') postInvoiceMutation.mutate()
+                      if (e.key === 'Enter') postInvoiceMutation.mutate(undefined)
                     }}
                     className="w-full bg-[#184644] border-2 border-teal-400/80 rounded px-3 py-2 text-2xl sm:text-3xl font-black text-white text-right focus:outline-none focus:ring-2 focus:ring-teal-300 shadow-inner font-mono"
                   />
@@ -2496,9 +2546,21 @@ export function PosInvoicePage() {
                   <button
                     type="button"
                     onClick={handleExactCash}
-                    className="bg-[#0e7472] hover:bg-[#118f8c] border border-teal-500 text-white font-black py-1.5 rounded transition text-xs col-span-2 sm:col-span-2 cursor-pointer"
+                    className="bg-[#0e7472] hover:bg-[#118f8c] border border-teal-500 text-white font-black py-1.5 rounded transition text-xs cursor-pointer"
                   >
                     Exact ({formatRs(grandTotalAmount)})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setModalPaidAmount(0)
+                      setSplitPayments([])
+                      setCardAmount(0)
+                      setChequeAmount(0)
+                    }}
+                    className="bg-amber-700/80 hover:bg-amber-600 border border-amber-500/70 text-amber-100 font-black py-1.5 rounded transition text-xs cursor-pointer"
+                  >
+                    Credit (0 Paid)
                   </button>
                   <button
                     type="button"
@@ -2881,7 +2943,7 @@ export function PosInvoicePage() {
       {lastReceipt && (
         <>
           {/* On-screen Preview Modal */}
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-xs p-4 print:hidden select-none">
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-xs p-4 print:hidden no-print select-none">
             <div className="bg-[#0b2422] border border-[#174844] rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[92vh] max-w-sm w-full animate-in fade-in zoom-in-95 duration-150">
               <div className="px-4 py-3 bg-[#081c1a] border-b border-[#174844] flex items-center justify-between">
                 <div className="flex items-center gap-2">
@@ -2923,7 +2985,7 @@ export function PosInvoicePage() {
           </div>
 
           {/* Hidden on screen, visible only to thermal printer */}
-          <div className="receipt-only">
+          <div className="receipt-only bg-white text-black" style={{ backgroundColor: '#ffffff', color: '#000000' }}>
             <ThermalReceiptDocket receipt={lastReceipt} />
           </div>
         </>

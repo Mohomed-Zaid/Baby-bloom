@@ -1,7 +1,23 @@
 import { requireSupabase } from './client'
-import { currentCompanyId } from './masterData'
+import { currentCompanyId, listLookup } from './masterData'
 import { isBackendOffline } from '../lib/supabase'
-import { getStoredDebitCreditNotes, saveStoredDebitCreditNotes } from './accountingService'
+import {
+  getStoredDebitCreditNotes,
+  saveStoredDebitCreditNotes,
+  getStoredJournalEntries,
+  saveStoredJournalEntries,
+} from './accountingService'
+import { getStoredChartAccountsList, saveStoredChartAccountsList } from './chartOfAccounts'
+import { getStoredGlEntries, saveStoredGlEntries } from './generalLedger'
+import { logSystemAction } from './auditService'
+import {
+  listCustomerBalances,
+  getStoredArAdjustments,
+  saveStoredArAdjustments,
+} from './sales'
+import { listSupplierBalances } from './purchasing'
+import { useBranchStore } from '../stores/branchStore'
+import { useAuthStore } from '../stores/authStore'
 import { z } from 'zod'
 
 const db = () => requireSupabase() as any
@@ -104,39 +120,51 @@ export async function fetchPartyOutstandingBalance(
   entityType: EntityType,
   entityId: string
 ): Promise<number> {
+  if (!entityId) return 0
   const supabase = db()
   const companyId = await currentCompanyId()
 
-  if (!isUuid(companyId) || !isUuid(entityId) || isBackendOffline()) {
-    return 35000 // default demo balance
+  if (isUuid(companyId) && isUuid(entityId) && !isBackendOffline()) {
+    try {
+      if (entityType === 'customer') {
+        const { data, error } = await supabase
+          .from('customer_ledger_entries')
+          .select('debit_amount, credit_amount')
+          .eq('company_id', companyId)
+          .eq('customer_id', entityId)
+
+        if (!error && data && data.length > 0) {
+          return (data as any[]).reduce(
+            (sum, r) => sum + (Number(r.debit_amount) || 0) - (Number(r.credit_amount) || 0),
+            0
+          )
+        }
+      } else {
+        const { data, error } = await supabase
+          .from('vendor_ledger_entries')
+          .select('debit_amount, credit_amount')
+          .eq('company_id', companyId)
+          .eq('vendor_id', entityId)
+
+        if (!error && data && data.length > 0) {
+          return (data as any[]).reduce(
+            (sum, r) => sum + (Number(r.credit_amount) || 0) - (Number(r.debit_amount) || 0),
+            0
+          )
+        }
+      }
+    } catch {}
   }
 
   try {
     if (entityType === 'customer') {
-      const { data, error } = await supabase
-        .from('customer_ledger_entries')
-        .select('debit_amount, credit_amount')
-        .eq('company_id', companyId)
-        .eq('customer_id', entityId)
-
-      if (error || !data) return 0
-      return (data as any[]).reduce(
-        (sum, r) => sum + (Number(r.debit_amount) || 0) - (Number(r.credit_amount) || 0),
-        0
-      )
+      const balances = await listCustomerBalances()
+      const match = balances.find((c) => c.customer_id === entityId)
+      return Number(match?.total_outstanding || 0)
     } else {
-      const { data, error } = await supabase
-        .from('vendor_ledger_entries')
-        .select('debit_amount, credit_amount')
-        .eq('company_id', companyId)
-        .eq('vendor_id', entityId)
-
-      if (error || !data) return 0
-      // Vendor normal balance is credit (Payable)
-      return (data as any[]).reduce(
-        (sum, r) => sum + (Number(r.credit_amount) || 0) - (Number(r.debit_amount) || 0),
-        0
-      )
+      const balances = await listSupplierBalances()
+      const match = balances.find((v) => v.vendor_id === entityId)
+      return Number(match?.total_outstanding || 0)
     }
   } catch {
     return 0
@@ -195,45 +223,53 @@ export async function fetchAdjustmentNotes(
     }
   }
 
-  if (notes.length === 0) {
-    notes = localStored as any[]
-    if (params.noteType && params.noteType !== 'all') notes = notes.filter((n) => n.note_type === params.noteType)
-    if (params.entityType && params.entityType !== 'all') notes = notes.filter((n) => n.entity_type === params.entityType)
-    if (params.status && params.status !== 'all') notes = notes.filter((n) => n.status === params.status)
-    if (params.branchId && params.branchId !== 'all') notes = notes.filter((n) => n.branch_id === params.branchId)
-    if (params.dateFrom) notes = notes.filter((n) => n.note_date >= params.dateFrom!)
-    if (params.dateTo) notes = notes.filter((n) => n.note_date <= params.dateTo!)
-  }
+  // Merge remote + local unsynced notes so local drafts/posts are never hidden
+  const remoteIds = new Set(notes.map((n) => n.id))
+  const localFiltered = (localStored as any[]).filter((n) => !remoteIds.has(n.id))
+  notes = [...notes, ...localFiltered]
+
+  if (params.noteType && params.noteType !== 'all') notes = notes.filter((n) => n.note_type === params.noteType)
+  if (params.entityType && params.entityType !== 'all') notes = notes.filter((n) => n.entity_type === params.entityType)
+  if (params.status && params.status !== 'all') notes = notes.filter((n) => n.status === params.status)
+  if (params.branchId && params.branchId !== 'all') notes = notes.filter((n) => n.branch_id === params.branchId)
+  if (params.dateFrom) notes = notes.filter((n) => n.note_date >= params.dateFrom!)
+  if (params.dateTo) notes = notes.filter((n) => n.note_date <= params.dateTo!)
 
   if (notes.length === 0) return []
 
-  // Collect unique entity IDs and branches to batch resolve
+  // Resolve entity & branch names from local lookups first, then Supabase
+  const [localCustomers, localVendors] = await Promise.all([
+    listLookup('customers').catch(() => []),
+    listLookup('vendors').catch(() => []),
+  ])
+  const localBranches = useBranchStore.getState().branches
+
+  let customerMap = new Map<string, any>(localCustomers.map((c: any) => [c.id, { id: c.id, name: c.label || c.name, code: c.code || '', mobile: c.phone || '' }]))
+  let vendorMap = new Map<string, any>(localVendors.map((v: any) => [v.id, { id: v.id, name: v.label || v.name, code: v.code || '', phone: v.phone || '' }]))
+  let branchMap = new Map<string, string>(localBranches.map((b) => [b.id, b.name]))
+
   const customerIds = Array.from(new Set(notes.filter((n) => n.entity_type === 'customer').map((n) => n.entity_id))).filter(isUuid)
   const vendorIds = Array.from(new Set(notes.filter((n) => n.entity_type === 'vendor').map((n) => n.entity_id))).filter(isUuid)
   const branchIds = Array.from(new Set(notes.map((n) => n.branch_id))).filter(isUuid)
 
-  let customerMap = new Map<string, any>()
-  let vendorMap = new Map<string, any>()
-  let branchMap = new Map<string, string>()
+  if (!isBackendOffline()) {
+    try {
+      const [customersRes, vendorsRes, branchesRes] = await Promise.all([
+        customerIds.length > 0
+          ? supabase.from('customers').select('id, name, code, mobile').in('id', customerIds)
+          : Promise.resolve({ data: [] }),
+        vendorIds.length > 0
+          ? supabase.from('vendors').select('id, name, code, phone').in('id', vendorIds)
+          : Promise.resolve({ data: [] }),
+        branchIds.length > 0
+          ? supabase.from('branches').select('id, name').in('id', branchIds)
+          : Promise.resolve({ data: [] }),
+      ])
 
-  try {
-    const [customersRes, vendorsRes, branchesRes] = await Promise.all([
-      customerIds.length > 0
-        ? supabase.from('customers').select('id, name, code, mobile').in('id', customerIds)
-        : Promise.resolve({ data: [] }),
-      vendorIds.length > 0
-        ? supabase.from('vendors').select('id, name, code, phone').in('id', vendorIds)
-        : Promise.resolve({ data: [] }),
-      branchIds.length > 0
-        ? supabase.from('branches').select('id, name').in('id', branchIds)
-        : Promise.resolve({ data: [] }),
-    ])
-
-    ;((customersRes.data || []) as any[]).forEach((c: any) => customerMap.set(c.id, c))
-    ;((vendorsRes.data || []) as any[]).forEach((v: any) => vendorMap.set(v.id, v))
-    ;((branchesRes.data || []) as any[]).forEach((b: any) => branchMap.set(b.id, b.name))
-  } catch {
-    // fallback
+      ;((customersRes.data || []) as any[]).forEach((c: any) => customerMap.set(c.id, c))
+      ;((vendorsRes.data || []) as any[]).forEach((v: any) => vendorMap.set(v.id, v))
+      ;((branchesRes.data || []) as any[]).forEach((b: any) => branchMap.set(b.id, b.name))
+    } catch {}
   }
 
   const enriched: AdjustmentNote[] = notes.map((row) => {
@@ -309,11 +345,19 @@ export async function createAdjustmentNote(
     validated.note_type
   )
 
-  let currentUserId: string | null = null
-  try {
-    const { data: userRes } = await supabase.auth.getUser()
-    currentUserId = userRes?.user?.id || null
-  } catch {}
+  let currentUserId: string | null = useAuthStore.getState().user?.id || null
+  if (!currentUserId && !isBackendOffline()) {
+    try {
+      const { data: userRes } = await supabase.auth.getUser()
+      currentUserId = userRes?.user?.id || null
+    } catch {}
+  }
+
+  const [lookupList] = await Promise.all([
+    listLookup(validated.entity_type === 'customer' ? 'customers' : 'vendors').catch(() => []),
+  ])
+  const matchedParty = lookupList.find((p: any) => p.id === validated.entity_id) as any
+  const matchedBranch = useBranchStore.getState().branches.find((b) => b.id === validated.branch_id)
 
   const initialStatus: NoteStatus = validated.auto_post ? 'posted' : 'draft'
 
@@ -333,6 +377,8 @@ export async function createAdjustmentNote(
     created_by: currentUserId,
     posted_at: validated.auto_post ? new Date().toISOString() : null,
     posted_by: validated.auto_post ? currentUserId : null,
+    entity_name: matchedParty?.label || matchedParty?.name,
+    branch_name: matchedBranch?.name || 'Main Store',
   }
 
   const existingNotes = getStoredDebitCreditNotes()
@@ -369,11 +415,28 @@ export async function createAdjustmentNote(
     }
   }
 
+  await logSystemAction({
+    branchId: createdNote.branch_id,
+    eventType: 'other',
+    severity: 'info',
+    targetTable: 'debit_credit_notes',
+    targetId: createdNote.id,
+    action: 'adjustment_note_created',
+    title: `Created ${createdNote.note_type === 'credit_note' ? 'Credit Note' : 'Debit Note'} ${createdNote.note_number} (${initialStatus})`,
+    details: {
+      note_number: createdNote.note_number,
+      note_type: createdNote.note_type,
+      entity_type: createdNote.entity_type,
+      entity_name: createdNote.entity_name,
+      amount: createdNote.amount,
+    },
+  })
+
   if (validated.auto_post) {
     try {
-      await createLinkedJournalForNote(createdNote)
+      await syncPostedNoteEffects(createdNote)
     } catch (e) {
-      console.warn('Note posted but journal creation deferred:', e)
+      console.warn('Note posted but journal/GL sync deferred:', e)
     }
   }
 
@@ -384,20 +447,30 @@ export async function createAdjustmentNote(
 export async function postAdjustmentNote(noteId: string): Promise<void> {
   const localList = getStoredDebitCreditNotes()
   const existingIndex = localList.findIndex((n) => n.id === noteId)
-  if (existingIndex !== -1 && localList[existingIndex]) {
-    const existing = localList[existingIndex]!
-    localList[existingIndex] = {
-      ...existing,
-      status: 'posted',
+  const actorId = useAuthStore.getState().user?.id || null
+  let targetNote: any = existingIndex !== -1 ? localList[existingIndex] : null
+
+  if (targetNote && targetNote.status === 'posted') {
+    return
+  }
+
+  if (existingIndex !== -1 && targetNote) {
+    const updated = {
+      ...targetNote,
+      status: 'posted' as const,
+      posted_at: new Date().toISOString(),
+      posted_by: actorId,
     }
+    localList[existingIndex] = updated
     saveStoredDebitCreditNotes(localList)
+    targetNote = updated
   }
 
   if (!isBackendOffline() && isUuid(noteId)) {
     try {
       const supabase = db()
       const { data: userRes } = await supabase.auth.getUser()
-      const currentUserId = userRes?.user?.id || null
+      const currentUserId = userRes?.user?.id || actorId
 
       const { data: note } = await supabase
         .from('debit_credit_notes')
@@ -415,12 +488,18 @@ export async function postAdjustmentNote(noteId: string): Promise<void> {
           })
           .eq('id', noteId)
 
-        try {
-          await createLinkedJournalForNote(note)
-        } catch {}
+        targetNote = { ...note, status: 'posted', posted_at: new Date().toISOString(), posted_by: currentUserId }
       }
     } catch {
       // optimistic state is persisted
+    }
+  }
+
+  if (targetNote) {
+    try {
+      await syncPostedNoteEffects(targetNote)
+    } catch (e) {
+      console.warn('Failed to sync posted adjustment note:', e)
     }
   }
 }
@@ -432,13 +511,15 @@ export async function cancelAdjustmentNote(
 ): Promise<void> {
   const localList = getStoredDebitCreditNotes()
   const existingIndex = localList.findIndex((n) => n.id === noteId)
+  let cancelledNote: any = null
   if (existingIndex !== -1 && localList[existingIndex]) {
     const existing = localList[existingIndex]!
-    localList[existingIndex] = {
+    cancelledNote = {
       ...existing,
       status: 'cancelled',
       reason: `${existing.reason} [CANCELLED: ${cancellationReason}]`,
     }
+    localList[existingIndex] = cancelledNote
     saveStoredDebitCreditNotes(localList)
   }
 
@@ -460,118 +541,319 @@ export async function cancelAdjustmentNote(
             reason: updatedReason,
           })
           .eq('id', noteId)
+        cancelledNote = { ...note, status: 'cancelled', reason: updatedReason }
       }
     } catch {
       // optimistic state is persisted
     }
   }
+
+  if (cancelledNote) {
+    await logSystemAction({
+      branchId: cancelledNote.branch_id,
+      eventType: 'other',
+      severity: 'warning',
+      targetTable: 'debit_credit_notes',
+      targetId: cancelledNote.id,
+      action: 'adjustment_note_cancelled',
+      title: `Cancelled Adjustment Note ${cancelledNote.note_number}`,
+      details: {
+        note_number: cancelledNote.note_number,
+        cancellation_reason: cancellationReason,
+      },
+    })
+  }
 }
 
-// ── 7. Helper to create balancing Journal Entry for posted note ───────────────
-async function createLinkedJournalForNote(note: any): Promise<void> {
+// ── 7. Sync posted note to Journal Entries, GL, COA, Party Ledger & Audit ───
+async function syncPostedNoteEffects(note: any): Promise<void> {
   const supabase = db()
   const companyId = await currentCompanyId()
+  const coaList = getStoredChartAccountsList()
+  let accounts: any[] = [...coaList]
 
-  let accounts: any[] = []
-  if (isUuid(companyId) && !isBackendOffline()) {
+  if (accounts.length === 0 && isUuid(companyId) && !isBackendOffline()) {
     try {
       const { data: coaAccounts } = await supabase
         .from('chart_of_accounts')
-        .select('id, account_code, account_name, account_type, subtype')
+        .select('id, account_code, account_name, account_type, normal_balance, subtype')
         .eq('company_id', companyId)
         .eq('is_active', true)
       if (coaAccounts) accounts = coaAccounts as any[]
     } catch {}
   }
-  const arAccount = accounts.find((a: any) => a.account_code === '1100' || a.subtype === 'accounts_receivable' || (a.account_name && a.account_name.toLowerCase().includes('receivable')))
-  const apAccount = accounts.find((a: any) => a.account_code === '2100' || a.subtype === 'accounts_payable' || (a.account_name && a.account_name.toLowerCase().includes('payable')))
-  const salesAdjAccount = accounts.find((a: any) => a.account_code === '4100' || a.subtype === 'sales_returns' || a.account_type === 'income' || a.account_type === 'expense')
-  const purchaseAdjAccount = accounts.find((a: any) => a.account_code === '5100' || a.subtype === 'purchase_returns' || a.account_type === 'cost_of_sales' || a.account_type === 'income')
 
-  let debitAccountId: string | undefined
-  let creditAccountId: string | undefined
+  const arAccount = accounts.find(
+    (a: any) =>
+      a.account_code === '1100' ||
+      a.subtype === 'accounts_receivable' ||
+      (a.account_name && a.account_name.toLowerCase().includes('receivable'))
+  )
+  const apAccount = accounts.find(
+    (a: any) =>
+      a.account_code === '2100' ||
+      a.account_code === '2000' ||
+      a.subtype === 'accounts_payable' ||
+      (a.account_name && a.account_name.toLowerCase().includes('payable'))
+  )
+  const salesAdjAccount = accounts.find(
+    (a: any) =>
+      a.account_code === '4100' ||
+      a.subtype === 'sales_returns' ||
+      a.account_type === 'income' ||
+      a.account_type === 'expense'
+  )
+  const purchaseAdjAccount = accounts.find(
+    (a: any) =>
+      a.account_code === '5100' ||
+      a.subtype === 'purchase_returns' ||
+      a.account_type === 'cost_of_sales' ||
+      a.account_type === 'expense'
+  )
+
+  let debitAcc: any
+  let creditAcc: any
 
   if (note.entity_type === 'customer') {
     if (note.note_type === 'credit_note') {
-      // Credit Note to Customer: Debit Sales Returns / Adjustment, Credit AR
-      debitAccountId = salesAdjAccount?.id || accounts[0]?.id
-      creditAccountId = arAccount?.id || accounts[1]?.id
+      debitAcc = salesAdjAccount || accounts[0]
+      creditAcc = arAccount || accounts[1]
     } else {
-      // Debit Note to Customer: Debit AR, Credit Income/Adjustment
-      debitAccountId = arAccount?.id || accounts[0]?.id
-      creditAccountId = salesAdjAccount?.id || accounts[1]?.id
+      debitAcc = arAccount || accounts[0]
+      creditAcc = salesAdjAccount || accounts[1]
     }
   } else {
     if (note.note_type === 'debit_note') {
-      // Debit Note to Vendor: Debit AP, Credit Purchase Adjustment / Rebate
-      debitAccountId = apAccount?.id || accounts[0]?.id
-      creditAccountId = purchaseAdjAccount?.id || accounts[1]?.id
+      debitAcc = apAccount || accounts[0]
+      creditAcc = purchaseAdjAccount || accounts[1]
     } else {
-      // Credit Note from Vendor: Debit Expense/Asset, Credit AP
-      debitAccountId = purchaseAdjAccount?.id || accounts[0]?.id
-      creditAccountId = apAccount?.id || accounts[1]?.id
+      debitAcc = purchaseAdjAccount || accounts[0]
+      creditAcc = apAccount || accounts[1]
     }
   }
 
-  if (!debitAccountId || !creditAccountId || debitAccountId === creditAccountId) {
-    return
-  }
-
-  const { data: userRes } = await supabase.auth.getUser()
-  const userId = userRes?.user?.id || null
-
+  const amount = Number(note.amount) || 0
+  const userId = useAuthStore.getState().user?.id || null
   const jeNumber = `JV-${note.note_number}`
   const description = `${note.note_type === 'credit_note' ? 'Credit Note' : 'Debit Note'} ${note.note_number}: ${note.reason}`
+  const branchName =
+    useBranchStore.getState().branches.find((b) => b.id === note.branch_id)?.name ||
+    note.branch_name ||
+    'Main Store'
 
-  const { data: je, error: jeErr } = await supabase
-    .from('journal_entries')
-    .insert({
-      company_id: companyId,
-      branch_id: note.branch_id,
-      entry_number: jeNumber,
-      entry_date: note.note_date,
-      description: description,
-      reference_type: 'debit_credit_note',
-      reference_id: note.id,
-      total_debit: note.amount,
-      total_credit: note.amount,
-      status: 'posted',
-      created_by: userId,
-      posted_at: new Date().toISOString(),
-      posted_by: userId,
-    })
-    .select()
-    .single()
+  let linkedJeId = `je-note-${note.id}`
 
-  if (jeErr || !je) return
+  // 1) Create & persist posted Journal Entry locally (and Supabase if online)
+  if (debitAcc && creditAcc && debitAcc.id !== creditAcc.id) {
+    if (!isBackendOffline() && isUuid(companyId)) {
+      try {
+        const { data: je, error: jeErr } = await supabase
+          .from('journal_entries')
+          .insert({
+            company_id: companyId,
+            branch_id: toValidUuid(note.branch_id),
+            entry_number: jeNumber,
+            entry_date: note.note_date,
+            description,
+            reference_type: 'debit_credit_note',
+            reference_id: isUuid(note.id) ? note.id : null,
+            total_debit: amount,
+            total_credit: amount,
+            status: 'posted',
+            created_by: userId,
+            posted_at: new Date().toISOString(),
+            posted_by: userId,
+          })
+          .select()
+          .single()
 
-  // Insert balancing lines
-  await supabase.from('journal_entry_lines').insert([
-    {
-      journal_entry_id: je.id,
-      company_id: companyId,
-      account_id: debitAccountId,
-      description: description,
-      debit: note.amount,
-      credit: 0,
-      partner_type: note.entity_type,
-      partner_id: note.entity_id,
+        if (!jeErr && je) {
+          linkedJeId = je.id
+          await supabase.from('journal_entry_lines').insert([
+            {
+              journal_entry_id: je.id,
+              company_id: companyId,
+              account_id: debitAcc.id,
+              description,
+              debit: amount,
+              credit: 0,
+              partner_type: note.entity_type,
+              partner_id: isUuid(note.entity_id) ? note.entity_id : null,
+            },
+            {
+              journal_entry_id: je.id,
+              company_id: companyId,
+              account_id: creditAcc.id,
+              description,
+              debit: 0,
+              credit: amount,
+              partner_type: note.entity_type,
+              partner_id: isUuid(note.entity_id) ? note.entity_id : null,
+            },
+          ])
+
+          if (isUuid(note.id)) {
+            await supabase
+              .from('debit_credit_notes')
+              .update({ journal_entry_id: je.id })
+              .eq('id', note.id)
+          }
+        }
+      } catch {}
+    }
+
+    // Save local Journal Entry
+    const existingJournals = getStoredJournalEntries().filter(
+      (j) => !(j.reference_type === 'debit_credit_note' && j.reference_id === note.id)
+    )
+    saveStoredJournalEntries([
+      {
+        id: linkedJeId,
+        company_id: companyId,
+        branch_id: note.branch_id,
+        entry_number: jeNumber,
+        entry_date: note.note_date,
+        description,
+        reference_type: 'debit_credit_note',
+        reference_id: note.id,
+        total_debit: amount,
+        total_credit: amount,
+        status: 'posted',
+        created_at: new Date().toISOString(),
+        created_by: userId,
+        posted_at: new Date().toISOString(),
+        posted_by: userId,
+        lines: [
+          {
+            account_id: debitAcc.id,
+            account_code: debitAcc.account_code,
+            account_name: debitAcc.account_name,
+            debit: amount,
+            credit: 0,
+            description,
+            partner_type: note.entity_type,
+            partner_id: note.entity_id,
+          },
+          {
+            account_id: creditAcc.id,
+            account_code: creditAcc.account_code,
+            account_name: creditAcc.account_name,
+            debit: 0,
+            credit: amount,
+            description,
+            partner_type: note.entity_type,
+            partner_id: note.entity_id,
+          },
+        ],
+      },
+      ...existingJournals,
+    ])
+
+    // 2) Sync to General Ledger
+    const existingGl = getStoredGlEntries().filter(
+      (g) => !(g.reference_type === 'debit_credit_note' && g.reference_id === note.id)
+    )
+    saveStoredGlEntries([
+      {
+        id: `gl-note-${note.id}-dr`,
+        entry_date: note.note_date,
+        entry_type: 'adjustment_note',
+        reference_type: 'debit_credit_note',
+        reference_id: note.id,
+        reference_number: note.note_number,
+        account_id: debitAcc.id,
+        account_code: debitAcc.account_code || 'ADJ',
+        account_name: debitAcc.account_name || 'Adjustment Account',
+        account_type: debitAcc.account_type || 'asset',
+        normal_balance: (debitAcc.normal_balance || 'debit') as 'debit' | 'credit',
+        branch_id: note.branch_id,
+        branch_name: branchName,
+        debit: amount,
+        credit: 0,
+        narration: description,
+        created_at: new Date().toISOString(),
+      },
+      {
+        id: `gl-note-${note.id}-cr`,
+        entry_date: note.note_date,
+        entry_type: 'adjustment_note',
+        reference_type: 'debit_credit_note',
+        reference_id: note.id,
+        reference_number: note.note_number,
+        account_id: creditAcc.id,
+        account_code: creditAcc.account_code || 'ADJ',
+        account_name: creditAcc.account_name || 'Adjustment Account',
+        account_type: creditAcc.account_type || 'asset',
+        normal_balance: (creditAcc.normal_balance || 'credit') as 'debit' | 'credit',
+        branch_id: note.branch_id,
+        branch_name: branchName,
+        debit: 0,
+        credit: amount,
+        narration: description,
+        created_at: new Date().toISOString(),
+      },
+      ...existingGl,
+    ])
+
+    // 3) Update Chart of Accounts balances
+    if (coaList.length > 0) {
+      const drCoa = coaList.find((a) => a.id === debitAcc.id)
+      if (drCoa) {
+        drCoa.balance = Number(drCoa.balance || 0) + (drCoa.normal_balance === 'debit' ? amount : -amount)
+      }
+      const crCoa = coaList.find((a) => a.id === creditAcc.id)
+      if (crCoa) {
+        crCoa.balance = Number(crCoa.balance || 0) + (crCoa.normal_balance === 'credit' ? amount : -amount)
+      }
+      saveStoredChartAccountsList(coaList)
+    }
+  }
+
+  // 4) Sync Customer AR Ledger Adjustments if Customer Note
+  if (note.entity_type === 'customer') {
+    const existingAdj = getStoredArAdjustments().filter(
+      (a) => a.reference_number !== note.note_number
+    )
+    saveStoredArAdjustments([
+      {
+        id: `adj-note-${note.id}`,
+        customer_id: note.entity_id,
+        entry_date: note.note_date,
+        entry_type: note.note_type === 'credit_note' ? 'credit_note' : 'debit_note',
+        reference_number: note.note_number,
+        direction: note.note_type === 'credit_note' ? 'credit' : 'debit',
+        amount,
+        notes: note.reason,
+        created_at: new Date().toISOString(),
+      },
+      ...existingAdj,
+    ])
+  }
+
+  // 5) Update local note with journal_entry_id
+  const notesList = getStoredDebitCreditNotes()
+  const nIdx = notesList.findIndex((n) => n.id === note.id)
+  if (nIdx >= 0 && notesList[nIdx]) {
+    notesList[nIdx] = { ...notesList[nIdx]!, journal_entry_id: linkedJeId }
+    saveStoredDebitCreditNotes(notesList)
+  }
+
+  // 6) Audit Trail
+  await logSystemAction({
+    branchId: note.branch_id,
+    eventType: 'other',
+    severity: 'info',
+    targetTable: 'debit_credit_notes',
+    targetId: note.id,
+    action: 'adjustment_note_posted',
+    title: `Posted ${note.note_type === 'credit_note' ? 'Credit Note' : 'Debit Note'} ${note.note_number} to GL & Party Ledger`,
+    newValues: {
+      note_number: note.note_number,
+      note_type: note.note_type,
+      entity_type: note.entity_type,
+      entity_id: note.entity_id,
+      amount,
+      journal_entry_id: linkedJeId,
     },
-    {
-      journal_entry_id: je.id,
-      company_id: companyId,
-      account_id: creditAccountId,
-      description: description,
-      debit: 0,
-      credit: note.amount,
-      partner_type: note.entity_type,
-      partner_id: note.entity_id,
-    },
-  ])
-
-  // Link journal_entry_id back to note
-  await supabase
-    .from('debit_credit_notes')
-    .update({ journal_entry_id: je.id })
-    .eq('id', note.id)
+  })
 }

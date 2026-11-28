@@ -2,6 +2,7 @@ import { requireSupabase, throwOnError } from './client'
 import { recordActiveShiftTransactionIfCash } from './shiftService'
 import { isBackendOffline } from '../lib/supabase'
 import { getStoredProductsList } from './products'
+import { getStockBalanceOverrides, saveStockBalanceOverride, type StockBalanceOverride } from './inventory'
 import { MOCK_PRODUCTS, MOCK_CUSTOMERS, MOCK_INVOICES, MOCK_BRANCHES, type MockProductVariant } from './mockData'
 import type {
   CustomerBalance, CustomerStatement, InvoicePaymentRow,
@@ -174,7 +175,32 @@ export function saveStoredInvoices(list: StoredSalesInvoice[]) {
 
 // ─── Product lookup ───────────────────────────────────────────────────────────
 
+function applyStockOverrideToPosProduct(
+  p: PosProduct,
+  overrides: Record<string, StockBalanceOverride>,
+  locationId?: string
+): PosProduct {
+  const ov =
+    (locationId ? overrides[`${locationId}:${p.product_variant_id}`] : undefined) ||
+    overrides[`:${p.product_variant_id}`] ||
+    overrides[p.product_variant_id] ||
+    Object.entries(overrides).find(([k]) => k.endsWith(`:${p.product_variant_id}`))?.[1]
+
+  if (!ov) return p
+
+  const avail = Number(ov.available_quantity ?? Math.max(0, Number(ov.quantity_on_hand) - Number(ov.reserved_quantity ?? 0)))
+  return {
+    ...p,
+    available_quantity: avail,
+    company_available_quantity: avail,
+    retail_price: ov.retail_price !== undefined ? Number(ov.retail_price) : p.retail_price,
+    wholesale_price: ov.wholesale_price !== undefined ? Number(ov.wholesale_price) : p.wholesale_price,
+    last_cost: ov.weighted_average_cost !== undefined ? Number(ov.weighted_average_cost) : p.last_cost,
+  }
+}
+
 export async function listPosProducts(search = '', locationId?: string): Promise<PosProduct[]> {
+  const overrides = getStockBalanceOverrides()
   if (!isBackendOffline()) {
     try {
       const trimmed = search.trim()
@@ -200,22 +226,47 @@ export async function listPosProducts(search = '', locationId?: string): Promise
       const { data, error } = await q
       if (!error && data && data.length > 0) {
         const products = (data ?? []) as unknown as PosProduct[]
-        if (locationId && products.length > 0) {
+        const isUuid = !!locationId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(locationId)
+        if (isUuid && products.length > 0) {
           const variantIds = products.map(p => p.product_variant_id)
-          const { data: stockData } = await requireSupabase()
+          const { data: stockData, error: stockError } = await requireSupabase()
             .from('current_stock')
             .select('product_variant_id, available_quantity')
             .eq('stock_location_id', locationId)
             .in('product_variant_id', variantIds)
 
-          const map = new Map(((stockData ?? []) as unknown as Array<{ product_variant_id: string; available_quantity: number }>).map(s => [s.product_variant_id, Number(s.available_quantity ?? 0)]))
-          return products.map(p => ({
-            ...p,
-            company_available_quantity: p.available_quantity,
-            available_quantity: map.get(p.product_variant_id) ?? 0,
-          }))
+          if (!stockError && stockData && stockData.length > 0) {
+            const map = new Map(
+              (stockData as unknown as Array<{ product_variant_id: string; available_quantity: number }>).map(
+                s => [s.product_variant_id, Number(s.available_quantity ?? 0)]
+              )
+            )
+            return products.map(p =>
+              applyStockOverrideToPosProduct(
+                {
+                  ...p,
+                  company_available_quantity: Number(p.available_quantity ?? 0),
+                  available_quantity: map.has(p.product_variant_id)
+                    ? (map.get(p.product_variant_id) ?? 0)
+                    : Number(p.available_quantity ?? 0),
+                },
+                overrides,
+                locationId
+              )
+            )
+          }
         }
-        return products.map(p => ({ ...p, company_available_quantity: p.available_quantity }))
+        return products.map(p =>
+          applyStockOverrideToPosProduct(
+            {
+              ...p,
+              company_available_quantity: Number(p.available_quantity ?? 0),
+              available_quantity: Number(p.available_quantity ?? 0),
+            },
+            overrides,
+            locationId
+          )
+        )
       }
     } catch {}
   }
@@ -253,9 +304,11 @@ export async function listPosProducts(search = '', locationId?: string): Promise
     allPos.push(...MOCK_PRODUCTS.map(mapMockToPos))
   }
 
+  const withOverrides = allPos.map(p => applyStockOverrideToPosProduct(p, overrides, locationId))
+
   if (search.trim()) {
     const s = search.toLowerCase().trim()
-    return allPos.filter(
+    return withOverrides.filter(
       p =>
         p.product_name.toLowerCase().includes(s) ||
         p.sku.toLowerCase().includes(s) ||
@@ -263,12 +316,13 @@ export async function listPosProducts(search = '', locationId?: string): Promise
         p.product_code.toLowerCase().includes(s)
     )
   }
-  return allPos
+  return withOverrides
 }
 
 export async function findPosByBarcode(barcode: string, _locationId?: string): Promise<PosProduct | null> {
   const cleanCode = barcode.trim()
   if (!cleanCode) return null
+  const overrides = getStockBalanceOverrides()
 
   if (!isBackendOffline()) {
     try {
@@ -306,12 +360,12 @@ export async function findPosByBarcode(barcode: string, _locationId?: string): P
       if (data) {
         const p = { ...(data as unknown as PosProduct) }
         p.company_available_quantity = p.available_quantity
-        return p
+        return applyStockOverrideToPosProduct(p, overrides, _locationId)
       }
     } catch {}
   }
 
-  const all = await listPosProducts()
+  const all = await listPosProducts('', _locationId)
   const match = all.find(p => p.barcode === cleanCode || p.sku.toLowerCase() === cleanCode.toLowerCase())
   return match || null
 }
@@ -348,9 +402,44 @@ export async function createSalesDraft(
   const balance = Math.max(0, grandTotal - paid)
   const change = Math.max(0, paid - grandTotal)
 
-  const customer = MOCK_CUSTOMERS.find((c) => c.id === header.customer_id)
-  const custName = customer?.name || (header.customer_id === 'cust-walkin' ? 'Walk-in Cash Customer' : 'Cash Customer')
-  const custCode = customer?.customer_code || 'CUST'
+  let customer = MOCK_CUSTOMERS.find((c) => c.id === header.customer_id)
+  if (!customer && header.customer_id && header.customer_id !== 'cust-walkin' && !isBackendOffline()) {
+    try {
+      const { data: remoteCust } = await requireSupabase()
+        .from('customers')
+        .select('id, customer_code, name, phone, email, credit_limit, address')
+        .eq('id', header.customer_id)
+        .maybeSingle()
+      if (remoteCust) {
+        const rc = remoteCust as unknown as {
+          id: string
+          customer_code?: string
+          name?: string
+          phone?: string
+          email?: string
+          credit_limit?: number
+          address?: string
+        }
+        customer = {
+          id: rc.id,
+          customer_code: rc.customer_code || 'CUST',
+          name: rc.name || 'Customer',
+          phone: rc.phone || '',
+          email: rc.email || '',
+          credit_limit: Number(rc.credit_limit || 50000),
+          current_balance: 0,
+          is_active: true,
+          address: rc.address || '',
+        }
+      }
+    } catch {}
+  }
+  const extraHeader = header as unknown as { customer_name?: string; customer_code?: string }
+  const custName =
+    extraHeader.customer_name ||
+    customer?.name ||
+    (header.customer_id === 'cust-walkin' ? 'Walk-in Cash Customer' : 'Cash Customer')
+  const custCode = extraHeader.customer_code || customer?.customer_code || 'CUST'
   const branch = MOCK_BRANCHES.find((b) => b.id === header.branch_id)
   const branchName = branch?.name || 'Main Flagship Store - Colombo 03'
 
@@ -552,6 +641,9 @@ export async function recallInvoice(id: string): Promise<SalesActionResult> {
 
 export async function listInvoices(filters: SalesFilters = {}): Promise<Page<SalesInvoiceRow>> {
   const client = requireSupabase()
+  let remoteRows: SalesInvoiceRow[] = []
+  let remoteCount = 0
+
   if (!isBackendOffline()) {
     try {
       let q = client
@@ -570,50 +662,61 @@ export async function listInvoices(filters: SalesFilters = {}): Promise<Page<Sal
       if (filters.customerId) q = q.eq('customer_id', filters.customerId)
       if (filters.branchId) q = q.eq('branch_id', filters.branchId)
       if (filters.invoiceType) q = q.eq('invoice_type', filters.invoiceType)
-      if (filters.dateFrom) q = q.gte('invoice_date', filters.dateFrom)
-      if (filters.dateTo) q = q.lte('invoice_date', filters.dateTo)
+      if (filters.dateFrom) q = q.gte('invoice_date', filters.dateFrom.slice(0, 10))
+      if (filters.dateTo) q = q.lte('invoice_date', `${filters.dateTo.slice(0, 10)}T23:59:59.999`)
       const { data, error, count } = await q
-      if (!error && data && data.length > 0) {
-        return { rows: (data ?? []) as unknown as SalesInvoiceRow[], count: count ?? 0 }
+      if (!error && data) {
+        remoteRows = data as unknown as SalesInvoiceRow[]
+        remoteCount = count ?? remoteRows.length
       }
     } catch {}
   }
 
   const stored = getStoredInvoices()
-  let list = stored.map((s) => s.header)
+  let localList = stored.map((s) => s.header)
 
   if (filters.search) {
     const s = filters.search.toLowerCase()
-    list = list.filter(
+    localList = localList.filter(
       (i) => (i.invoice_number || '').toLowerCase().includes(s) || (i.customer_name || '').toLowerCase().includes(s)
     )
   }
   if (filters.status && filters.status !== 'all') {
-    list = list.filter((i) => i.status === filters.status)
+    localList = localList.filter((i) => i.status === filters.status)
   }
   if (filters.paymentStatus && filters.paymentStatus !== 'all') {
-    list = list.filter((i) => i.payment_status === filters.paymentStatus)
+    localList = localList.filter((i) => i.payment_status === filters.paymentStatus)
   }
   if (filters.customerId) {
-    list = list.filter((i) => i.customer_id === filters.customerId)
+    localList = localList.filter((i) => i.customer_id === filters.customerId)
   }
   if (filters.branchId) {
-    list = list.filter((i) => i.branch_id === filters.branchId)
+    localList = localList.filter((i) => i.branch_id === filters.branchId)
   }
   if (filters.invoiceType) {
-    list = list.filter((i) => i.invoice_type === filters.invoiceType)
+    localList = localList.filter((i) => i.invoice_type === filters.invoiceType)
   }
   if (filters.dateFrom) {
-    list = list.filter((i) => i.invoice_date >= filters.dateFrom!)
+    const df = filters.dateFrom.slice(0, 10)
+    localList = localList.filter((i) => (i.invoice_date || '').slice(0, 10) >= df)
   }
   if (filters.dateTo) {
-    list = list.filter((i) => i.invoice_date <= filters.dateTo!)
+    const dt = filters.dateTo.slice(0, 10)
+    localList = localList.filter((i) => (i.invoice_date || '').slice(0, 10) <= dt)
+  }
+
+  if (remoteRows.length > 0) {
+    const seenIds = new Set(remoteRows.map((r) => r.id))
+    const seenNums = new Set(remoteRows.map((r) => r.invoice_number))
+    const extraLocal = localList.filter((l) => !seenIds.has(l.id) && !seenNums.has(l.invoice_number))
+    const merged = [...extraLocal, ...remoteRows]
+    return { rows: merged, count: remoteCount + extraLocal.length }
   }
 
   const page = filters.page ?? 1,
     size = filters.pageSize ?? 20
-  const paged = list.slice((page - 1) * size, page * size)
-  return { rows: paged, count: list.length }
+  const paged = localList.slice((page - 1) * size, page * size)
+  return { rows: paged, count: localList.length }
 }
 
 export async function listHeldInvoices(branchId?: string): Promise<SalesInvoiceRow[]> {
@@ -673,9 +776,12 @@ export async function invoiceAction(
 ): Promise<SalesActionResult> {
   const statusMap = { post: 'posted', cancel: 'cancelled', reverse: 'reversed' } as const
 
-  // 1. Update local storage
+  // 1. Update local storage & capture items for stock override synchronization
   const stored = getStoredInvoices()
   const found = stored.find((s) => s.header.id === id)
+  const previousStatus = found?.header.status
+  let invoiceItems: SalesInvoiceItemRow[] = found?.items ?? []
+
   if (found) {
     found.header.status = statusMap[action]
     if (action === 'post') {
@@ -687,6 +793,121 @@ export async function invoiceAction(
       found.header.notes = reason ? `Reversed: ${reason}` : 'Reversed'
     }
     saveStoredInvoices(stored)
+  }
+
+  // If invoice wasn't in localStorage, fetch items before RPC if needed for override sync
+  if (invoiceItems.length === 0 && !isBackendOffline()) {
+    try {
+      const detail = await getInvoice(id)
+      if (detail?.items) invoiceItems = detail.items
+    } catch {}
+  }
+
+  const syncOverridesForInvoice = (rpcSucceeded: boolean) => {
+    if (invoiceItems.length === 0) return
+    const shouldApply =
+      (action === 'post' && previousStatus !== 'posted') ||
+      ((action === 'reverse' || action === 'cancel') && previousStatus === 'posted')
+    if (!shouldApply) return
+
+    const overrides = getStockBalanceOverrides()
+    const sign = action === 'post' ? -1 : 1
+
+    for (const item of invoiceItems) {
+      const variantId = item.product_variant_id
+      if (!variantId) continue
+      const qty = Number(item.quantity ?? 0)
+      if (!qty) continue
+      const extraItem = item as unknown as { line_type?: string; stock_location_id?: string }
+      const isReturnLine = extraItem.line_type === 'return'
+      const delta = (isReturnLine ? -sign : sign) * qty
+
+      const locKey = extraItem.stock_location_id ? `${extraItem.stock_location_id}:${variantId}` : ''
+      const matchedKey =
+        (locKey && overrides[locKey] ? locKey : '') ||
+        (overrides[`:${variantId}`] ? `:${variantId}` : '') ||
+        (overrides[variantId] ? variantId : '') ||
+        Object.keys(overrides).find((k) => k.endsWith(`:${variantId}`)) ||
+        ''
+
+      const existing = matchedKey ? overrides[matchedKey] : undefined
+      // If Supabase RPC succeeded, only update if a local override already existed so we keep it in sync
+      if (!existing && rpcSucceeded) continue
+
+      const key = matchedKey || locKey || `:${variantId}`
+      const curOnHand = Number(existing?.quantity_on_hand ?? 0)
+      const curReserved = Number(existing?.reserved_quantity ?? 0)
+      const nextOnHand = Math.max(0, curOnHand + delta)
+      const nextAvail = Math.max(0, nextOnHand - curReserved)
+
+      saveStockBalanceOverride({
+        key,
+        quantity_on_hand: nextOnHand,
+        reserved_quantity: curReserved,
+        available_quantity: nextAvail,
+        weighted_average_cost: Number(existing?.weighted_average_cost ?? 0),
+        retail_price: Number(existing?.retail_price ?? item.unit_price ?? 0),
+        wholesale_price: existing?.wholesale_price,
+        reorder_level: Number(existing?.reorder_level ?? 10),
+        minimum_stock: Number(existing?.minimum_stock ?? 0),
+        updated_at: new Date().toISOString(),
+      })
+    }
+  }
+
+  const syncArForInvoice = () => {
+    if (!found) return
+    const inv = found.header
+    const arList = getStoredArInvoices()
+
+    if (action === 'post') {
+      const hasCredit = Number(inv.balance_amount || 0) > 0 || inv.invoice_type === 'credit' || inv.invoice_type === 'mixed'
+      if (!hasCredit) return
+
+      const arEntry: StoredArInvoice = {
+        id: inv.id,
+        customer_id: inv.customer_id,
+        customer_code: inv.customer_code || 'CUST',
+        customer_name: inv.customer_name || 'Credit Customer',
+        invoice_number: inv.invoice_number,
+        invoice_date: (inv.invoice_date || new Date().toISOString()).slice(0, 10),
+        due_date: (inv.due_date || inv.invoice_date || new Date().toISOString()).slice(0, 10),
+        branch_id: inv.branch_id,
+        branch_name: inv.branch_name || 'Main Flagship Store - Colombo 03',
+        grand_total: Number(inv.grand_total || 0),
+        paid_amount: Number(inv.paid_amount || 0),
+        balance_amount: Number(inv.balance_amount || 0),
+        notes: inv.notes || 'POS Credit Sales Invoice',
+        status: 'posted',
+      }
+      const existingIdx = arList.findIndex((a) => a.id === inv.id || a.invoice_number === inv.invoice_number)
+      if (existingIdx >= 0) arList[existingIdx] = arEntry
+      else arList.unshift(arEntry)
+      saveStoredArInvoices(arList)
+
+      // Ensure customer exists in Credit Profiles so they show in Customer Balances & Statement
+      const profiles = getCustomerCreditProfiles()
+      if (!profiles.some((p) => p.customer_id === inv.customer_id)) {
+        profiles.push({
+          customer_id: inv.customer_id,
+          customer_code: inv.customer_code || 'CUST',
+          customer_name: inv.customer_name || 'Credit Customer',
+          phone: inv.customer_phone || '',
+          email: '',
+          customer_type: 'retail',
+          credit_limit: Number(inv.credit_limit || 50000),
+          credit_days: 30,
+          credit_status: 'active',
+          opening_balance: 0,
+          return_balance: 0,
+          cheque_return_balance: 0,
+        })
+        saveCustomerCreditProfiles(profiles)
+      }
+    } else if (action === 'reverse' || action === 'cancel') {
+      const next = arList.filter((a) => a.id !== inv.id && a.invoice_number !== inv.invoice_number)
+      if (next.length !== arList.length) saveStoredArInvoices(next)
+    }
   }
 
   // 2. Try remote RPC if online
@@ -702,10 +923,15 @@ export async function invoiceAction(
     try {
       const { data, error } = await rpc(names[action], args)
       if (!error && data) {
+        syncOverridesForInvoice(true)
+        syncArForInvoice()
         return data as SalesActionResult
       }
     } catch {}
   }
+
+  syncOverridesForInvoice(false)
+  syncArForInvoice()
 
   return {
     id,
@@ -1476,48 +1702,975 @@ export async function createCustomerPayment(input: Record<string, unknown>): Pro
 }
 
 export async function customerPaymentAction(action: 'post' | 'reverse', id: string, reason = ''): Promise<SalesActionResult> {
-  const { data, error } = await rpc(
-    action === 'post' ? 'post_customer_payment' : 'reverse_customer_payment',
-    action === 'post' ? { p_payment_id: id } : { p_payment_id: id, p_reason: reason }
-  )
-  throwOnError(error)
-  return data as SalesActionResult
+  if (!isBackendOffline()) {
+    const { data, error } = await rpc(
+      action === 'post' ? 'post_customer_payment' : 'reverse_customer_payment',
+      action === 'post' ? { p_payment_id: id } : { p_payment_id: id, p_reason: reason }
+    )
+    throwOnError(error)
+    return data as SalesActionResult
+  }
+  return { id, document_number: `CP-${id.slice(-4)}`, status: action === 'post' ? 'posted' : 'reversed' }
 }
 
-// ─── Customer ledger ─────────────────────────────────────────────────────────
+// ─── Customer AR Subledger & Persistent Storage ──────────────────────────────
+
+const AR_INVOICES_STORAGE_KEY = 'bb_customer_ar_invoices_v1'
+const AR_RECEIPTS_STORAGE_KEY = 'bb_customer_receipts_v1'
+const AR_PROFILES_STORAGE_KEY = 'bb_customer_credit_profiles_v1'
+const AR_ADJUSTMENTS_STORAGE_KEY = 'bb_customer_adjustments_v1'
+
+export interface StoredArInvoice {
+  id: string
+  customer_id: string
+  customer_code: string
+  customer_name: string
+  invoice_number: string
+  invoice_date: string
+  due_date: string
+  branch_id: string
+  branch_name: string
+  grand_total: number
+  paid_amount: number
+  balance_amount: number
+  notes: string
+  status: 'posted'
+}
+
+export interface CustomerCreditProfileOverride {
+  customer_id: string
+  customer_code: string
+  customer_name: string
+  phone: string
+  email: string
+  customer_type: 'retail' | 'wholesale' | 'corporate' | 'vip'
+  credit_limit: number
+  credit_days: number
+  credit_status: 'active' | 'watch' | 'hold'
+  opening_balance: number
+  return_balance: number
+  cheque_return_balance: number
+  notes?: string
+}
+
+export interface CustomerLedgerAdjustment {
+  id: string
+  customer_id: string
+  entry_date: string
+  entry_type: 'adjustment' | 'return' | 'cheque_return' | 'opening'
+  direction: 'debit' | 'credit'
+  reference_number: string
+  amount: number
+  branch_name: string
+  notes: string
+  created_user: string
+  created_at: string
+}
+
+export interface CustomerAgingRow {
+  customer_id: string
+  customer_code: string
+  customer_name: string
+  customer_type: string
+  phone: string | null
+  credit_limit: number
+  credit_days: number
+  credit_status: 'active' | 'watch' | 'hold'
+  bucket_0_30: number
+  bucket_31_60: number
+  bucket_61_90: number
+  bucket_90_plus: number
+  unapplied_credits: number
+  total_outstanding: number
+  overdue_amount: number
+  oldest_invoice_days: number
+  open_invoice_count: number
+}
+
+const daysAgoDate = (days: number): string =>
+  new Date(Date.now() - days * 86400 * 1000).toISOString().split('T')[0] ?? ''
+
+const daysFromNowDate = (days: number): string =>
+  new Date(Date.now() + days * 86400 * 1000).toISOString().split('T')[0] ?? ''
+
+const DEFAULT_CREDIT_PROFILES: CustomerCreditProfileOverride[] = [
+  {
+    customer_id: 'cust-nimalka',
+    customer_code: 'CUST-101',
+    customer_name: 'Nimalka Perera',
+    phone: '+94 77 123 4567',
+    email: 'nimalka.perera@gmail.com',
+    customer_type: 'vip',
+    credit_limit: 75000,
+    credit_days: 30,
+    credit_status: 'active',
+    opening_balance: 5000,
+    return_balance: 3500,
+    cheque_return_balance: 0,
+    notes: 'Platinum Nursery Club member — prompt bank transfer settlement',
+  },
+  {
+    customer_id: 'cust-kusal',
+    customer_code: 'CUST-102',
+    customer_name: 'Kusal Fernando',
+    phone: '+94 71 987 6543',
+    email: 'kusal.fernando@outlook.com',
+    customer_type: 'wholesale',
+    credit_limit: 120000,
+    credit_days: 30,
+    credit_status: 'active',
+    opening_balance: 12000,
+    return_balance: 0,
+    cheque_return_balance: 0,
+    notes: 'Suburban Baby Care Boutique reseller account',
+  },
+  {
+    customer_id: 'cust-dilshan',
+    customer_code: 'CUST-104',
+    customer_name: 'Dilshan Rajapaksa',
+    phone: '+94 70 888 9999',
+    email: 'dilshan.raj@gmail.com',
+    customer_type: 'corporate',
+    credit_limit: 150000,
+    credit_days: 45,
+    credit_status: 'watch',
+    opening_balance: 15000,
+    return_balance: 4500,
+    cheque_return_balance: 12500,
+    notes: 'High-volume nursery furniture & stroller account — 1 returned cheque under follow-up',
+  },
+  {
+    customer_id: 'cust-sarah',
+    customer_code: 'CUST-103',
+    customer_name: 'Sarah De Silva',
+    phone: '+94 76 555 4321',
+    email: 'sarah.desilva@yahoo.com',
+    customer_type: 'vip',
+    credit_limit: 75000,
+    credit_days: 30,
+    credit_status: 'active',
+    opening_balance: 0,
+    return_balance: 2400,
+    cheque_return_balance: 0,
+    notes: 'Zero overdue balance — holds LKR 2,400 unapplied return credit',
+  },
+  {
+    customer_id: 'cust-little-stars',
+    customer_code: 'CUST-105',
+    customer_name: 'Little Stars Montessori & Daycare Pvt Ltd',
+    phone: '+94 11 269 4488',
+    email: 'accounts@littlestars.lk',
+    customer_type: 'corporate',
+    credit_limit: 250000,
+    credit_days: 45,
+    credit_status: 'active',
+    opening_balance: 25000,
+    return_balance: 0,
+    cheque_return_balance: 0,
+    notes: 'Institutional bulk supply contract for diapers, wipes, and activity gyms',
+  },
+  {
+    customer_id: 'cust-ninewells-gift',
+    customer_code: 'CUST-106',
+    customer_name: 'Ninewells Maternity Gift Lounge',
+    phone: '+94 11 204 9900',
+    email: 'procurement@ninewellsgifts.lk',
+    customer_type: 'wholesale',
+    credit_limit: 200000,
+    credit_days: 30,
+    credit_status: 'hold',
+    opening_balance: 30000,
+    return_balance: 6000,
+    cheque_return_balance: 0,
+    notes: 'Consignment partner — 90+ day invoice requires clearance before next dispatch',
+  },
+  {
+    customer_id: 'cust-walkin',
+    customer_code: 'CUST-000',
+    customer_name: 'Walk-in Cash Customer',
+    phone: '+94 77 000 0000',
+    email: 'cash@babybloom.lk',
+    customer_type: 'retail',
+    credit_limit: 0,
+    credit_days: 0,
+    credit_status: 'active',
+    opening_balance: 0,
+    return_balance: 0,
+    cheque_return_balance: 0,
+    notes: 'Default counter cash customer',
+  },
+]
+
+const DEFAULT_AR_INVOICES: StoredArInvoice[] = [
+  {
+    id: 'inv-ar-101',
+    customer_id: 'cust-nimalka',
+    customer_code: 'CUST-101',
+    customer_name: 'Nimalka Perera',
+    invoice_number: 'INV-2026-0034',
+    invoice_date: daysAgoDate(22),
+    due_date: daysFromNowDate(8),
+    branch_id: 'branch-colombo',
+    branch_name: 'Main Flagship Store - Colombo 03',
+    grand_total: 32000,
+    paid_amount: 15000,
+    balance_amount: 17000,
+    notes: 'Philips Avent Natural Feeding Starter Kit & Bamboo Swaddles',
+    status: 'posted',
+  },
+  {
+    id: 'inv-ar-102',
+    customer_id: 'cust-kusal',
+    customer_code: 'CUST-102',
+    customer_name: 'Kusal Fernando',
+    invoice_number: 'INV-2026-0029',
+    invoice_date: daysAgoDate(41),
+    due_date: daysAgoDate(11),
+    branch_id: 'branch-colombo',
+    branch_name: 'Main Flagship Store - Colombo 03',
+    grand_total: 38000,
+    paid_amount: 8000,
+    balance_amount: 30000,
+    notes: 'Wholesale carton — Pampers Premium Care Size 3 & Baby Rompers',
+    status: 'posted',
+  },
+  {
+    id: 'inv-ar-103',
+    customer_id: 'cust-kusal',
+    customer_code: 'CUST-102',
+    customer_name: 'Kusal Fernando',
+    invoice_number: 'INV-2026-0040',
+    invoice_date: daysAgoDate(8),
+    due_date: daysFromNowDate(22),
+    branch_id: 'branch-colombo',
+    branch_name: 'Main Flagship Store - Colombo 03',
+    grand_total: 24500,
+    paid_amount: 0,
+    balance_amount: 24500,
+    notes: 'Fisher-Price Kick & Play Piano Gyms (x2) + Teething Sets',
+    status: 'posted',
+  },
+  {
+    id: 'inv-ar-104',
+    customer_id: 'cust-dilshan',
+    customer_code: 'CUST-104',
+    customer_name: 'Dilshan Rajapaksa',
+    invoice_number: 'INV-2026-0019',
+    invoice_date: daysAgoDate(68),
+    due_date: daysAgoDate(23),
+    branch_id: 'branch-kandy',
+    branch_name: 'Kandy City Centre Branch',
+    grand_total: 89500,
+    paid_amount: 25000,
+    balance_amount: 64500,
+    notes: 'Chicco Bravo Trio Travel System Stroller — Black Titanium Edition',
+    status: 'posted',
+  },
+  {
+    id: 'inv-ar-105',
+    customer_id: 'cust-dilshan',
+    customer_code: 'CUST-104',
+    customer_name: 'Dilshan Rajapaksa',
+    invoice_number: 'INV-2026-0039',
+    invoice_date: daysAgoDate(14),
+    due_date: daysFromNowDate(31),
+    branch_id: 'branch-kandy',
+    branch_name: 'Kandy City Centre Branch',
+    grand_total: 34000,
+    paid_amount: 0,
+    balance_amount: 34000,
+    notes: 'Mothercare Nursery Bedding Bundle & Ultrasonic Humidifier',
+    status: 'posted',
+  },
+  {
+    id: 'inv-ar-106',
+    customer_id: 'cust-little-stars',
+    customer_code: 'CUST-105',
+    customer_name: 'Little Stars Montessori & Daycare Pvt Ltd',
+    invoice_number: 'INV-2026-0031',
+    invoice_date: daysAgoDate(35),
+    due_date: daysFromNowDate(10),
+    branch_id: 'branch-colombo',
+    branch_name: 'Main Flagship Store - Colombo 03',
+    grand_total: 96000,
+    paid_amount: 36000,
+    balance_amount: 60000,
+    notes: 'Monthly institutional hygiene & sensory toy supply order',
+    status: 'posted',
+  },
+  {
+    id: 'inv-ar-107',
+    customer_id: 'cust-little-stars',
+    customer_code: 'CUST-105',
+    customer_name: 'Little Stars Montessori & Daycare Pvt Ltd',
+    invoice_number: 'INV-2026-0044',
+    invoice_date: daysAgoDate(5),
+    due_date: daysFromNowDate(40),
+    branch_id: 'branch-colombo',
+    branch_name: 'Main Flagship Store - Colombo 03',
+    grand_total: 48500,
+    paid_amount: 0,
+    balance_amount: 48500,
+    notes: 'Convertible Pine Wood Cribs & Anti-Colic Bottle Sterilizers',
+    status: 'posted',
+  },
+  {
+    id: 'inv-ar-108',
+    customer_id: 'cust-ninewells-gift',
+    customer_code: 'CUST-106',
+    customer_name: 'Ninewells Maternity Gift Lounge',
+    invoice_number: 'INV-2026-0008',
+    invoice_date: daysAgoDate(96),
+    due_date: daysAgoDate(66),
+    branch_id: 'branch-colombo',
+    branch_name: 'Main Flagship Store - Colombo 03',
+    grand_total: 145000,
+    paid_amount: 40000,
+    balance_amount: 105000,
+    notes: 'Newborn Luxury Hamper Consignment Batch #Q3-12',
+    status: 'posted',
+  },
+  {
+    id: 'inv-ar-109',
+    customer_id: 'cust-ninewells-gift',
+    customer_code: 'CUST-106',
+    customer_name: 'Ninewells Maternity Gift Lounge',
+    invoice_number: 'INV-2026-0027',
+    invoice_date: daysAgoDate(48),
+    due_date: daysAgoDate(18),
+    branch_id: 'branch-colombo',
+    branch_name: 'Main Flagship Store - Colombo 03',
+    grand_total: 52000,
+    paid_amount: 0,
+    balance_amount: 52000,
+    notes: 'Organic Cotton Romper 3-Packs (20 Sets) & Bamboo Swaddles',
+    status: 'posted',
+  },
+]
+
+const DEFAULT_AR_ADJUSTMENTS: CustomerLedgerAdjustment[] = [
+  {
+    id: 'adj-ar-01',
+    customer_id: 'cust-nimalka',
+    entry_date: daysAgoDate(15),
+    entry_type: 'return',
+    direction: 'credit',
+    reference_number: 'CN-2026-0014',
+    amount: 3500,
+    branch_name: 'Main Flagship Store - Colombo 03',
+    notes: 'Sales return credit note — size exchange on Organic Cotton Romper',
+    created_user: 'Zaid (System Administrator)',
+    created_at: new Date(Date.now() - 15 * 86400 * 1000).toISOString(),
+  },
+  {
+    id: 'adj-ar-02',
+    customer_id: 'cust-dilshan',
+    entry_date: daysAgoDate(25),
+    entry_type: 'cheque_return',
+    direction: 'debit',
+    reference_number: 'CHQ-RET-0891',
+    amount: 12500,
+    branch_name: 'Kandy City Centre Branch',
+    notes: 'Dishonoured cheque #449102 + bank return handling charge',
+    created_user: 'Kamal Perera (Store Manager)',
+    created_at: new Date(Date.now() - 25 * 86400 * 1000).toISOString(),
+  },
+  {
+    id: 'adj-ar-03',
+    customer_id: 'cust-dilshan',
+    entry_date: daysAgoDate(19),
+    entry_type: 'return',
+    direction: 'credit',
+    reference_number: 'CN-2026-0018',
+    amount: 4500,
+    branch_name: 'Kandy City Centre Branch',
+    notes: 'Damaged outer box rebate on Chicco travel system',
+    created_user: 'Zaid (System Administrator)',
+    created_at: new Date(Date.now() - 19 * 86400 * 1000).toISOString(),
+  },
+  {
+    id: 'adj-ar-04',
+    customer_id: 'cust-sarah',
+    entry_date: daysAgoDate(6),
+    entry_type: 'return',
+    direction: 'credit',
+    reference_number: 'CN-2026-0022',
+    amount: 2400,
+    branch_name: 'Main Flagship Store - Colombo 03',
+    notes: 'Unapplied store credit from bottle warmer return',
+    created_user: 'Zaid (System Administrator)',
+    created_at: new Date(Date.now() - 6 * 86400 * 1000).toISOString(),
+  },
+  {
+    id: 'adj-ar-05',
+    customer_id: 'cust-ninewells-gift',
+    entry_date: daysAgoDate(30),
+    entry_type: 'return',
+    direction: 'credit',
+    reference_number: 'CN-2026-0011',
+    amount: 6000,
+    branch_name: 'Main Flagship Store - Colombo 03',
+    notes: 'Quarterly volume display credit note',
+    created_user: 'Zaid (System Administrator)',
+    created_at: new Date(Date.now() - 30 * 86400 * 1000).toISOString(),
+  },
+]
+
+export function getCustomerCreditProfiles(): CustomerCreditProfileOverride[] {
+  try {
+    const raw = localStorage.getItem(AR_PROFILES_STORAGE_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw) as CustomerCreditProfileOverride[]
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed
+    }
+  } catch {}
+  try {
+    localStorage.setItem(AR_PROFILES_STORAGE_KEY, JSON.stringify(DEFAULT_CREDIT_PROFILES))
+  } catch {}
+  return DEFAULT_CREDIT_PROFILES
+}
+
+export function saveCustomerCreditProfiles(profiles: CustomerCreditProfileOverride[]) {
+  try {
+    localStorage.setItem(AR_PROFILES_STORAGE_KEY, JSON.stringify(profiles))
+  } catch {}
+}
+
+export function getStoredArInvoices(): StoredArInvoice[] {
+  try {
+    const raw = localStorage.getItem(AR_INVOICES_STORAGE_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw) as StoredArInvoice[]
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed
+    }
+  } catch {}
+  try {
+    localStorage.setItem(AR_INVOICES_STORAGE_KEY, JSON.stringify(DEFAULT_AR_INVOICES))
+  } catch {}
+  return DEFAULT_AR_INVOICES
+}
+
+export function saveStoredArInvoices(invoices: StoredArInvoice[]) {
+  try {
+    localStorage.setItem(AR_INVOICES_STORAGE_KEY, JSON.stringify(invoices))
+  } catch {}
+}
+
+export function getStoredArAdjustments(): CustomerLedgerAdjustment[] {
+  try {
+    const raw = localStorage.getItem(AR_ADJUSTMENTS_STORAGE_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw) as CustomerLedgerAdjustment[]
+      if (Array.isArray(parsed)) return parsed
+    }
+  } catch {}
+  try {
+    localStorage.setItem(AR_ADJUSTMENTS_STORAGE_KEY, JSON.stringify(DEFAULT_AR_ADJUSTMENTS))
+  } catch {}
+  return DEFAULT_AR_ADJUSTMENTS
+}
+
+export function saveStoredArAdjustments(adjustments: CustomerLedgerAdjustment[]) {
+  try {
+    localStorage.setItem(AR_ADJUSTMENTS_STORAGE_KEY, JSON.stringify(adjustments))
+  } catch {}
+}
+
+export interface StoredCustomerReceiptRecord {
+  id: string
+  company_id: string
+  branch_id: string
+  receipt_number: string
+  created_at: string
+  receipt_date: string
+  customer_id: string
+  payment_method: 'cash' | 'card' | 'bank_transfer' | 'cheque' | 'wallet'
+  amount: number
+  reference_number?: string
+  notes?: string
+  status: 'posted' | 'draft' | 'voided'
+  customer?: {
+    id: string
+    name: string
+    customer_code: string
+    phone?: string
+  }
+  allocations?: Array<{
+    id: string
+    allocated_amount: number
+    invoice_id: string
+    invoice?: {
+      id: string
+      invoice_number: string
+      invoice_date: string
+      grand_total: number
+      paid_amount: number
+      balance_amount: number
+    }
+  }>
+}
+
+const DEFAULT_STORED_RECEIPTS: StoredCustomerReceiptRecord[] = [
+  {
+    id: 'rec-mock-01',
+    company_id: 'company-babybloom',
+    branch_id: 'branch-colombo',
+    receipt_number: 'REC-2026-0084',
+    created_at: new Date(Date.now() - 2 * 3600 * 1000).toISOString(),
+    receipt_date: daysAgoDate(2),
+    customer_id: 'cust-nimalka',
+    payment_method: 'bank_transfer',
+    amount: 15000,
+    reference_number: 'CEFT-COMBANK-99104',
+    notes: 'Part-settlement via Commercial Bank online transfer',
+    status: 'posted',
+    customer: { id: 'cust-nimalka', name: 'Nimalka Perera', customer_code: 'CUST-101', phone: '+94 77 123 4567' },
+    allocations: [
+      {
+        id: 'alloc-01',
+        allocated_amount: 15000,
+        invoice_id: 'inv-ar-101',
+        invoice: { id: 'inv-ar-101', invoice_number: 'INV-2026-0034', invoice_date: daysAgoDate(22), grand_total: 32000, paid_amount: 15000, balance_amount: 17000 },
+      },
+    ],
+  },
+  {
+    id: 'rec-mock-02',
+    company_id: 'company-babybloom',
+    branch_id: 'branch-kandy',
+    receipt_number: 'REC-2026-0083',
+    created_at: new Date(Date.now() - 5 * 86400 * 1000).toISOString(),
+    receipt_date: daysAgoDate(5),
+    customer_id: 'cust-dilshan',
+    payment_method: 'card',
+    amount: 25000,
+    reference_number: 'VISA-AUTH-48291',
+    notes: 'Installment collection on Chicco Travel System',
+    status: 'posted',
+    customer: { id: 'cust-dilshan', name: 'Dilshan Rajapaksa', customer_code: 'CUST-104', phone: '+94 70 888 9999' },
+    allocations: [
+      {
+        id: 'alloc-02',
+        allocated_amount: 25000,
+        invoice_id: 'inv-ar-104',
+        invoice: { id: 'inv-ar-104', invoice_number: 'INV-2026-0019', invoice_date: daysAgoDate(68), grand_total: 89500, paid_amount: 25000, balance_amount: 64500 },
+      },
+    ],
+  },
+  {
+    id: 'rec-mock-03',
+    company_id: 'company-babybloom',
+    branch_id: 'branch-colombo',
+    receipt_number: 'REC-2026-0082',
+    created_at: new Date(Date.now() - 9 * 86400 * 1000).toISOString(),
+    receipt_date: daysAgoDate(9),
+    customer_id: 'cust-little-stars',
+    payment_method: 'cheque',
+    amount: 36000,
+    reference_number: 'HNB-CHQ-774120',
+    notes: 'Institutional monthly check clearance',
+    status: 'posted',
+    customer: { id: 'cust-little-stars', name: 'Little Stars Montessori & Daycare Pvt Ltd', customer_code: 'CUST-105', phone: '+94 11 269 4488' },
+    allocations: [
+      {
+        id: 'alloc-03',
+        allocated_amount: 36000,
+        invoice_id: 'inv-ar-106',
+        invoice: { id: 'inv-ar-106', invoice_number: 'INV-2026-0031', invoice_date: daysAgoDate(35), grand_total: 96000, paid_amount: 36000, balance_amount: 60000 },
+      },
+    ],
+  },
+  {
+    id: 'rec-mock-04',
+    company_id: 'company-babybloom',
+    branch_id: 'branch-colombo',
+    receipt_number: 'REC-2026-0081',
+    created_at: new Date(Date.now() - 12 * 86400 * 1000).toISOString(),
+    receipt_date: daysAgoDate(12),
+    customer_id: 'cust-kusal',
+    payment_method: 'cash',
+    amount: 8000,
+    reference_number: 'POS-CASH-102',
+    notes: 'Counter cash deposit against INV-2026-0029',
+    status: 'posted',
+    customer: { id: 'cust-kusal', name: 'Kusal Fernando', customer_code: 'CUST-102', phone: '+94 71 987 6543' },
+    allocations: [
+      {
+        id: 'alloc-04',
+        allocated_amount: 8000,
+        invoice_id: 'inv-ar-102',
+        invoice: { id: 'inv-ar-102', invoice_number: 'INV-2026-0029', invoice_date: daysAgoDate(41), grand_total: 38000, paid_amount: 8000, balance_amount: 30000 },
+      },
+    ],
+  },
+]
+
+export function getStoredCustomerReceipts(): StoredCustomerReceiptRecord[] {
+  try {
+    const raw = localStorage.getItem(AR_RECEIPTS_STORAGE_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw) as StoredCustomerReceiptRecord[]
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed
+    }
+  } catch {}
+  try {
+    localStorage.setItem(AR_RECEIPTS_STORAGE_KEY, JSON.stringify(DEFAULT_STORED_RECEIPTS))
+  } catch {}
+  return DEFAULT_STORED_RECEIPTS
+}
+
+export function saveStoredCustomerReceipts(receipts: StoredCustomerReceiptRecord[]) {
+  try {
+    localStorage.setItem(AR_RECEIPTS_STORAGE_KEY, JSON.stringify(receipts))
+  } catch {}
+}
+
+export async function updateCustomerCreditProfile(input: {
+  customer_id: string
+  credit_limit: number
+  credit_days: number
+  credit_status: 'active' | 'watch' | 'hold'
+  customer_type: 'retail' | 'wholesale' | 'corporate' | 'vip'
+  notes?: string
+}): Promise<CustomerCreditProfileOverride | null> {
+  const profiles = getCustomerCreditProfiles()
+  const idx = profiles.findIndex((p) => p.customer_id === input.customer_id)
+  if (idx === -1) return null
+  const updated: CustomerCreditProfileOverride = {
+    ...profiles[idx]!,
+    credit_limit: Math.max(0, Number(input.credit_limit) || 0),
+    credit_days: Math.max(0, Number(input.credit_days) || 0),
+    credit_status: input.credit_status,
+    customer_type: input.customer_type,
+    notes: input.notes ?? profiles[idx]!.notes,
+  }
+  profiles[idx] = updated
+  saveCustomerCreditProfiles(profiles)
+  return updated
+}
+
+export async function postCustomerLedgerAdjustment(input: {
+  customer_id: string
+  entry_date: string
+  entry_type: 'adjustment' | 'return' | 'cheque_return' | 'opening'
+  direction: 'debit' | 'credit'
+  amount: number
+  reference_number?: string
+  branch_name?: string
+  notes: string
+}): Promise<CustomerLedgerAdjustment> {
+  const profiles = getCustomerCreditProfiles()
+  const profile = profiles.find((p) => p.customer_id === input.customer_id)
+  const amt = Math.max(0, Number(input.amount) || 0)
+
+  const prefix =
+    input.entry_type === 'cheque_return'
+      ? 'CHQ-RET-'
+      : input.entry_type === 'return'
+        ? 'CN-'
+        : input.direction === 'debit'
+          ? 'DN-'
+          : 'ADJ-'
+  const refNum = input.reference_number?.trim() || `${prefix}2026-${Math.floor(1000 + Math.random() * 9000)}`
+
+  const newAdj: CustomerLedgerAdjustment = {
+    id: `adj-ar-${Date.now()}`,
+    customer_id: input.customer_id,
+    entry_date: input.entry_date || new Date().toISOString().split('T')[0] || '',
+    entry_type: input.entry_type,
+    direction: input.direction,
+    reference_number: refNum,
+    amount: amt,
+    branch_name: input.branch_name || 'Main Flagship Store - Colombo 03',
+    notes: input.notes || 'Manual subledger balance adjustment',
+    created_user: 'Zaid (System Administrator)',
+    created_at: new Date().toISOString(),
+  }
+
+  const adjustments = getStoredArAdjustments()
+  saveStoredArAdjustments([newAdj, ...adjustments])
+
+  if (profile) {
+    if (input.entry_type === 'cheque_return' && input.direction === 'debit') {
+      profile.cheque_return_balance = (profile.cheque_return_balance || 0) + amt
+    } else if (input.entry_type === 'return' && input.direction === 'credit') {
+      profile.return_balance = (profile.return_balance || 0) + amt
+    } else if (input.entry_type === 'opening') {
+      profile.opening_balance = (profile.opening_balance || 0) + (input.direction === 'debit' ? amt : -amt)
+    }
+    saveCustomerCreditProfiles(profiles)
+  }
+
+  // If it's a debit adjustment / cheque return, also create an open collectible debit document so it can be settled via receipt allocation
+  if (input.direction === 'debit' && amt > 0) {
+    const invoices = getStoredArInvoices()
+    invoices.unshift({
+      id: `inv-adj-${Date.now()}`,
+      customer_id: input.customer_id,
+      customer_code: profile?.customer_code || 'CUST',
+      customer_name: profile?.customer_name || 'Customer',
+      invoice_number: refNum,
+      invoice_date: newAdj.entry_date,
+      due_date: daysFromNowDate(profile?.credit_days || 14),
+      branch_id: 'branch-colombo',
+      branch_name: newAdj.branch_name,
+      grand_total: amt,
+      paid_amount: 0,
+      balance_amount: amt,
+      notes: newAdj.notes,
+      status: 'posted',
+    })
+    saveStoredArInvoices(invoices)
+  }
+
+  return newAdj
+}
+
+function getMergedArInvoices(): StoredArInvoice[] {
+  const arInvoices = [...getStoredArInvoices()]
+  const seenIds = new Set(arInvoices.map((a) => a.id))
+  const seenNums = new Set(arInvoices.map((a) => a.invoice_number))
+
+  for (const s of getStoredInvoices()) {
+    const inv = s.header
+    if (inv.status !== 'posted') continue
+    const hasCredit = Number(inv.balance_amount || 0) > 0 || inv.invoice_type === 'credit' || inv.invoice_type === 'mixed'
+    if (!hasCredit) continue
+    if (seenIds.has(inv.id) || seenNums.has(inv.invoice_number)) continue
+    arInvoices.push({
+      id: inv.id,
+      customer_id: inv.customer_id,
+      customer_code: inv.customer_code || 'CUST',
+      customer_name: inv.customer_name || 'Credit Customer',
+      invoice_number: inv.invoice_number,
+      invoice_date: (inv.invoice_date || '').slice(0, 10),
+      due_date: (inv.due_date || inv.invoice_date || '').slice(0, 10),
+      branch_id: inv.branch_id,
+      branch_name: inv.branch_name || 'Main Flagship Store - Colombo 03',
+      grand_total: Number(inv.grand_total || 0),
+      paid_amount: Number(inv.paid_amount || 0),
+      balance_amount: Number(inv.balance_amount || 0),
+      notes: inv.notes || 'POS Credit Sales Invoice',
+      status: 'posted',
+    })
+  }
+  return arInvoices
+}
+
+function getMergedCreditProfiles(invoices: StoredArInvoice[]): CustomerCreditProfileOverride[] {
+  const profiles = [...getCustomerCreditProfiles()]
+  const seen = new Set(profiles.map((p) => p.customer_id))
+  for (const inv of invoices) {
+    if (!inv.customer_id || seen.has(inv.customer_id)) continue
+    seen.add(inv.customer_id)
+    profiles.push({
+      customer_id: inv.customer_id,
+      customer_code: inv.customer_code || 'CUST',
+      customer_name: inv.customer_name || 'Credit Customer',
+      phone: '',
+      email: '',
+      customer_type: 'retail',
+      credit_limit: 50000,
+      credit_days: 30,
+      credit_status: 'active',
+      opening_balance: 0,
+      return_balance: 0,
+      cheque_return_balance: 0,
+    })
+  }
+  return profiles
+}
 
 export async function listCustomerBalances(search = ''): Promise<CustomerBalance[]> {
-  try {
-    let q = requireSupabase().from('customer_balance').select('*').order('customer_name')
-    if (search) q = q.or(`customer_code.ilike.%${safe(search)}%,customer_name.ilike.%${safe(search)}%`)
-    const { data, error } = await q
-    if (!error && data && data.length > 0) return (data ?? []) as unknown as CustomerBalance[]
-  } catch {}
+  const invoices = getMergedArInvoices()
+  const profiles = getMergedCreditProfiles(invoices)
+  const receipts = getStoredCustomerReceipts()
+  const adjustments = getStoredArAdjustments()
+  const todayStr = new Date().toISOString().split('T')[0] ?? ''
 
-  let list: CustomerBalance[] = MOCK_CUSTOMERS.map(c => ({
-    customer_id: c.id,
-    customer_code: c.customer_code,
-    customer_name: c.name,
-    phone: c.phone,
-    email: c.email,
-    customer_type: 'retail',
-    credit_limit: c.credit_limit,
-    opening_balance: 0,
-    invoice_balance: c.current_balance,
-    return_balance: 0,
-    payment_balance: 0,
-    cheque_return_balance: 0,
-    total_outstanding: c.current_balance,
-    overdue_amount: c.current_balance > 20000 ? Math.round(c.current_balance * 0.4) : 0,
-    next_due_date: new Date(Date.now() + 7 * 86400 * 1000).toISOString().split('T')[0] ?? null,
-    last_transaction_date: new Date(Date.now() - 48 * 3600 * 1000).toISOString(),
-  }))
+  let remoteBalances: CustomerBalance[] = []
+  if (!isBackendOffline()) {
+    try {
+      let q = requireSupabase().from('customer_balance').select('*').order('customer_name')
+      if (search) q = q.or(`customer_code.ilike.%${safe(search)}%,customer_name.ilike.%${safe(search)}%`)
+      const { data, error } = await q
+      if (!error && data && data.length > 0) {
+        remoteBalances = data as unknown as CustomerBalance[]
+      }
+    } catch {}
+  }
+
+  let list: CustomerBalance[] = profiles.map((p) => {
+    const custInvoices = invoices.filter((inv) => inv.customer_id === p.customer_id)
+    const custReceipts = receipts.filter((rec) => rec.customer_id === p.customer_id && rec.status === 'posted')
+    const custAdjustments = adjustments.filter((adj) => adj.customer_id === p.customer_id)
+
+    const grossInvoiceTotal = custInvoices.reduce((s, inv) => s + Number(inv.grand_total || 0), 0)
+    const totalPayments = custReceipts.reduce((s, rec) => s + Number(rec.amount || 0), 0)
+
+    const creditAdjTotal = custAdjustments
+      .filter((a) => a.direction === 'credit')
+      .reduce((s, a) => s + Number(a.amount || 0), 0)
+
+    const debitNoteTotal = custAdjustments
+      .filter((a) => a.entry_type === 'debit_note' && a.direction === 'debit')
+      .reduce((s, a) => s + Number(a.amount || 0), 0)
+
+    const chequeReturnTotal = custAdjustments
+      .filter((a) => a.entry_type === 'cheque_return' && a.direction === 'debit')
+      .reduce((s, a) => s + Number(a.amount || 0), 0)
+
+    const openInvoiceBalance = custInvoices.reduce((s, inv) => s + Number(inv.balance_amount || 0), 0)
+    const netOutstanding = Math.max(0, p.opening_balance + openInvoiceBalance + debitNoteTotal - creditAdjTotal)
+
+    const overdueInvoices = custInvoices.filter(
+      (inv) => inv.balance_amount > 0 && inv.due_date && inv.due_date < todayStr
+    )
+    const overdueAmount = overdueInvoices.reduce((s, inv) => s + Number(inv.balance_amount || 0), 0)
+
+    const upcomingInvoices = custInvoices
+      .filter((inv) => inv.balance_amount > 0 && inv.due_date)
+      .sort((a, b) => a.due_date.localeCompare(b.due_date))
+
+    const allDates = [
+      ...custInvoices.map((i) => i.invoice_date),
+      ...custReceipts.map((r) => r.receipt_date),
+      ...custAdjustments.map((a) => a.entry_date),
+    ].filter(Boolean).sort()
+
+    return {
+      customer_id: p.customer_id,
+      customer_code: p.customer_code,
+      customer_name: p.customer_name,
+      phone: p.phone,
+      email: p.email,
+      customer_type: p.customer_type,
+      credit_limit: p.credit_limit,
+      opening_balance: p.opening_balance,
+      invoice_balance: grossInvoiceTotal,
+      return_balance: creditAdjTotal,
+      payment_balance: totalPayments,
+      cheque_return_balance: chequeReturnTotal,
+      total_outstanding: netOutstanding,
+      overdue_amount: Math.min(netOutstanding, overdueAmount),
+      next_due_date: upcomingInvoices[0]?.due_date ?? null,
+      last_transaction_date: allDates[allDates.length - 1] ?? daysAgoDate(3),
+    }
+  })
+
+  if (remoteBalances.length > 0) {
+    const localMap = new Map(list.map((c) => [c.customer_id, c]))
+    const merged: CustomerBalance[] = remoteBalances.map((rb) => {
+      const lb = localMap.get(rb.customer_id)
+      if (!lb) return rb
+      // If local AR has newer credit invoices not reflected in remote view, prefer the updated balance
+      if (lb.total_outstanding > rb.total_outstanding && lb.invoice_balance > rb.invoice_balance) {
+        return {
+          ...rb,
+          invoice_balance: lb.invoice_balance,
+          total_outstanding: lb.total_outstanding,
+          overdue_amount: lb.overdue_amount,
+          next_due_date: lb.next_due_date || rb.next_due_date,
+          last_transaction_date: lb.last_transaction_date || rb.last_transaction_date,
+        }
+      }
+      return rb
+    })
+    const seen = new Set(remoteBalances.map((rb) => rb.customer_id))
+    for (const lb of list) {
+      if (!seen.has(lb.customer_id) && (lb.total_outstanding > 0 || lb.invoice_balance > 0)) {
+        merged.push(lb)
+      }
+    }
+    list = merged
+  }
 
   if (search) {
     const s = search.toLowerCase()
-    list = list.filter(c => c.customer_name.toLowerCase().includes(s) || c.customer_code.toLowerCase().includes(s) || (c.phone && c.phone.includes(s)))
+    list = list.filter(
+      (c) =>
+        c.customer_name.toLowerCase().includes(s) ||
+        c.customer_code.toLowerCase().includes(s) ||
+        (c.phone && c.phone.toLowerCase().includes(s)) ||
+        (c.email && c.email.toLowerCase().includes(s))
+    )
   }
   return list
+}
+
+export async function getCustomerAgingBreakdown(search = ''): Promise<CustomerAgingRow[]> {
+  const invoices = getMergedArInvoices()
+  const profiles = getMergedCreditProfiles(invoices)
+  const adjustments = getStoredArAdjustments()
+  const nowMs = Date.now()
+  const todayStr = new Date().toISOString().split('T')[0] ?? ''
+
+  let rows: CustomerAgingRow[] = profiles
+    .filter((p) => p.customer_id !== 'cust-walkin')
+    .map((p) => {
+      const custInvoices = invoices.filter((inv) => inv.customer_id === p.customer_id && inv.balance_amount > 0)
+      const custCreditAdjs = adjustments
+        .filter((a) => a.customer_id === p.customer_id && a.direction === 'credit')
+        .reduce((s, a) => s + Number(a.amount || 0), 0)
+
+      let b0_30 = p.opening_balance > 0 ? p.opening_balance : 0
+      let b31_60 = 0
+      let b61_90 = 0
+      let b90_plus = 0
+      let overdue = 0
+      let oldestDays = 0
+
+      for (const inv of custInvoices) {
+        const invMs = new Date(inv.invoice_date).getTime()
+        const ageDays = Math.max(0, Math.floor((nowMs - invMs) / (86400 * 1000)))
+        if (ageDays > oldestDays) oldestDays = ageDays
+        const bal = Number(inv.balance_amount || 0)
+
+        if (ageDays <= 30) b0_30 += bal
+        else if (ageDays <= 60) b31_60 += bal
+        else if (ageDays <= 90) b61_90 += bal
+        else b90_plus += bal
+
+        if (inv.due_date && inv.due_date < todayStr) {
+          overdue += bal
+        }
+      }
+
+      const grossOpen = b0_30 + b31_60 + b61_90 + b90_plus
+      const totalOutstanding = Math.max(0, grossOpen - custCreditAdjs)
+
+      return {
+        customer_id: p.customer_id,
+        customer_code: p.customer_code,
+        customer_name: p.customer_name,
+        customer_type: p.customer_type,
+        phone: p.phone,
+        credit_limit: p.credit_limit,
+        credit_days: p.credit_days,
+        credit_status: p.credit_status,
+        bucket_0_30: b0_30,
+        bucket_31_60: b31_60,
+        bucket_61_90: b61_90,
+        bucket_90_plus: b90_plus,
+        unapplied_credits: custCreditAdjs,
+        total_outstanding: totalOutstanding,
+        overdue_amount: Math.min(totalOutstanding, overdue),
+        oldest_invoice_days: oldestDays,
+        open_invoice_count: custInvoices.length,
+      }
+    })
+
+  if (search) {
+    const s = search.toLowerCase()
+    rows = rows.filter(
+      (r) =>
+        r.customer_name.toLowerCase().includes(s) ||
+        r.customer_code.toLowerCase().includes(s) ||
+        (r.phone && r.phone.toLowerCase().includes(s))
+    )
+  }
+
+  return rows.sort((a, b) => b.total_outstanding - a.total_outstanding)
 }
 
 export async function listCustomerStatement(
@@ -1526,52 +2679,177 @@ export async function listCustomerStatement(
   branchId?: string, entryType?: string,
   outstandingOnly = false
 ): Promise<CustomerStatement[]> {
-  try {
-    let q = requireSupabase().from('customer_statement').select('*').eq('customer_id', customerId)
-      .order('entry_date').order('created_at').order('id')
-    if (dateFrom) q = q.gte('entry_date', dateFrom)
-    if (dateTo) q = q.lte('entry_date', dateTo)
-    if (branchId) q = q.eq('branch_id', branchId)
-    if (entryType) q = q.eq('entry_type', entryType)
-    if (outstandingOnly) q = q.gt('running_balance', 0)
-    const { data, error } = await q
-    if (!error && data && data.length > 0) return (data ?? []) as unknown as CustomerStatement[]
-  } catch {}
+  let remoteStatements: CustomerStatement[] = []
+  if (!isBackendOffline()) {
+    try {
+      let q = requireSupabase().from('customer_statement').select('*').eq('customer_id', customerId)
+        .order('entry_date').order('created_at').order('id')
+      if (dateFrom) q = q.gte('entry_date', dateFrom)
+      if (dateTo) q = q.lte('entry_date', dateTo)
+      if (branchId) q = q.eq('branch_id', branchId)
+      if (entryType) q = q.eq('entry_type', entryType)
+      if (outstandingOnly) q = q.gt('running_balance', 0)
+      const { data, error } = await q
+      if (!error && data && data.length > 0) {
+        remoteStatements = data as unknown as CustomerStatement[]
+      }
+    } catch {}
+  }
 
-  return [
-    {
-      id: 'stmt-01',
+  const allMergedInvoices = getMergedArInvoices()
+  const profiles = getMergedCreditProfiles(allMergedInvoices)
+  const profile = profiles.find((p) => p.customer_id === customerId)
+  const invoices = allMergedInvoices.filter((i) => i.customer_id === customerId)
+  const receipts = getStoredCustomerReceipts().filter((r) => r.customer_id === customerId && r.status === 'posted')
+  const adjustments = getStoredArAdjustments().filter((a) => a.customer_id === customerId)
+
+  if (remoteStatements.length > 0) {
+    const seenRefs = new Set(remoteStatements.map((s) => s.reference_number))
+    const extraLocalInvoices = invoices.filter((inv) => !seenRefs.has(inv.invoice_number))
+    if (extraLocalInvoices.length === 0) return remoteStatements
+
+    let running = remoteStatements[remoteStatements.length - 1]?.running_balance ?? 0
+    const extraEntries: CustomerStatement[] = extraLocalInvoices.map((inv) => {
+      const debit = Number(inv.grand_total || 0)
+      const credit = Number(inv.paid_amount || 0)
+      running += debit - credit
+      return {
+        id: `stmt-inv-${inv.id}`,
+        customer_id: customerId,
+        entry_date: inv.invoice_date,
+        entry_type: 'invoice',
+        reference_type: 'sales_invoice',
+        reference_id: inv.id,
+        reference_number: inv.invoice_number,
+        debit_amount: debit,
+        credit_amount: credit,
+        due_date: inv.due_date || null,
+        notes: inv.notes || 'Credit Sales Invoice',
+        branch_name: inv.branch_name || 'Main Flagship Store - Colombo 03',
+        created_user: 'babybloom',
+        overdue: false,
+        running_balance: running,
+      }
+    })
+    return [...remoteStatements, ...extraEntries]
+  }
+  const todayStr = new Date().toISOString().split('T')[0] ?? ''
+
+  const rawEntries: Array<Omit<CustomerStatement, 'running_balance'> & { sortKey: string }> = []
+
+  // 1. Opening Balance
+  if (profile && profile.opening_balance > 0) {
+    const openDate = daysAgoDate(90)
+    rawEntries.push({
+      id: `stmt-open-${customerId}`,
       customer_id: customerId,
-      entry_date: new Date(Date.now() - 14 * 86400 * 1000).toISOString().split('T')[0] ?? '',
+      entry_date: openDate,
+      entry_type: 'opening',
+      reference_type: 'opening_balance',
+      reference_id: `open-${customerId}`,
+      reference_number: 'OPEN-BAL-2026',
+      debit_amount: profile.opening_balance,
+      credit_amount: 0,
+      due_date: null,
+      notes: 'Brought forward opening receivable balance',
+      branch_name: 'Main Flagship Store - Colombo 03',
+      created_user: 'System Ledger',
+      overdue: false,
+      sortKey: `${openDate}-00`,
+    })
+  }
+
+  // 2. Invoices (excluding duplicate debit adjustment invoices already in adjustments)
+  for (const inv of invoices) {
+    if (inv.id.startsWith('inv-adj-')) continue
+    const isOverdue = inv.balance_amount > 0 && Boolean(inv.due_date && inv.due_date < todayStr)
+    rawEntries.push({
+      id: `stmt-inv-${inv.id}`,
+      customer_id: customerId,
+      entry_date: inv.invoice_date,
       entry_type: 'invoice',
       reference_type: 'sales_invoice',
-      reference_id: 'inv-1003',
-      reference_number: 'INV-2026-0038',
-      debit_amount: 42000,
+      reference_id: inv.id,
+      reference_number: inv.invoice_number,
+      debit_amount: Number(inv.grand_total || 0),
       credit_amount: 0,
-      due_date: new Date(Date.now() + 7 * 86400 * 1000).toISOString().split('T')[0] ?? null,
-      notes: 'Initial consignment sale',
-      branch_name: 'Main Flagship Store - Colombo 03',
+      due_date: inv.due_date || null,
+      notes: inv.notes || 'Credit Sales Invoice',
+      branch_name: inv.branch_name || 'Main Flagship Store - Colombo 03',
       created_user: 'Zaid (System Administrator)',
-      running_balance: 42000,
-      overdue: false,
-    },
-    {
-      id: 'stmt-02',
+      overdue: isOverdue,
+      sortKey: `${inv.invoice_date}-10-${inv.id}`,
+    })
+  }
+
+  // 3. Adjustments, Credit Notes & Cheque Returns
+  for (const adj of adjustments) {
+    rawEntries.push({
+      id: `stmt-adj-${adj.id}`,
       customer_id: customerId,
-      entry_date: new Date(Date.now() - 2 * 86400 * 1000).toISOString().split('T')[0] ?? '',
+      entry_date: adj.entry_date,
+      entry_type: adj.entry_type,
+      reference_type: adj.entry_type,
+      reference_id: adj.id,
+      reference_number: adj.reference_number,
+      debit_amount: adj.direction === 'debit' ? Number(adj.amount || 0) : 0,
+      credit_amount: adj.direction === 'credit' ? Number(adj.amount || 0) : 0,
+      due_date: null,
+      notes: adj.notes,
+      branch_name: adj.branch_name,
+      created_user: adj.created_user,
+      overdue: adj.entry_type === 'cheque_return',
+      sortKey: `${adj.entry_date}-20-${adj.id}`,
+    })
+  }
+
+  // 4. Posted Payment Receipts
+  for (const rec of receipts) {
+    const allocNums = (rec.allocations || [])
+      .map((a) => a.invoice?.invoice_number)
+      .filter(Boolean)
+      .join(', ')
+    const noteStr = [
+      rec.notes || `Payment via ${rec.payment_method.replace('_', ' ').toUpperCase()}`,
+      allocNums ? `(Allocated: ${allocNums})` : '',
+    ]
+      .filter(Boolean)
+      .join(' ')
+
+    rawEntries.push({
+      id: `stmt-rec-${rec.id}`,
+      customer_id: customerId,
+      entry_date: (rec.receipt_date || rec.created_at).slice(0, 10),
       entry_type: 'payment',
       reference_type: 'customer_receipt',
-      reference_id: 'rec-mock-01',
-      reference_number: 'REC-2026-0081',
+      reference_id: rec.id,
+      reference_number: rec.receipt_number,
       debit_amount: 0,
-      credit_amount: 15000,
+      credit_amount: Number(rec.amount || 0),
       due_date: null,
-      notes: 'Bank transfer part-settlement',
-      branch_name: 'Main Flagship Store - Colombo 03',
+      notes: noteStr,
+      branch_name: rec.branch_id === 'branch-kandy' ? 'Kandy City Centre Branch' : 'Main Flagship Store - Colombo 03',
       created_user: 'Zaid (System Administrator)',
-      running_balance: 27000,
       overdue: false,
-    },
-  ]
+      sortKey: `${(rec.receipt_date || rec.created_at).slice(0, 10)}-30-${rec.id}`,
+    })
+  }
+
+  rawEntries.sort((a, b) => a.sortKey.localeCompare(b.sortKey))
+
+  let running = 0
+  let statements: CustomerStatement[] = rawEntries.map(({ sortKey: _sk, ...entry }) => {
+    running += Number(entry.debit_amount || 0) - Number(entry.credit_amount || 0)
+    return {
+      ...entry,
+      running_balance: running,
+    }
+  })
+
+  if (dateFrom) statements = statements.filter((s) => s.entry_date >= dateFrom)
+  if (dateTo) statements = statements.filter((s) => s.entry_date <= dateTo)
+  if (entryType) statements = statements.filter((s) => s.entry_type === entryType)
+  if (outstandingOnly) statements = statements.filter((s) => s.running_balance > 0)
+
+  return statements
 }

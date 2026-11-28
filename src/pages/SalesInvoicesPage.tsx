@@ -629,12 +629,12 @@ export function SalesInvoicesPage() {
                       number: r.invoice_number,
                       date: r.invoice_date,
                       cashier: r.created_user || 'POS',
-                      storeName: r.branch_name ? r.branch_name.toUpperCase() : 'CHICKEN KING',
-                      addressLine1: 'No: 15, Station Road,',
-                      addressLine2: 'Gelioya.',
-                      phoneLine: '0775040808 | 0755552222',
-                      customerName: r.customer_name ? r.customer_name.toUpperCase() : 'RIYAS WS 1',
-                      customerPhone: r.customer_phone || '94760152545',
+                      storeName: r.branch_name ? r.branch_name.toUpperCase() : 'BABY BLOOM RETAIL',
+                      addressLine1: 'No. 124 Galle Road, Colombo 03',
+                      addressLine2: 'Sri Lanka',
+                      phoneLine: '+94 11 234 5678',
+                      customerName: r.customer_name ? r.customer_name.toUpperCase() : 'WALK-IN CASH CUSTOMER',
+                      customerPhone: r.customer_phone || 'N/A',
                       items: (invData?.items || []).map((it) => ({
                         name: it.product_name,
                         variant: it.variant_name,
@@ -654,7 +654,6 @@ export function SalesInvoicesPage() {
                       previousDue: 0,
                       outstandingDue: r.balance_amount || 0,
                       footerNote: 'Thank you. Please Visit Again.',
-                      softwareAttribution: 'Software By  AJ POS',
                     }}
                   />
                 </div>
@@ -1477,12 +1476,12 @@ export function SalesInvoicesPage() {
                         number: activePrintInvoice.header.invoice_number,
                         date: activePrintInvoice.header.invoice_date,
                         cashier: activePrintInvoice.header.created_user || 'POS',
-                        storeName: activePrintInvoice.header.branch_name ? activePrintInvoice.header.branch_name.toUpperCase() : 'CHICKEN KING',
-                        addressLine1: 'No: 15, Station Road,',
-                        addressLine2: 'Gelioya.',
-                        phoneLine: '0775040808 | 0755552222',
-                        customerName: activePrintInvoice.header.customer_name ? activePrintInvoice.header.customer_name.toUpperCase() : 'RIYAS WS 1',
-                        customerPhone: activePrintInvoice.header.customer_phone || '94760152545',
+                        storeName: activePrintInvoice.header.branch_name ? activePrintInvoice.header.branch_name.toUpperCase() : 'BABY BLOOM RETAIL',
+                        addressLine1: 'No. 124 Galle Road, Colombo 03',
+                        addressLine2: 'Sri Lanka',
+                        phoneLine: '+94 11 234 5678',
+                        customerName: activePrintInvoice.header.customer_name ? activePrintInvoice.header.customer_name.toUpperCase() : 'WALK-IN CASH CUSTOMER',
+                        customerPhone: activePrintInvoice.header.customer_phone || 'N/A',
                         items: (activePrintInvoice.items || []).map((it) => ({
                           name: it.product_name,
                           variant: it.variant_name,
@@ -1502,7 +1501,6 @@ export function SalesInvoicesPage() {
                         previousDue: 0,
                         outstandingDue: activePrintInvoice.header.balance_amount || 0,
                         footerNote: 'Thank you. Please Visit Again.',
-                        softwareAttribution: 'Software By  AJ POS',
                       }}
                     />
                   </div>

@@ -1771,7 +1771,12 @@ function ProductFormView({ editingId }: { editingId: string | null }) {
       onSaveSuccess={() => {
         queryClient.invalidateQueries({ queryKey: ['products-emark-list'] })
         queryClient.invalidateQueries({ queryKey: ['products'] })
-        queryClient.invalidateQueries({ queryKey: ['pos_product_search'] })
+        queryClient.invalidateQueries({ queryKey: ['current-stock'] })
+        queryClient.invalidateQueries({ queryKey: ['pos-products'] })
+        queryClient.invalidateQueries({ queryKey: ['pos-product-autocomplete'] })
+        queryClient.invalidateQueries({ queryKey: ['pos-search-modal'] })
+        queryClient.invalidateQueries({ queryKey: ['purchase-products'] })
+        queryClient.invalidateQueries({ queryKey: ['purchase-stock'] })
         navigate('/products')
       }}
     />

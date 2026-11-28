@@ -3,6 +3,9 @@ export interface AuthUser {
   displayName: string
   email: string
   permissions: string[]
+  role?: string
+  branchId?: string
+  branchName?: string
 }
 
 export interface AuthState {

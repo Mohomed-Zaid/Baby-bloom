@@ -1,6 +1,6 @@
 import React, { useState, useMemo } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, Link } from 'react-router-dom'
 import {
   Landmark,
   CreditCard,
@@ -20,6 +20,14 @@ import {
   Download,
   Ban,
   Radio,
+  Printer,
+  Wallet,
+  Building2,
+  Banknote,
+  Coins,
+  Receipt,
+  BookOpenCheck,
+  FileSpreadsheet,
 } from 'lucide-react'
 import { listLookup } from '../services/masterData'
 import {
@@ -155,6 +163,8 @@ export const ChequeRegistryPage: React.FC = () => {
         direction: directionFilter === 'all' ? undefined : directionFilter,
         status: statusFilter === 'all' ? undefined : statusFilter,
       }),
+    staleTime: 0,
+    refetchOnMount: 'always',
   })
 
   const {
@@ -165,6 +175,8 @@ export const ChequeRegistryPage: React.FC = () => {
   } = useQuery({
     queryKey: ['cheque-books'],
     queryFn: () => fetchChequeBooks(),
+    staleTime: 0,
+    refetchOnMount: 'always',
   })
 
   const {
@@ -175,6 +187,8 @@ export const ChequeRegistryPage: React.FC = () => {
   } = useQuery({
     queryKey: ['bank-cards'],
     queryFn: () => fetchBankCards(),
+    staleTime: 0,
+    refetchOnMount: 'always',
   })
 
   // ── KPI Summary Calculations ──────────────────────────────────────────────
@@ -226,10 +240,29 @@ export const ChequeRegistryPage: React.FC = () => {
   }, [cheques, search])
 
   // ── Mutations ─────────────────────────────────────────────────────────────
+  const invalidateBankingRelatedQueries = () => {
+    const keys = [
+      'cheques',
+      'cheque-books',
+      'bank-cards',
+      'general-ledger-report',
+      'gl-summary-by-account',
+      'chart-of-accounts',
+      'coa-accounts',
+      'report-trial-balance',
+      'cash-bank-ledger',
+      'customer-balances',
+      'customer-receivables',
+      'audit-trail',
+      'dashboard-summary',
+    ]
+    keys.forEach((key) => queryClient.invalidateQueries({ queryKey: [key] }))
+  }
+
   const createChequeMutation = useMutation({
     mutationFn: createCheque,
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['cheques'] })
+      invalidateBankingRelatedQueries()
       setShowChequeModal(false)
       resetChequeForm()
       notify('Cheque instrument registered successfully!')
@@ -242,7 +275,7 @@ export const ChequeRegistryPage: React.FC = () => {
   const createBookMutation = useMutation({
     mutationFn: createChequeBook,
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['cheque-books'] })
+      invalidateBankingRelatedQueries()
       setShowBookModal(false)
       resetBookForm()
       notify('Cheque book registered successfully!')
@@ -255,7 +288,7 @@ export const ChequeRegistryPage: React.FC = () => {
   const createCardMutation = useMutation({
     mutationFn: createBankCard,
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['bank-cards'] })
+      invalidateBankingRelatedQueries()
       setShowCardModal(false)
       resetCardForm()
       notify('Corporate bank card registered successfully!')
@@ -282,7 +315,7 @@ export const ChequeRegistryPage: React.FC = () => {
       await transitionCheque(chequeId, newStatus, { depositDate, clearDate, returnReason: reason })
     },
     onSuccess: (_, variables) => {
-      queryClient.invalidateQueries({ queryKey: ['cheques'] })
+      invalidateBankingRelatedQueries()
       setReturnModalCheque(null)
       setReturnReason('')
       if (variables.newStatus === 'deposited') notify('Cheque marked as Deposited!')
@@ -390,6 +423,83 @@ export const ChequeRegistryPage: React.FC = () => {
           <span className="text-sm font-medium">{toast.message}</span>
         </div>
       )}
+
+      {/* ── SUB-NAVIGATION BAR ─────────────────────────────────────────────── */}
+      <div className="bg-[#031413]/85 backdrop-blur-md border border-[#164e48] rounded-2xl px-5 py-3 shadow-lg flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2 overflow-x-auto py-1 scrollbar-none">
+          <Link
+            to="/banking/cheques"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all bg-[#0d332e] text-[#38d4c5] border border-[#1b5e56] shadow-sm"
+          >
+            <Landmark className="w-3.5 h-3.5 text-[#38d4c5]" />
+            Cheques & Bank Cards
+          </Link>
+
+          <Link
+            to="/finance/bank-book"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#072421] transition-all"
+          >
+            <Building2 className="w-3.5 h-3.5 text-[#38bdf8]" />
+            Bank Book (GL)
+          </Link>
+
+          <Link
+            to="/finance/cash-book"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#072421] transition-all"
+          >
+            <Wallet className="w-3.5 h-3.5 text-[#5ec99a]" />
+            Cash Book (GL)
+          </Link>
+
+          <Link
+            to="/finance/bank-reconciliation"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#072421] transition-all"
+          >
+            <RefreshCw className="w-3.5 h-3.5 text-[#fbbf24]" />
+            Bank Reconciliation
+          </Link>
+
+          <Link
+            to="/finance/general-ledger"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#072421] transition-all"
+          >
+            <BookOpenCheck className="w-3.5 h-3.5 text-[#5ec99a]" />
+            General Ledger
+          </Link>
+
+          <Link
+            to="/finance/journals"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#072421] transition-all"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5 text-[#818cf8]" />
+            Journal Entries
+          </Link>
+
+          <Link
+            to="/finance/petty-cash"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#072421] transition-all"
+          >
+            <Banknote className="w-3.5 h-3.5 text-[#a78bfa]" />
+            Petty Cash & Imprest
+          </Link>
+
+          <Link
+            to="/suppliers/balances"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#072421] transition-all"
+          >
+            <Coins className="w-3.5 h-3.5 text-[#fbbf24]" />
+            Supplier Payables (AP)
+          </Link>
+
+          <Link
+            to="/customers/balances"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#072421] transition-all"
+          >
+            <Receipt className="w-3.5 h-3.5 text-[#34d399]" />
+            Customer Receivables (AR)
+          </Link>
+        </div>
+      </div>
 
       {/* ── TOP HEADER ──────────────────────────────────────────────────────── */}
       <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4 border-b border-[#164e48] pb-6">
@@ -1831,10 +1941,19 @@ export const ChequeRegistryPage: React.FC = () => {
               )}
             </div>
 
-            <div className="flex items-center justify-end gap-3 pt-2">
+            <div className="flex items-center justify-between gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold rounded-xl bg-[#061e1c] text-[#38d4c5] border border-[#164e48] hover:bg-[#0c302a] transition-all cursor-pointer"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                Print Cheque Slip
+              </button>
+
               <button
                 onClick={() => setPreviewCheque(null)}
-                className="px-4 py-2 bg-[#0c2e2a] hover:bg-[#12423c] border border-[#164e48] text-white rounded-lg text-sm font-semibold"
+                className="px-4 py-2 bg-[#0c2e2a] hover:bg-[#12423c] border border-[#164e48] text-white rounded-lg text-sm font-semibold cursor-pointer"
               >
                 Close Slip
               </button>
@@ -1842,6 +1961,121 @@ export const ChequeRegistryPage: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* ── PRINTABLE LAYOUT 1: CHEQUE LEAF / SLIP (A4 / VOUCHER) ─────────── */}
+      <div id="cheque-leaf-printable" className="hidden">
+        {previewCheque && (
+          <div style={{ fontFamily: 'Arial, sans-serif', color: '#000', padding: '10mm', fontSize: '11px' }}>
+            <div style={{ border: '2px solid #000', padding: '15px', borderRadius: '4px', background: '#fff', position: 'relative' }}>
+              {/* Crossing Stamp */}
+              <div style={{ position: 'absolute', top: '15px', left: '15px', borderLeft: '2px solid #000', borderRight: '2px solid #000', padding: '0 8px', transform: 'rotate(-15deg)', fontSize: '9px', fontWeight: 'bold', textTransform: 'uppercase' }}>
+                A/C PAYEE ONLY<br />NOT NEGOTIABLE
+              </div>
+
+              {/* Bank Header */}
+              <div style={{ textAlign: 'center', marginBottom: '15px' }}>
+                <h2 style={{ fontSize: '16px', fontWeight: 'bold', margin: 0, textTransform: 'uppercase' }}>
+                  {previewCheque.bank_name || 'Commercial Bank of Ceylon'}
+                </h2>
+                <div style={{ fontSize: '10px', color: '#444' }}>
+                  Branch: Colombo Flagship Store Branch &bull; Baby Bloom (Pvt) Ltd
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: '15px' }}>
+                <div style={{ border: '1px solid #000', padding: '4px 8px', fontFamily: 'monospace', fontWeight: 'bold', fontSize: '12px' }}>
+                  DATE: {previewCheque.issue_date}
+                </div>
+              </div>
+
+              <div style={{ borderBottom: '1px solid #000', paddingBottom: '4px', marginBottom: '12px', display: 'flex', alignItems: 'baseline' }}>
+                <span style={{ fontSize: '10px', fontWeight: 'bold', width: '100px' }}>PAY TO:</span>
+                <span style={{ fontSize: '13px', fontWeight: 'bold', flex: 1 }}>{previewCheque.payee_payor_name}</span>
+                <span style={{ fontSize: '10px', color: '#555' }}>OR BEARER</span>
+              </div>
+
+              <div style={{ borderBottom: '1px solid #000', paddingBottom: '4px', marginBottom: '15px', display: 'flex', alignItems: 'baseline' }}>
+                <span style={{ fontSize: '10px', fontWeight: 'bold', width: '100px' }}>THE SUM OF:</span>
+                <span style={{ fontSize: '12px', fontStyle: 'italic', flex: 1 }}>{numberToWords(previewCheque.amount)}</span>
+                <div style={{ border: '2px solid #000', padding: '4px 10px', fontWeight: 'bold', fontSize: '14px', fontFamily: 'monospace', marginLeft: '10px' }}>
+                  LKR {formatCurrency(previewCheque.amount)}
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', marginTop: '30px' }}>
+                <div style={{ fontSize: '9px', color: '#555' }}>
+                  Cheque Number: <strong>{previewCheque.cheque_number}</strong><br />
+                  Due Date: <strong>{previewCheque.due_date}</strong><br />
+                  Lifecycle Status: <strong>{previewCheque.status.toUpperCase()}</strong>
+                </div>
+
+                <div style={{ textAlign: 'center', width: '180px' }}>
+                  <div style={{ borderBottom: '1px solid #000', marginBottom: '4px' }} />
+                  <span style={{ fontSize: '10px', fontWeight: 'bold' }}>AUTHORISED SIGNATORY</span>
+                </div>
+              </div>
+
+              {/* Simulated MICR Band */}
+              <div style={{ marginTop: '20px', paddingTop: '8px', borderTop: '1px dashed #aaa', fontFamily: 'monospace', fontSize: '10px', textAlign: 'center', letterSpacing: '3px' }}>
+                ⑈{previewCheque.cheque_number}⑈ 7010⑆ 0123456789⑈ 01
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* ── PRINTABLE LAYOUT 2: CHEQUES REGISTRY REGISTER ─────────────────── */}
+      <div id="cheques-register-printable" className="hidden">
+        <div style={{ fontFamily: 'Arial, sans-serif', color: '#000', padding: '10mm', fontSize: '10px' }}>
+          <div style={{ borderBottom: '2px solid #000', paddingBottom: '10px', marginBottom: '15px' }}>
+            <h1 style={{ fontSize: '18px', fontWeight: 'bold', margin: 0 }}>BABY BLOOM (PVT) LTD</h1>
+            <h2 style={{ fontSize: '13px', margin: '4px 0 0 0', textTransform: 'uppercase' }}>
+              Cheque Register & Instrument Lifecycle Log
+            </h2>
+            <div style={{ fontSize: '10px', color: '#555', marginTop: '2px' }}>
+              Generated on {new Date().toLocaleString()} &bull; Total Cheques: {filteredCheques.length}
+            </div>
+          </div>
+
+          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '9px' }}>
+            <thead>
+              <tr style={{ background: '#f0f0f0', borderTop: '1px solid #000', borderBottom: '1px solid #000' }}>
+                <th style={{ padding: '6px', textAlign: 'left' }}>Cheque #</th>
+                <th style={{ padding: '6px', textAlign: 'left' }}>Direction</th>
+                <th style={{ padding: '6px', textAlign: 'left' }}>Payee / Payor</th>
+                <th style={{ padding: '6px', textAlign: 'left' }}>Bank Name</th>
+                <th style={{ padding: '6px', textAlign: 'left' }}>Issue Date</th>
+                <th style={{ padding: '6px', textAlign: 'left' }}>Due Date</th>
+                <th style={{ padding: '6px', textAlign: 'right' }}>Amount (LKR)</th>
+                <th style={{ padding: '6px', textAlign: 'center' }}>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filteredCheques.map((c) => (
+                <tr key={c.id} style={{ borderBottom: '1px solid #ddd' }}>
+                  <td style={{ padding: '5px 6px', fontFamily: 'monospace', fontWeight: 'bold' }}>{c.cheque_number}</td>
+                  <td style={{ padding: '5px 6px', textTransform: 'uppercase' }}>{c.direction}</td>
+                  <td style={{ padding: '5px 6px', fontWeight: 'bold' }}>{c.payee_payor_name}</td>
+                  <td style={{ padding: '5px 6px' }}>{c.bank_name || c.bank_account_name || '—'}</td>
+                  <td style={{ padding: '5px 6px' }}>{c.issue_date}</td>
+                  <td style={{ padding: '5px 6px' }}>{c.due_date}</td>
+                  <td style={{ padding: '5px 6px', textAlign: 'right', fontWeight: 'bold' }}>{formatCurrency(c.amount)}</td>
+                  <td style={{ padding: '5px 6px', textAlign: 'center', textTransform: 'uppercase' }}>{c.status}</td>
+                </tr>
+              ))}
+            </tbody>
+            <tfoot>
+              <tr style={{ borderTop: '2px solid #000', borderBottom: '2px solid #000', background: '#fafafa', fontWeight: 'bold' }}>
+                <td colSpan={6} style={{ padding: '8px', textAlign: 'right' }}>TOTAL REGISTER VALUE:</td>
+                <td style={{ padding: '8px', textAlign: 'right' }}>
+                  Rs. {formatCurrency(filteredCheques.reduce((s, c) => s + (c.amount || 0), 0))}
+                </td>
+                <td></td>
+              </tr>
+            </tfoot>
+          </table>
+        </div>
+      </div>
     </div>
   )
 }

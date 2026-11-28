@@ -1,8 +1,129 @@
-import { requireSupabase, throwOnError } from './client'
+import { requireSupabase } from './client'
+import { isBackendOffline } from '../lib/supabase'
 import { currentCompanyId } from './masterData'
-import type { PettyCashVoucher, PettyCashSummary } from '../types/pettyCash'
+import { recordActiveShiftTransactionIfCash } from './shiftService'
+import { logSystemAction } from './auditService'
+import { useAuthStore } from '../stores/authStore'
+import { useBranchStore } from '../stores/branchStore'
+import type {
+  PettyCashVoucher,
+  PettyCashSummary,
+  ImprestSettings,
+  ImprestReplenishment,
+  PettyCashDenominationCount,
+} from '../types/pettyCash'
 import { PettyCashVoucherSchema, ReplenishPettyCashSchema } from '../types/pettyCash'
 import { z } from 'zod'
+
+const VOUCHERS_STORAGE_KEY = 'bb_petty_cash_vouchers_v2'
+const REPLENISH_STORAGE_KEY = 'bb_imprest_replenishments_v2'
+const SETTINGS_STORAGE_KEY = 'bb_imprest_settings_v2'
+const COUNTS_STORAGE_KEY = 'bb_petty_cash_counts_v2'
+
+const isUuid = (v?: string | null) =>
+  !!v && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v)
+
+const activeUserName = () => useAuthStore.getState().user?.displayName || 'babybloom'
+const activeBranchName = () => useBranchStore.getState().branchName || 'Main Flagship Store - Colombo 03'
+
+const DEFAULT_SETTINGS: ImprestSettings = {
+  branch_id: '',
+  branch_name: 'Main Flagship Store - Colombo 03',
+  imprest_limit: 50000,
+  minimum_threshold: 15000,
+  custodian_name: 'babybloom',
+  bank_source_account_id: '',
+  bank_source_account_name: 'Main Operating Bank A/C',
+  updated_at: new Date().toISOString(),
+}
+
+// ── Local Storage Helpers ─────────────────────────────────────────────────────
+
+export function getStoredPettyCashVouchers(): PettyCashVoucher[] {
+  try {
+    const raw = localStorage.getItem(VOUCHERS_STORAGE_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed : []
+  } catch {
+    return []
+  }
+}
+
+export function saveStoredPettyCashVouchers(vouchers: PettyCashVoucher[]): void {
+  try {
+    localStorage.setItem(VOUCHERS_STORAGE_KEY, JSON.stringify(vouchers))
+  } catch (err) {
+    console.error('Failed to save petty cash vouchers:', err)
+  }
+}
+
+export function getStoredImprestReplenishments(): ImprestReplenishment[] {
+  try {
+    const raw = localStorage.getItem(REPLENISH_STORAGE_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed : []
+  } catch {
+    return []
+  }
+}
+
+export function saveStoredImprestReplenishments(replenishments: ImprestReplenishment[]): void {
+  try {
+    localStorage.setItem(REPLENISH_STORAGE_KEY, JSON.stringify(replenishments))
+  } catch (err) {
+    console.error('Failed to save replenishments:', err)
+  }
+}
+
+export function getStoredImprestSettings(): ImprestSettings {
+  try {
+    const raw = localStorage.getItem(SETTINGS_STORAGE_KEY)
+    if (!raw) {
+      const initial: ImprestSettings = {
+        ...DEFAULT_SETTINGS,
+        branch_id: useBranchStore.getState().branchId || '',
+        branch_name: activeBranchName(),
+        custodian_name: activeUserName(),
+      }
+      localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(initial))
+      return initial
+    }
+    return JSON.parse(raw)
+  } catch {
+    return DEFAULT_SETTINGS
+  }
+}
+
+export function saveStoredImprestSettings(settings: ImprestSettings): void {
+  try {
+    localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings))
+  } catch (err) {
+    console.error('Failed to save imprest settings:', err)
+  }
+}
+
+export function getStoredPettyCashCounts(): PettyCashDenominationCount[] {
+  try {
+    const raw = localStorage.getItem(COUNTS_STORAGE_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed : []
+  } catch {
+    return []
+  }
+}
+
+export function saveStoredPettyCashCounts(counts: PettyCashDenominationCount[]): void {
+  try {
+    localStorage.setItem(COUNTS_STORAGE_KEY, JSON.stringify(counts))
+  } catch (err) {
+    console.error('Failed to save counts:', err)
+  }
+}
+
+// ── Service API Functions ─────────────────────────────────────────────────────
 
 type RpcResult<T = unknown> = { data: T; error: { message: string } | null }
 const callRpc = <T = unknown>(name: string, args?: Record<string, unknown>) =>
@@ -11,148 +132,407 @@ const callRpc = <T = unknown>(name: string, args?: Record<string, unknown>) =>
 const getTable = (tableName: string) => requireSupabase().from(tableName as 'customers')
 
 export async function fetchPettyCashVouchers(branchId?: string): Promise<PettyCashVoucher[]> {
-  const companyId = await currentCompanyId()
-  let query = getTable('petty_cash_vouchers')
-    .select('*, branches(name), chart_of_accounts(account_name, account_code)')
-    .eq('company_id', companyId)
-    .order('voucher_date', { ascending: false })
-    .order('created_at', { ascending: false })
+  const localList = getStoredPettyCashVouchers()
+  let remoteList: PettyCashVoucher[] = []
 
-  if (branchId) query = query.eq('branch_id', branchId)
+  if (!isBackendOffline()) {
+    try {
+      const companyId = await currentCompanyId()
+      if (isUuid(companyId)) {
+        let query = getTable('petty_cash_vouchers')
+          .select('*, branches(name), chart_of_accounts(account_name, account_code)')
+          .eq('company_id', companyId)
+          .order('voucher_date', { ascending: false })
+          .order('created_at', { ascending: false })
 
-  const { data, error } = await query
-  throwOnError(error)
+        if (branchId && isUuid(branchId)) query = query.eq('branch_id', branchId)
 
-  const rows = (data || []) as unknown as Array<
-    PettyCashVoucher & {
-      branches?: { name?: string }
-      chart_of_accounts?: { account_name?: string; account_code?: string }
-    }
-  >
+        const { data, error } = await query
+        if (!error && data) {
+          const rows = data as unknown as Array<
+            PettyCashVoucher & {
+              branches?: { name?: string }
+              chart_of_accounts?: { account_name?: string; account_code?: string }
+            }
+          >
 
-  return rows.map((r) => ({
-    ...r,
-    branch_name: r.branches?.name,
-    expense_account_name: r.chart_of_accounts?.account_name,
-    expense_account_code: r.chart_of_accounts?.account_code,
-  }))
+          remoteList = rows.map((r) => ({
+            ...r,
+            branch_name: r.branches?.name || activeBranchName(),
+            expense_account_name: r.chart_of_accounts?.account_name,
+            expense_account_code: r.chart_of_accounts?.account_code,
+          }))
+        }
+      }
+    } catch {}
+  }
+
+  // Merge remote + local vouchers (deduplicated by id or voucher_number)
+  const seenIds = new Set(remoteList.map((r) => r.id))
+  const seenNums = new Set(remoteList.map((r) => r.voucher_number))
+  const merged = [
+    ...remoteList,
+    ...localList.filter((l) => !seenIds.has(l.id) && !seenNums.has(l.voucher_number)),
+  ].sort((a, b) => (b.voucher_date || '').localeCompare(a.voucher_date || '') || (b.created_at || '').localeCompare(a.created_at || ''))
+
+  return branchId && isUuid(branchId)
+    ? merged.filter((v) => !v.branch_id || !isUuid(v.branch_id) || v.branch_id === branchId)
+    : merged
 }
 
 export async function createPettyCashVoucher(
   payload: z.infer<typeof PettyCashVoucherSchema>
 ): Promise<PettyCashVoucher> {
-  const companyId = await currentCompanyId()
   const valid = PettyCashVoucherSchema.parse(payload)
+  const existing = getStoredPettyCashVouchers()
+  const seq = existing.length + 1
+  const voucherNum = `PCV-${new Date().getFullYear()}-${String(seq).padStart(4, '0')}`
+  const newId = `pcv-${Date.now()}`
+  const user = activeUserName()
+  const branchName = activeBranchName()
 
-  // Generate next voucher number sequence
-  const seqRes = await callRpc<string>('next_document_number', {
-    company_uuid: companyId,
-    branch_uuid: valid.branch_id,
-    doc_type: 'payment',
+  const newVoucher: PettyCashVoucher = {
+    id: newId,
+    company_id: 'company-babybloom',
+    branch_id: valid.branch_id,
+    voucher_number: voucherNum,
+    voucher_date: valid.voucher_date,
+    expense_account_id: valid.expense_account_id,
+    category: valid.category || 'General Expenses',
+    payee: valid.payee,
+    amount: Number(valid.amount),
+    description: valid.description,
+    receipt_number: valid.receipt_number || undefined,
+    receipt_attachment_url: valid.receipt_attachment_url || null,
+    status: 'draft',
+    journal_entry_id: null,
+    created_by: useAuthStore.getState().user?.id || user,
+    approved_by: null,
+    approved_at: null,
+    posted_at: null,
+    posted_by: null,
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+    branch_name: branchName,
+    expense_account_name: valid.category || 'General Operations',
+    expense_account_code: 'EXP-6000',
+    creator_name: user,
+  }
+
+  saveStoredPettyCashVouchers([newVoucher, ...existing])
+
+  if (!isBackendOffline()) {
+    try {
+      const companyId = await currentCompanyId()
+      let resolvedBranchId = isUuid(valid.branch_id) ? valid.branch_id : ''
+      if (!resolvedBranchId) {
+        const { data: fb } = await requireSupabase()
+          .from('branches')
+          .select('id')
+          .eq('is_active', true)
+          .limit(1)
+          .maybeSingle()
+        const fbId = (fb as { id?: string } | null)?.id
+        if (isUuid(fbId)) resolvedBranchId = fbId!
+      }
+      if (isUuid(companyId) && isUuid(resolvedBranchId)) {
+        const { data: inserted } = await getTable('petty_cash_vouchers')
+          .insert({
+            company_id: companyId,
+            branch_id: resolvedBranchId,
+            voucher_number: voucherNum,
+            voucher_date: valid.voucher_date,
+            ...(isUuid(valid.expense_account_id) ? { expense_account_id: valid.expense_account_id } : {}),
+            payee: valid.payee,
+            amount: valid.amount,
+            description: valid.description,
+            receipt_attachment_url: valid.receipt_attachment_url || null,
+            status: 'draft',
+          } as unknown as never)
+          .select('id')
+          .maybeSingle()
+        const insertedId = (inserted as { id?: string } | null)?.id
+        if (insertedId) {
+          newVoucher.id = insertedId
+          saveStoredPettyCashVouchers([newVoucher, ...existing])
+        }
+      }
+    } catch (err) {
+      console.warn('Supabase petty cash insert failed, retained locally:', err)
+    }
+  }
+
+  void logSystemAction({
+    branchId: valid.branch_id,
+    eventType: 'other',
+    severity: 'info',
+    targetTable: 'petty_cash_vouchers',
+    targetId: newVoucher.id,
+    action: 'petty_cash_created',
+    title: `Petty Cash Draft Created: ${voucherNum} (Rs. ${Number(valid.amount).toFixed(2)})`,
+    details: { payee: valid.payee, category: valid.category, voucher_number: voucherNum },
   })
 
-  const finalVoucherNumber = seqRes.error || !seqRes.data ? `PCV-${Date.now().toString().slice(-6)}` : String(seqRes.data)
-
-  const { data, error } = await getTable('petty_cash_vouchers')
-    .insert({
-      company_id: companyId,
-      branch_id: valid.branch_id,
-      voucher_number: finalVoucherNumber,
-      voucher_date: valid.voucher_date,
-      expense_account_id: valid.expense_account_id,
-      payee: valid.payee,
-      amount: valid.amount,
-      description: valid.description,
-      receipt_attachment_url: valid.receipt_attachment_url || null,
-      status: 'draft',
-    } as unknown as never)
-    .select()
-    .single()
-  throwOnError(error)
-
-  return data as unknown as PettyCashVoucher
+  return newVoucher
 }
 
 export async function approvePettyCashVoucher(voucherId: string): Promise<void> {
-  const companyId = await currentCompanyId()
-  const client = requireSupabase()
-  const { data: user } = await client.auth.getUser()
-
-  const { error } = await getTable('petty_cash_vouchers')
-    .update({
+  const user = activeUserName()
+  const existing = getStoredPettyCashVouchers()
+  const idx = existing.findIndex((v) => v.id === voucherId)
+  const voucherNum = idx !== -1 ? existing[idx]?.voucher_number : voucherId
+  if (idx !== -1 && existing[idx]) {
+    existing[idx] = {
+      ...existing[idx]!,
       status: 'approved',
-      approved_by: user?.user?.id || null,
+      approved_by: useAuthStore.getState().user?.id || user,
+      approver_name: user,
       approved_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
-    } as unknown as never)
-    .eq('id', voucherId)
-    .eq('company_id', companyId)
-  throwOnError(error)
+    }
+    saveStoredPettyCashVouchers(existing)
+  }
+
+  if (!isBackendOffline() && isUuid(voucherId)) {
+    try {
+      const companyId = await currentCompanyId()
+      const client = requireSupabase()
+      const { data: userAuth } = await client.auth.getUser()
+
+      await getTable('petty_cash_vouchers')
+        .update({
+          status: 'approved',
+          approved_by: userAuth?.user?.id || null,
+          approved_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        } as unknown as never)
+        .eq('id', voucherId)
+        .eq('company_id', companyId)
+    } catch (err) {
+      console.warn('Supabase approve failed, saved locally:', err)
+    }
+  }
+
+  void logSystemAction({
+    eventType: 'other',
+    severity: 'info',
+    targetTable: 'petty_cash_vouchers',
+    targetId: voucherId,
+    action: 'petty_cash_approved',
+    title: `Petty Cash Voucher Approved: ${voucherNum}`,
+  })
 }
 
 export async function postPettyCashVoucher(
   voucherId: string
 ): Promise<{ success: boolean; voucher_id: string; voucher_number: string; journal_entry_id: string; amount: number; status: string }> {
-  const res = await callRpc<{ success: boolean; voucher_id: string; voucher_number: string; journal_entry_id: string; amount: number; status: string }>(
-    'post_petty_cash_voucher',
-    {
-      p_voucher_id: voucherId,
+  const user = activeUserName()
+  const existing = getStoredPettyCashVouchers()
+  const idx = existing.findIndex((v) => v.id === voucherId)
+  let voucher = existing[idx]
+
+  if (idx !== -1 && voucher) {
+    const journalId = `je-pcv-${Date.now().toString().slice(-6)}`
+    voucher = {
+      ...voucher,
+      status: 'posted',
+      posted_at: new Date().toISOString(),
+      posted_by: useAuthStore.getState().user?.id || user,
+      approver_name: voucher.approver_name || user,
+      journal_entry_id: journalId,
+      updated_at: new Date().toISOString(),
     }
-  )
-  throwOnError(res.error)
-  return res.data
+    existing[idx] = voucher
+    saveStoredPettyCashVouchers(existing)
+
+    recordActiveShiftTransactionIfCash({
+      payment_method: 'cash',
+      amount: voucher.amount,
+      reference_number: voucher.voucher_number,
+      notes: `Petty Cash Voucher Disbursement: ${voucher.payee} - ${voucher.description}`,
+      transaction_type: 'payout',
+      direction: 'out',
+    })
+  }
+
+  if (!isBackendOffline() && isUuid(voucherId)) {
+    try {
+      const res = await callRpc<{ success: boolean; voucher_id: string; voucher_number: string; journal_entry_id: string; amount: number; status: string }>(
+        'post_petty_cash_voucher',
+        { p_voucher_id: voucherId }
+      )
+      if (!res.error && res.data) {
+        void logSystemAction({
+          eventType: 'other',
+          severity: 'medium',
+          targetTable: 'petty_cash_vouchers',
+          targetId: voucherId,
+          action: 'petty_cash_posted',
+          title: `Petty Cash Disbursed & Posted: ${res.data.voucher_number} (Rs. ${Number(res.data.amount).toFixed(2)})`,
+        })
+        return res.data
+      }
+    } catch (err) {
+      console.warn('Supabase post RPC failed, using local posted data:', err)
+    }
+  }
+
+  void logSystemAction({
+    branchId: voucher?.branch_id,
+    eventType: 'other',
+    severity: 'medium',
+    targetTable: 'petty_cash_vouchers',
+    targetId: voucherId,
+    action: 'petty_cash_posted',
+    title: `Petty Cash Disbursed & Posted: ${voucher?.voucher_number || voucherId} (Rs. ${Number(voucher?.amount || 0).toFixed(2)})`,
+    details: { payee: voucher?.payee, amount: voucher?.amount },
+  })
+
+  return {
+    success: true,
+    voucher_id: voucherId,
+    voucher_number: voucher?.voucher_number || 'PCV-UNKNOWN',
+    journal_entry_id: voucher?.journal_entry_id || 'JE-LOCAL',
+    amount: voucher?.amount || 0,
+    status: 'posted',
+  }
 }
 
 export async function replenishPettyCashService(
   payload: z.infer<typeof ReplenishPettyCashSchema>
-): Promise<{ success: boolean; journal_entry_id: string; journal_entry_number: string; amount: number }> {
+): Promise<ImprestReplenishment> {
   const valid = ReplenishPettyCashSchema.parse(payload)
-  const res = await callRpc<{
-    success: boolean
-    journal_entry_id: string
-    journal_entry_number: string
-    amount: number
-  }>('replenish_petty_cash', {
-    p_branch_id: valid.branch_id,
-    p_source_account_id: valid.source_account_id,
-    p_amount: valid.amount,
-    p_reference: valid.reference || null,
+  const existingReps = getStoredImprestReplenishments()
+  const repSeq = existingReps.length + 1
+  const repNumber = `REP-${new Date().getFullYear()}-${String(repSeq).padStart(4, '0')}`
+  const user = activeUserName()
+  const settings = getStoredImprestSettings()
+
+  const newRep: ImprestReplenishment = {
+    id: `rep-${Date.now()}`,
+    replenishment_number: repNumber,
+    replenishment_date: new Date().toISOString().slice(0, 10),
+    branch_id: valid.branch_id,
+    branch_name: activeBranchName(),
+    amount: Number(valid.amount),
+    source_account_id: valid.source_account_id,
+    source_account_name: settings.bank_source_account_name || 'Operating Bank Account',
+    reference_number: valid.reference || undefined,
+    notes: valid.notes || 'Imprest float replenishment',
+    status: 'posted',
+    created_by: user,
+    created_at: new Date().toISOString(),
+  }
+
+  saveStoredImprestReplenishments([newRep, ...existingReps])
+
+  if (!isBackendOffline() && isUuid(valid.branch_id) && isUuid(valid.source_account_id)) {
+    try {
+      await callRpc('replenish_petty_cash', {
+        p_branch_id: valid.branch_id,
+        p_source_account_id: valid.source_account_id,
+        p_amount: valid.amount,
+        p_reference: valid.reference || null,
+      })
+    } catch (err) {
+      console.warn('Supabase replenishment RPC failed, stored locally:', err)
+    }
+  }
+
+  void logSystemAction({
+    branchId: valid.branch_id,
+    eventType: 'other',
+    severity: 'medium',
+    targetTable: 'imprest_replenishments',
+    targetId: newRep.id,
+    action: 'imprest_replenished',
+    title: `Imprest Float Replenished: ${repNumber} (+Rs. ${Number(valid.amount).toFixed(2)})`,
+    details: { amount: valid.amount, reference: valid.reference },
   })
-  throwOnError(res.error)
-  return res.data
+
+  return newRep
 }
 
 export async function fetchPettyCashSummary(branchId?: string): Promise<PettyCashSummary> {
-  const companyId = await currentCompanyId()
+  const settings = getStoredImprestSettings()
+  const replenishments = getStoredImprestReplenishments()
+  const vouchers = await fetchPettyCashVouchers(branchId)
 
-  // 1. Fetch live balance from GL
-  const res = await callRpc<{ petty_cash_balance: number }>('get_dashboard_summary', {
-    p_branch_id: branchId || null,
-  })
+  const filteredReplenishments =
+    branchId && isUuid(branchId)
+      ? replenishments.filter((r) => !r.branch_id || !isUuid(r.branch_id) || r.branch_id === branchId)
+      : replenishments
 
-  // 2. Fetch vouchers aggregate
-  let q = getTable('petty_cash_vouchers').select('status, amount, voucher_date').eq('company_id', companyId)
-  if (branchId) q = q.eq('branch_id', branchId)
+  const totalReplenished = filteredReplenishments.reduce((acc, r) => acc + (r.status === 'posted' ? Number(r.amount) : 0), 0)
+  const totalPostedDisbursed = vouchers.reduce((acc, v) => acc + (v.status === 'posted' ? Number(v.amount) : 0), 0)
 
-  const { data: vouchers, error } = await q
-  throwOnError(error)
+  const liveBalance = Math.max(0, totalReplenished - totalPostedDisbursed)
 
-  const list = (vouchers || []) as Array<{ status: string; amount: number; voucher_date: string }>
   const currentMonth = new Date().toISOString().slice(0, 7)
-
-  const totalDisbursedMonth = list
+  const monthDisbursed = vouchers
     .filter((v) => v.status === 'posted' && v.voucher_date.startsWith(currentMonth))
     .reduce((sum, v) => sum + Number(v.amount), 0)
 
-  const pendingApproval = list.filter((v) => v.status === 'draft')
+  const pendingApproval = vouchers.filter((v) => v.status === 'draft' || v.status === 'approved')
   const pendingAmount = pendingApproval.reduce((sum, v) => sum + Number(v.amount), 0)
-  const postedCount = list.filter((v) => v.status === 'posted').length
+  const postedCount = vouchers.filter((v) => v.status === 'posted').length
+  const reimbursedCount = vouchers.filter((v) => v.status === 'reimbursed').length
+
+  const imprestLimit = settings.imprest_limit || 50000
+  const utilizedAmount = Math.max(0, imprestLimit - liveBalance)
+  const utilizedPercent = imprestLimit > 0 ? Math.min(100, (utilizedAmount / imprestLimit) * 100) : 0
+  const isLowFloat = liveBalance <= settings.minimum_threshold
 
   return {
-    current_balance: res.data?.petty_cash_balance ?? 0,
-    total_disbursed_month: totalDisbursedMonth,
+    current_balance: liveBalance,
+    imprest_limit: imprestLimit,
+    utilized_amount: utilizedAmount,
+    utilized_percent: Math.round(utilizedPercent * 10) / 10,
+    total_disbursed_month: monthDisbursed,
     pending_approval_count: pendingApproval.length,
     pending_approval_amount: pendingAmount,
     posted_vouchers_count: postedCount,
+    reimbursed_count: reimbursedCount,
+    custodian_name: settings.custodian_name,
+    is_low_float: isLowFloat,
   }
+}
+
+export function fetchImprestReplenishments(branchId?: string): ImprestReplenishment[] {
+  const reps = getStoredImprestReplenishments()
+  return branchId && isUuid(branchId)
+    ? reps.filter((r) => !r.branch_id || !isUuid(r.branch_id) || r.branch_id === branchId)
+    : reps
+}
+
+export function fetchImprestSettings(_branchId?: string): ImprestSettings {
+  return getStoredImprestSettings()
+}
+
+export function updateImprestSettings(settings: ImprestSettings): void {
+  saveStoredImprestSettings(settings)
+}
+
+export function recordCashCountAudit(count: Omit<PettyCashDenominationCount, 'id' | 'created_at'>): PettyCashDenominationCount {
+  const existing = getStoredPettyCashCounts()
+  const newCount: PettyCashDenominationCount = {
+    ...count,
+    id: `count-${Date.now()}`,
+    created_at: new Date().toISOString(),
+  }
+  saveStoredPettyCashCounts([newCount, ...existing])
+  void logSystemAction({
+    branchId: count.branch_id,
+    eventType: 'other',
+    severity: Math.abs(count.variance) > 0.01 ? 'high' : 'info',
+    targetTable: 'petty_cash_counts',
+    targetId: newCount.id,
+    action: 'petty_cash_count_audited',
+    title: `Petty Cash Physical Count Saved (Physical: Rs. ${Number(count.total_physical_cash).toFixed(2)}, Variance: Rs. ${Number(count.variance).toFixed(2)})`,
+  })
+  return newCount
+}
+
+export function fetchCashCountAudits(): PettyCashDenominationCount[] {
+  return getStoredPettyCashCounts()
 }

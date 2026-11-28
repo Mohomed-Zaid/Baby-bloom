@@ -1,6 +1,12 @@
 import { requireSupabase } from './client'
-import { currentCompanyId } from './masterData'
+import { currentCompanyId, listLookup } from './masterData'
 import { isBackendOffline } from '../lib/supabase'
+import { getStoredChartAccountsList, saveStoredChartAccountsList } from './chartOfAccounts'
+import { getStoredGlEntries, saveStoredGlEntries } from './generalLedger'
+import { logSystemAction } from './auditService'
+import { getStoredArAdjustments, saveStoredArAdjustments } from './sales'
+import { useBranchStore } from '../stores/branchStore'
+import { useAuthStore } from '../stores/authStore'
 import type { ChequeBook, Cheque, BankCard, ChequeStatus } from '../types/admin'
 import { ChequeBookSchema, ChequeSchema, BankCardSchema } from '../types/admin'
 import { z } from 'zod'
@@ -223,10 +229,10 @@ export function getStoredCheques(): Cheque[] {
     const raw = localStorage.getItem(STORAGE_KEY_CHEQUES)
     if (raw) {
       const parsed = JSON.parse(raw)
-      if (Array.isArray(parsed) && parsed.length > 0) return parsed as Cheque[]
+      if (Array.isArray(parsed)) return parsed as Cheque[]
     }
   } catch {}
-  return [...DEFAULT_CHEQUES]
+  return []
 }
 
 export function saveStoredCheques(list: Cheque[]): void {
@@ -240,10 +246,10 @@ export function getStoredChequeBooks(): ChequeBook[] {
     const raw = localStorage.getItem(STORAGE_KEY_BOOKS)
     if (raw) {
       const parsed = JSON.parse(raw)
-      if (Array.isArray(parsed) && parsed.length > 0) return parsed as ChequeBook[]
+      if (Array.isArray(parsed)) return parsed as ChequeBook[]
     }
   } catch {}
-  return [...DEFAULT_CHEQUE_BOOKS]
+  return []
 }
 
 export function saveStoredChequeBooks(list: ChequeBook[]): void {
@@ -257,10 +263,10 @@ export function getStoredBankCards(): BankCard[] {
     const raw = localStorage.getItem(STORAGE_KEY_CARDS)
     if (raw) {
       const parsed = JSON.parse(raw)
-      if (Array.isArray(parsed) && parsed.length > 0) return parsed as BankCard[]
+      if (Array.isArray(parsed)) return parsed as BankCard[]
     }
   } catch {}
-  return [...DEFAULT_BANK_CARDS]
+  return []
 }
 
 export function saveStoredBankCards(list: BankCard[]): void {
@@ -319,6 +325,8 @@ export async function fetchChequeBooks(branchId?: string): Promise<ChequeBook[]>
 export async function createChequeBook(payload: z.infer<typeof ChequeBookSchema>): Promise<ChequeBook> {
   const valid = ChequeBookSchema.parse(payload)
   const companyId = await currentCompanyId()
+  const bankAccounts = await listLookup('bank_accounts', 'account_name').catch(() => [])
+  const matchedBank = bankAccounts.find((b) => b.id === valid.bank_account_id)
 
   const newBook: ChequeBook = {
     id: `cb-${Date.now()}`,
@@ -331,7 +339,8 @@ export async function createChequeBook(payload: z.infer<typeof ChequeBookSchema>
     current_number: valid.start_number,
     status: 'active',
     created_at: new Date().toISOString(),
-    created_by: null,
+    created_by: useAuthStore.getState().user?.id || null,
+    bank_account_name: matchedBank?.label,
   }
 
   const existing = getStoredChequeBooks()
@@ -366,6 +375,20 @@ export async function createChequeBook(payload: z.infer<typeof ChequeBookSchema>
       // optimistic update maintained
     }
   }
+
+  await logSystemAction({
+    branchId: newBook.branch_id,
+    eventType: 'other',
+    severity: 'info',
+    targetTable: 'cheque_books',
+    targetId: newBook.id,
+    action: 'cheque_book_registered',
+    title: `Registered Cheque Book ${newBook.book_number} (${newBook.start_number}–${newBook.end_number})`,
+    details: {
+      book_number: newBook.book_number,
+      bank_account_name: newBook.bank_account_name,
+    },
+  })
 
   return newBook
 }
@@ -437,6 +460,8 @@ function filterCheques(
 export async function createCheque(payload: z.infer<typeof ChequeSchema>): Promise<Cheque> {
   const valid = ChequeSchema.parse(payload)
   const companyId = await currentCompanyId()
+  const bankAccounts = await listLookup('bank_accounts', 'account_name').catch(() => [])
+  const matchedBank = bankAccounts.find((b) => b.id === valid.bank_account_id)
 
   const newCheque: Cheque = {
     id: `chq-${Date.now()}`,
@@ -459,7 +484,8 @@ export async function createCheque(payload: z.infer<typeof ChequeSchema>): Promi
     reference_id: null,
     notes: valid.notes || null,
     created_at: new Date().toISOString(),
-    created_by: null,
+    created_by: useAuthStore.getState().user?.id || null,
+    bank_account_name: matchedBank?.label,
   }
 
   const existing = getStoredCheques()
@@ -499,6 +525,22 @@ export async function createCheque(payload: z.infer<typeof ChequeSchema>): Promi
     }
   }
 
+  await logSystemAction({
+    branchId: newCheque.branch_id,
+    eventType: 'other',
+    severity: 'info',
+    targetTable: 'cheques',
+    targetId: newCheque.id,
+    action: 'cheque_registered',
+    title: `Registered ${newCheque.direction === 'inbound' ? 'Inbound' : 'Outbound'} Cheque ${newCheque.cheque_number} (Rs. ${newCheque.amount.toLocaleString()})`,
+    details: {
+      cheque_number: newCheque.cheque_number,
+      direction: newCheque.direction,
+      payee_payor_name: newCheque.payee_payor_name,
+      amount: newCheque.amount,
+    },
+  })
+
   return newCheque
 }
 
@@ -509,15 +551,17 @@ export async function transitionCheque(
 ): Promise<void> {
   // Update local storage first
   const existing = getStoredCheques()
+  let targetCheque: Cheque | undefined
   const updatedList = existing.map((c) => {
     if (c.id === chequeId) {
-      return {
+      targetCheque = {
         ...c,
         status: newStatus,
         deposit_date: details?.depositDate || c.deposit_date,
         clear_date: details?.clearDate || c.clear_date,
         return_reason: details?.returnReason || c.return_reason,
       }
+      return targetCheque
     }
     return c
   })
@@ -555,6 +599,125 @@ export async function transitionCheque(
         // optimistic state is persisted locally
       }
     }
+  }
+
+  // Sync to GL, Chart of Accounts & Audit Trail
+  if (targetCheque) {
+    const chq = targetCheque
+    const branchName =
+      useBranchStore.getState().branches.find((b) => b.id === chq.branch_id)?.name || 'Main Store'
+    const entryDate =
+      (newStatus === 'cleared' ? details?.clearDate : details?.depositDate) ||
+      new Date().toISOString().split('T')[0] ||
+      ''
+    const coaList = getStoredChartAccountsList()
+    const bankCoa = coaList.find(
+      (a) => a.account_code === '1020' || a.subtype === 'bank' || a.account_name.toLowerCase().includes('bank')
+    )
+    const chqInHandCoa = coaList.find(
+      (a) => a.account_name.toLowerCase().includes('cheque') || a.account_code === '1030' || a.account_code === '1010'
+    )
+    const arCoa = coaList.find(
+      (a) => a.account_code === '1100' || a.subtype === 'accounts_receivable' || a.account_name.toLowerCase().includes('receivable')
+    )
+    const apCoa = coaList.find(
+      (a) => a.account_code === '2100' || a.account_code === '2000' || a.subtype === 'accounts_payable'
+    )
+
+    if (newStatus === 'cleared' && bankCoa) {
+      const counterAcc = chq.direction === 'inbound' ? (chqInHandCoa || arCoa) : apCoa
+      const drAcc = chq.direction === 'inbound' ? bankCoa : counterAcc
+      const crAcc = chq.direction === 'inbound' ? counterAcc : bankCoa
+      const amt = Number(chq.amount) || 0
+
+      if (drAcc && crAcc && drAcc.id !== crAcc.id) {
+        const existingGl = getStoredGlEntries().filter(
+          (g) => !(g.reference_type === 'cheque_clear' && g.reference_id === chq.id)
+        )
+        const narration = `Cheque ${chq.cheque_number} cleared (${chq.payee_payor_name})`
+        saveStoredGlEntries([
+          {
+            id: `gl-chq-${chq.id}-dr`,
+            entry_date: entryDate,
+            entry_type: 'cheque_clear',
+            reference_type: 'cheque_clear',
+            reference_id: chq.id,
+            reference_number: chq.cheque_number,
+            account_id: drAcc.id,
+            account_code: drAcc.account_code,
+            account_name: drAcc.account_name,
+            account_type: drAcc.account_type,
+            normal_balance: drAcc.normal_balance,
+            branch_id: chq.branch_id,
+            branch_name: branchName,
+            debit: amt,
+            credit: 0,
+            narration,
+            created_at: new Date().toISOString(),
+          },
+          {
+            id: `gl-chq-${chq.id}-cr`,
+            entry_date: entryDate,
+            entry_type: 'cheque_clear',
+            reference_type: 'cheque_clear',
+            reference_id: chq.id,
+            reference_number: chq.cheque_number,
+            account_id: crAcc.id,
+            account_code: crAcc.account_code,
+            account_name: crAcc.account_name,
+            account_type: crAcc.account_type,
+            normal_balance: crAcc.normal_balance,
+            branch_id: chq.branch_id,
+            branch_name: branchName,
+            debit: 0,
+            credit: amt,
+            narration,
+            created_at: new Date().toISOString(),
+          },
+          ...existingGl,
+        ])
+
+        drAcc.balance = Number(drAcc.balance || 0) + (drAcc.normal_balance === 'debit' ? amt : -amt)
+        crAcc.balance = Number(crAcc.balance || 0) + (crAcc.normal_balance === 'credit' ? amt : -amt)
+        saveStoredChartAccountsList(coaList)
+      }
+    }
+
+    if (newStatus === 'returned' && chq.direction === 'inbound' && chq.reference_id) {
+      const existingAdj = getStoredArAdjustments().filter(
+        (a) => a.reference_number !== `RET-${chq.cheque_number}`
+      )
+      saveStoredArAdjustments([
+        {
+          id: `adj-chq-ret-${chq.id}`,
+          customer_id: chq.reference_id,
+          entry_date: entryDate,
+          entry_type: 'cheque_return',
+          reference_number: `RET-${chq.cheque_number}`,
+          direction: 'debit',
+          amount: Number(chq.amount) || 0,
+          notes: details?.returnReason || 'Cheque bounced / returned',
+          created_at: new Date().toISOString(),
+        },
+        ...existingAdj,
+      ])
+    }
+
+    await logSystemAction({
+      branchId: chq.branch_id,
+      eventType: newStatus === 'returned' ? 'cheque_bounce' : 'other',
+      severity: newStatus === 'returned' ? 'warning' : 'info',
+      targetTable: 'cheques',
+      targetId: chq.id,
+      action: `cheque_${newStatus}`,
+      title: `Cheque ${chq.cheque_number} marked ${newStatus.toUpperCase()} (${chq.payee_payor_name})`,
+      details: {
+        cheque_number: chq.cheque_number,
+        amount: chq.amount,
+        status: newStatus,
+        return_reason: details?.returnReason || null,
+      },
+    })
   }
 }
 
@@ -608,6 +771,8 @@ export async function fetchBankCards(branchId?: string): Promise<BankCard[]> {
 export async function createBankCard(payload: z.infer<typeof BankCardSchema>): Promise<BankCard> {
   const valid = BankCardSchema.parse(payload)
   const companyId = await currentCompanyId()
+  const bankAccounts = await listLookup('bank_accounts', 'account_name').catch(() => [])
+  const matchedBank = bankAccounts.find((b) => b.id === valid.bank_account_id)
 
   const newCard: BankCard = {
     id: `card-${Date.now()}`,
@@ -621,6 +786,7 @@ export async function createBankCard(payload: z.infer<typeof BankCardSchema>): P
     expiry_year: valid.expiry_year,
     status: 'active',
     created_at: new Date().toISOString(),
+    bank_account_name: matchedBank?.label,
   }
 
   const existing = getStoredBankCards()
@@ -656,6 +822,22 @@ export async function createBankCard(payload: z.infer<typeof BankCardSchema>): P
       // fallback
     }
   }
+
+  await logSystemAction({
+    branchId: newCard.branch_id,
+    eventType: 'other',
+    severity: 'info',
+    targetTable: 'bank_cards',
+    targetId: newCard.id,
+    action: 'bank_card_registered',
+    title: `Registered ${newCard.card_type.toUpperCase()} Card **** ${newCard.card_number_last4} (${newCard.card_holder})`,
+    details: {
+      card_holder: newCard.card_holder,
+      card_number_last4: newCard.card_number_last4,
+      card_type: newCard.card_type,
+      bank_account_name: newCard.bank_account_name,
+    },
+  })
 
   return newCard
 }

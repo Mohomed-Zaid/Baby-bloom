@@ -50,7 +50,7 @@ export function Sidebar({ mobile = false, onNavigate }: SidebarProps) {
     if (!perm) return true
     if (!user) return true
     if (user.email === 'admin@babybloom.lk') return true
-    if (!user.permissions || user.permissions.length === 0) return true
+    if (!user.permissions) return true
     return user.permissions.includes(perm)
   }
 

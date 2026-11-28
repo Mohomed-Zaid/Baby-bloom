@@ -1,5 +1,5 @@
 import React, { useState, useMemo } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   BookOpenCheck,
@@ -14,9 +14,28 @@ import {
   AlertTriangle,
   X,
   ExternalLink,
+  Printer,
+  Eye,
+  Sliders,
+  DollarSign,
+  Building2,
+  Calendar,
+  Layers,
+  Sparkles,
+  ShieldCheck,
+  Search,
+  Wallet,
+  Coins,
+  Receipt,
+  Banknote,
+  FileText,
+  User,
+  Truck,
+  Plus,
 } from 'lucide-react'
 import { listLookup } from '../services/masterData'
 import { getErrorMessage } from '../lib/errors'
+import { useAuthStore } from '../stores/authStore'
 import {
   fetchJournalEntries,
   createJournalEntry,
@@ -24,9 +43,10 @@ import {
   fetchDebitCreditNotes,
   createDebitCreditNote,
 } from '../services/accountingService'
+import type { JournalEntry, DebitCreditNote } from '../types/admin'
 
 const formatCurrency = (val: number) => {
-  return new Intl.NumberFormat('en-US', {
+  return new Intl.NumberFormat('en-LK', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   }).format(val || 0)
@@ -39,31 +59,54 @@ interface DraftLine {
   credit: number
 }
 
+const REFERENCE_TYPES = [
+  { value: 'manual', label: 'Manual Adjustment Voucher' },
+  { value: 'accrual', label: 'Payroll & Operating Accrual' },
+  { value: 'amortization', label: 'Prepayment Amortization' },
+  { value: 'correction', label: 'Reclassification / Error Correction' },
+  { value: 'depreciation', label: 'Fixed Assets Depreciation' },
+  { value: 'tax', label: 'VAT / Tax Adjustment' },
+]
+
 export const JournalEntriesPage: React.FC = () => {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
-  const [activeTab, setActiveTab] = useState<'journals' | 'notes'>('journals')
-  const [showJournalModal, setShowJournalModal] = useState(false)
-  const [showNoteModal, setShowNoteModal] = useState(false)
 
-  // Journal form states
+  // ── Tabs & View States ─────────────────────────────────────────────────────
+  const [activeTab, setActiveTab] = useState<'journals' | 'create' | 'notes'>('journals')
+  const [statusFilter, setStatusFilter] = useState<'all' | 'draft' | 'posted'>('all')
+  const [refTypeFilter, setRefTypeFilter] = useState<string>('all')
+  const [search, setSearch] = useState('')
+
+  // ── Inspection & Print States ──────────────────────────────────────────────
+  const [inspectJournal, setInspectJournal] = useState<JournalEntry | null>(null)
+  const [journalToPrint, setJournalToPrint] = useState<JournalEntry | null>(null)
+
+  // ── Create Journal Form State ──────────────────────────────────────────────
   const [branchId, setBranchId] = useState('')
   const [entryDate, setEntryDate] = useState<string>(new Date().toISOString().slice(0, 10))
+  const [referenceType, setReferenceType] = useState('manual')
   const [journalDescription, setJournalDescription] = useState('')
   const [lines, setLines] = useState<DraftLine[]>([
     { account_id: '', description: '', debit: 0, credit: 0 },
     { account_id: '', description: '', debit: 0, credit: 0 },
   ])
-  const [errorNotice, setErrorNotice] = useState<string | null>(null)
+  const [notice, setNotice] = useState<{ type: 'success' | 'error'; message: string } | null>(null)
 
-  // Note form states
-  const [noteType, setNoteType] = useState<'debit_note' | 'credit_note'>('debit_note')
+  // ── Adjustment Note Modal State ────────────────────────────────────────────
+  const [showNoteModal, setShowNoteModal] = useState(false)
+  const [noteType, setNoteType] = useState<'debit_note' | 'credit_note'>('credit_note')
   const [entityType, setEntityType] = useState<'customer' | 'vendor'>('customer')
   const [entityId, setEntityId] = useState('')
   const [noteAmount, setNoteAmount] = useState<number>(0)
   const [noteReason, setNoteReason] = useState('')
 
-  // Lookups
+  const notify = (message: string, type: 'success' | 'error' = 'success') => {
+    setNotice({ type, message })
+    setTimeout(() => setNotice(null), 5000)
+  }
+
+  // ── Lookups ────────────────────────────────────────────────────────────────
   const { data: accounts = [] } = useQuery({
     queryKey: ['lookup', 'chart_of_accounts'],
     queryFn: async () => (await listLookup('chart_of_accounts', 'account_name')) || [],
@@ -84,18 +127,27 @@ export const JournalEntriesPage: React.FC = () => {
     queryFn: async () => (await listLookup('vendors', 'name')) || [],
   })
 
-  // Queries
-  const { data: journals = [], isLoading: loadingJournals, refetch: refetchJournals, isFetching: fetchingJournals } = useQuery({
+  // ── Journal & Note Queries ─────────────────────────────────────────────────
+  const {
+    data: journals = [],
+    isLoading: loadingJournals,
+    refetch: refetchJournals,
+    isFetching: fetchingJournals,
+  } = useQuery({
     queryKey: ['journal-entries'],
     queryFn: () => fetchJournalEntries(),
+    staleTime: 0,
+    refetchOnMount: 'always',
   })
 
   const { data: notes = [], refetch: refetchNotes } = useQuery({
     queryKey: ['debit-credit-notes'],
     queryFn: () => fetchDebitCreditNotes(),
+    staleTime: 0,
+    refetchOnMount: 'always',
   })
 
-  // KPIs
+  // ── KPIs ───────────────────────────────────────────────────────────────────
   const kpis = useMemo(() => {
     const totalJournals = journals.length
     const totalDebit = journals
@@ -104,48 +156,85 @@ export const JournalEntriesPage: React.FC = () => {
     const totalCredit = journals
       .filter((j) => j.status === 'posted')
       .reduce((sum, j) => sum + (j.total_credit || 0), 0)
-    const pendingDrafts = journals.filter((j) => j.status === 'draft').length
+    const pendingDrafts = journals.filter((j) => j.status === 'draft')
+    const pendingAmount = pendingDrafts.reduce((sum, j) => sum + (j.total_debit || 0), 0)
 
-    return { totalJournals, totalDebit, totalCredit, pendingDrafts }
-  }, [journals])
+    return {
+      totalJournals,
+      totalDebit,
+      totalCredit,
+      pendingDraftCount: pendingDrafts.length,
+      pendingDraftAmount: pendingAmount,
+      totalNotes: notes.length,
+    }
+  }, [journals, notes])
 
-  // Mutations
+  // ── Mutations ──────────────────────────────────────────────────────────────
+  const invalidateAccountingQueries = () => {
+    const keys = [
+      'journal-entries',
+      'general-ledger-report',
+      'gl-summary-by-account',
+      'gl-accounts-lookup',
+      'chart-of-accounts',
+      'coa-accounts',
+      'report-trial-balance',
+      'report-day-book',
+      'report-profit-loss',
+      'report-expense-summary',
+      'day-book-balance-report',
+      'audit-trail',
+    ]
+    keys.forEach((key) => queryClient.invalidateQueries({ queryKey: [key] }))
+  }
+
   const createJournalMutation = useMutation({
     mutationFn: createJournalEntry,
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['journal-entries'] })
-      queryClient.invalidateQueries({ queryKey: ['general-ledger-report'] })
-      setShowJournalModal(false)
+    onSuccess: (data) => {
+      notify(`Journal Voucher ${data.entry_number} created in draft status!`)
+      invalidateAccountingQueries()
       resetJournalForm()
+      setActiveTab('journals')
     },
     onError: (err: Error) => {
-      setErrorNotice(getErrorMessage(err, 'Failed to create journal entry'))
+      notify(getErrorMessage(err, 'Failed to create journal entry'), 'error')
     },
   })
 
   const postJournalMutation = useMutation({
     mutationFn: async (id: string) => {
-      const defaultUserId = '00000000-0000-0000-0000-000000000000'
-      await postJournalEntryService(id, defaultUserId)
+      const actorId = useAuthStore.getState().user?.id || '00000000-0000-0000-0000-000000000000'
+      await postJournalEntryService(id, actorId)
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['journal-entries'] })
-      queryClient.invalidateQueries({ queryKey: ['general-ledger-report'] })
+      notify('Journal Voucher posted to General Ledger!')
+      invalidateAccountingQueries()
+    },
+    onError: (err: Error) => {
+      notify(getErrorMessage(err, 'Failed to post journal entry'), 'error')
     },
   })
 
   const createNoteMutation = useMutation({
     mutationFn: createDebitCreditNote,
-    onSuccess: () => {
+    onSuccess: (data) => {
+      notify(`Adjustment Note ${data.note_number} issued successfully!`)
       queryClient.invalidateQueries({ queryKey: ['debit-credit-notes'] })
       queryClient.invalidateQueries({ queryKey: ['adjustment-notes-list'] })
+      invalidateAccountingQueries()
       setShowNoteModal(false)
       resetNoteForm()
     },
     onError: (err: Error) => {
-      setErrorNotice(getErrorMessage(err, 'Failed to create adjustment note'))
+      notify(getErrorMessage(err, 'Failed to create adjustment note'), 'error')
     },
   })
+
+  // ── Double-Entry Math & Balance Validation ─────────────────────────────────
+  const totalDebit = lines.reduce((sum, l) => sum + (Number(l.debit) || 0), 0)
+  const totalCredit = lines.reduce((sum, l) => sum + (Number(l.credit) || 0), 0)
+  const balanceDelta = Math.abs(totalDebit - totalCredit)
+  const isBalanced = balanceDelta < 0.001 && totalDebit > 0
 
   function handleAddLine() {
     setLines([...lines, { account_id: '', description: '', debit: 0, credit: 0 }])
@@ -166,9 +255,26 @@ export const JournalEntriesPage: React.FC = () => {
     setLines(updated)
   }
 
-  const totalDebit = lines.reduce((sum, l) => sum + (Number(l.debit) || 0), 0)
-  const totalCredit = lines.reduce((sum, l) => sum + (Number(l.credit) || 0), 0)
-  const isBalanced = Math.abs(totalDebit - totalCredit) < 0.001 && totalDebit > 0
+  // Quick Auto-Balance: adds a balancing debit or credit to the last line
+  function handleAutoBalance() {
+    if (lines.length === 0) return
+    const diff = totalDebit - totalCredit
+    const lastIdx = lines.length - 1
+    const lastLine = { ...lines[lastIdx]! }
+
+    if (diff > 0) {
+      // Debits exceed credits: need additional credit
+      lastLine.credit = Number((Number(lastLine.credit || 0) + diff).toFixed(2))
+      lastLine.debit = 0
+    } else if (diff < 0) {
+      // Credits exceed debits: need additional debit
+      lastLine.debit = Number((Number(lastLine.debit || 0) + Math.abs(diff)).toFixed(2))
+      lastLine.credit = 0
+    }
+    const updated = [...lines]
+    updated[lastIdx] = lastLine
+    setLines(updated)
+  }
 
   function resetJournalForm() {
     setJournalDescription('')
@@ -176,676 +282,1245 @@ export const JournalEntriesPage: React.FC = () => {
       { account_id: '', description: '', debit: 0, credit: 0 },
       { account_id: '', description: '', debit: 0, credit: 0 },
     ])
-    setErrorNotice(null)
   }
 
   function resetNoteForm() {
     setNoteAmount(0)
     setNoteReason('')
+    setEntityId('')
+  }
+
+  // ── Filtered Journals ──────────────────────────────────────────────────────
+  const filteredJournals = useMemo(() => {
+    return journals.filter((j) => {
+      if (statusFilter !== 'all' && j.status !== statusFilter) return false
+      if (refTypeFilter !== 'all' && j.reference_type !== refTypeFilter) return false
+      if (search.trim()) {
+        const q = search.toLowerCase()
+        return (
+          j.entry_number.toLowerCase().includes(q) ||
+          j.description.toLowerCase().includes(q) ||
+          (j.lines || []).some(
+            (l) =>
+              (l.account_code && l.account_code.toLowerCase().includes(q)) ||
+              (l.account_name && l.account_name.toLowerCase().includes(q)) ||
+              (l.description && l.description.toLowerCase().includes(q))
+          )
+        )
+      }
+      return true
+    })
+  }, [journals, statusFilter, refTypeFilter, search])
+
+  // ── Print Voucher Trigger ──────────────────────────────────────────────────
+  const handlePrintVoucher = (j: JournalEntry) => {
+    setJournalToPrint(j)
+    setTimeout(() => {
+      window.print()
+    }, 150)
   }
 
   return (
-    <div
-      className="min-h-screen text-[#e2f1ef] p-6 space-y-6"
-      style={{
-        background: 'radial-gradient(circle at 50% 20%, #0e3b37 0%, #082321 55%, #031413 100%)',
-      }}
-    >
-      {/* ── TOP HEADER ──────────────────────────────────────────────────────── */}
-      <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4 border-b border-[#164e48] pb-6">
-        <div className="flex items-center gap-3">
-          <div className="p-3 bg-[#0a2f2b] border border-[#164e48] rounded-xl text-[#38d4c5] shadow-inner">
-            <BookOpenCheck className="w-8 h-8" />
-          </div>
-          <div>
-            <div className="flex items-center gap-3">
-              <h1 className="text-2xl font-bold tracking-tight text-white">
-                Journal Entries & Adjustments
-              </h1>
-              <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[#113e3a] text-[#38d4c5] border border-[#164e48]">
-                Double-Entry Fiscal Engine
-              </span>
-            </div>
-            <p className="text-sm text-[#7aa5a0] mt-0.5">
-              Post balanced double-entry manual journal vouchers (JV) & audit adjustment records
-            </p>
-          </div>
+    <div className="space-y-6 pb-16 font-sans">
+      {/* ── SUB-NAVIGATION BAR ─────────────────────────────────────────────── */}
+      <div className="bg-[#031413]/85 backdrop-blur-md border border-[#164e48] rounded-2xl px-5 py-3 shadow-lg flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2 overflow-x-auto py-1 scrollbar-none">
+          <Link
+            to="/finance/journals"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all bg-[#0d332e] text-[#38d4c5] border border-[#1b5e56] shadow-sm"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5 text-[#38d4c5]" />
+            Journal Entries & Adjustments
+          </Link>
+
+          <Link
+            to="/finance/general-ledger"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#072421] transition-all"
+          >
+            <BookOpenCheck className="w-3.5 h-3.5 text-[#5ec99a]" />
+            General Ledger
+          </Link>
+
+          <Link
+            to="/finance/adjustment-notes"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#072421] transition-all"
+          >
+            <ArrowRightLeft className="w-3.5 h-3.5 text-[#38bdf8]" />
+            Adjustment Notes
+          </Link>
+
+          <Link
+            to="/finance/chart-of-accounts"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#072421] transition-all"
+          >
+            <Layers className="w-3.5 h-3.5 text-[#fbbf24]" />
+            Chart of Accounts
+          </Link>
+
+          <Link
+            to="/finance/cash-book"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#072421] transition-all"
+          >
+            <Wallet className="w-3.5 h-3.5 text-[#5ec99a]" />
+            Cash Book
+          </Link>
+
+          <Link
+            to="/finance/bank-book"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#072421] transition-all"
+          >
+            <Building2 className="w-3.5 h-3.5 text-[#38bdf8]" />
+            Bank Book
+          </Link>
+
+          <Link
+            to="/finance/petty-cash"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#072421] transition-all"
+          >
+            <Banknote className="w-3.5 h-3.5 text-[#a78bfa]" />
+            Petty Cash & Imprest
+          </Link>
         </div>
 
-        {/* Global Actions */}
-        <div className="flex flex-wrap items-center gap-2.5">
+        {/* Global Header Actions */}
+        <div className="flex items-center gap-2.5">
           <button
+            type="button"
             onClick={() => {
               refetchJournals()
               refetchNotes()
             }}
             disabled={fetchingJournals}
-            className="flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium rounded-lg bg-[#0c2e2a] hover:bg-[#12423c] border border-[#164e48] text-[#a0c4c0] transition-colors"
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-xl bg-[#061e1c] text-[#9abfad] border border-[#164e48] hover:bg-[#0c302a] hover:text-white transition-all cursor-pointer"
+            title="Refresh Journal Vouchers"
           >
-            <RefreshCw className={`w-4 h-4 ${fetchingJournals ? 'animate-spin text-[#38d4c5]' : ''}`} />
+            <RefreshCw className={`w-3.5 h-3.5 text-[#38d4c5] ${fetchingJournals ? 'animate-spin' : ''}`} />
             Refresh
           </button>
 
-          {/* Quick Jump to General Ledger */}
           <button
-            onClick={() => navigate('/finance/general-ledger')}
-            className="flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium rounded-lg bg-[#0c2e2a] hover:bg-[#12423c] border border-[#164e48] text-[#38d4c5] transition-colors"
+            type="button"
+            onClick={() => setShowNoteModal(true)}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold rounded-xl bg-[#061e1c] text-[#38d4c5] border border-[#164e48] hover:bg-[#0c302a] hover:text-white transition-all cursor-pointer"
           >
-            <ExternalLink className="w-4 h-4" />
-            General Ledger
+            <ArrowRightLeft className="w-3.5 h-3.5" />
+            Issue Adjustment Note
           </button>
 
-          {/* Quick Jump to Adjustment Notes */}
           <button
-            onClick={() => navigate('/finance/adjustment-notes')}
-            className="flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium rounded-lg bg-[#0c2e2a] hover:bg-[#12423c] border border-[#164e48] text-[#38d4c5] transition-colors"
+            type="button"
+            onClick={() => setActiveTab('create')}
+            className="flex items-center gap-2 px-4 py-2 text-xs font-bold rounded-xl shadow-md bg-gradient-to-r from-[#10b981] to-[#059669] text-white hover:brightness-110 active:scale-95 transition-all cursor-pointer"
           >
-            <ExternalLink className="w-4 h-4" />
-            Adjustment Notes
+            <PlusCircle className="w-4 h-4" />
+            New Journal Voucher
           </button>
-
-          {activeTab === 'journals' ? (
-            <button
-              onClick={() => setShowJournalModal(true)}
-              className="flex items-center gap-1.5 px-4 py-2 text-sm font-bold rounded-lg bg-[#00b4d8] hover:bg-[#0096c7] text-[#031413] transition-all shadow-md shadow-[#00b4d8]/20"
-            >
-              <PlusCircle className="w-4 h-4" />
-              New Journal Entry
-            </button>
-          ) : (
-            <button
-              onClick={() => setShowNoteModal(true)}
-              className="flex items-center gap-1.5 px-4 py-2 text-sm font-bold rounded-lg bg-[#00b4d8] hover:bg-[#0096c7] text-[#031413] transition-all shadow-md shadow-[#00b4d8]/20"
-            >
-              <PlusCircle className="w-4 h-4" />
-              Issue Adjustment Note
-            </button>
-          )}
         </div>
       </div>
 
-      {/* ── KPI METRICS CARDS ────────────────────────────────────────────────── */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      {/* ── NOTIFICATION BANNER ────────────────────────────────────────────── */}
+      {notice && (
+        <div
+          className={`p-4 rounded-2xl flex items-center gap-3 text-sm font-semibold border backdrop-blur-md shadow-lg animate-in fade-in duration-200 ${
+            notice.type === 'error'
+              ? 'bg-[#2a0b12]/90 text-[#fb7185] border-[#5c1d28]'
+              : 'bg-[#062c26]/90 text-[#34d399] border-[#164e48]'
+          }`}
+        >
+          {notice.type === 'error' ? (
+            <AlertTriangle className="w-5 h-5 flex-shrink-0 text-[#f43f5e]" />
+          ) : (
+            <CheckCircle2 className="w-5 h-5 flex-shrink-0 text-[#10b981]" />
+          )}
+          <span>{notice.message}</span>
+        </div>
+      )}
+
+      {/* ── 5 EXECUTIVE KPI METRIC CARDS ─────────────────────────────────── */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
         {/* 1. Total Journals */}
-        <div className="bg-[#061e1c]/80 border border-[#164e48] rounded-xl p-4 shadow-sm backdrop-blur-md">
+        <div className="bg-[#061e1c]/85 border border-[#164e48] rounded-2xl p-4 shadow-lg flex flex-col justify-between relative overflow-hidden backdrop-blur-md">
           <div className="flex items-center justify-between">
-            <span className="text-xs uppercase tracking-wider font-semibold text-[#7aa5a0]">Journal Vouchers</span>
-            <div className="p-2 rounded-lg bg-[#0a2f2b] text-[#38d4c5]">
+            <span className="text-[10px] font-bold text-[#8fa89e] uppercase tracking-wider">
+              Journal Vouchers (JV)
+            </span>
+            <div className="p-2 rounded-xl bg-[#021110] border border-[#164e48] text-[#38d4c5]">
               <FileSpreadsheet className="w-4 h-4" />
             </div>
           </div>
-          <div className="mt-3">
-            <span className="text-2xl font-mono font-bold text-white tracking-tight">
+          <div className="mt-2">
+            <div className="text-2xl font-black text-white tracking-tight">
               {kpis.totalJournals}
-            </span>
+            </div>
+            <div className="text-[11px] text-[#8fa89e] mt-1">
+              Total manual double-entry vouchers
+            </div>
           </div>
-          <div className="text-xs text-[#7aa5a0] mt-1">
-            Total manual journal vouchers
-          </div>
+          <div className="absolute -bottom-8 -right-8 w-24 h-24 bg-[#38d4c5]/5 rounded-full blur-xl pointer-events-none" />
         </div>
 
-        {/* 2. Total Debit Turnover */}
-        <div className="bg-[#061e1c]/80 border border-[#164e48] rounded-xl p-4 shadow-sm backdrop-blur-md">
+        {/* 2. Total Posted Debits */}
+        <div className="bg-[#061e1c]/85 border border-[#164e48] rounded-2xl p-4 shadow-lg flex flex-col justify-between relative overflow-hidden backdrop-blur-md">
           <div className="flex items-center justify-between">
-            <span className="text-xs uppercase tracking-wider font-semibold text-[#7aa5a0]">Total Posted Debits</span>
-            <div className="p-2 rounded-lg bg-emerald-950/80 text-emerald-400 border border-emerald-800/40">
+            <span className="text-[10px] font-bold text-[#8fa89e] uppercase tracking-wider">
+              Total Posted Debits
+            </span>
+            <div className="p-2 rounded-xl bg-[#021110] border border-[#164e48] text-[#34d399]">
               <ArrowDownLeft className="w-4 h-4" />
             </div>
           </div>
-          <div className="mt-3">
-            <span className="text-2xl font-mono font-bold text-emerald-400 tracking-tight">
-              LKR {formatCurrency(kpis.totalDebit)}
-            </span>
+          <div className="mt-2">
+            <div className="text-2xl font-black text-[#34d399] tracking-tight">
+              Rs. {formatCurrency(kpis.totalDebit)}
+            </div>
+            <div className="text-[11px] text-[#8fa89e] mt-1">
+              Total posted journal debits
+            </div>
           </div>
-          <div className="text-xs text-[#7aa5a0] mt-1">
-            Posted debit transactions
-          </div>
+          <div className="absolute -bottom-8 -right-8 w-24 h-24 bg-[#34d399]/5 rounded-full blur-xl pointer-events-none" />
         </div>
 
-        {/* 3. Total Credit Turnover */}
-        <div className="bg-[#061e1c]/80 border border-[#164e48] rounded-xl p-4 shadow-sm backdrop-blur-md">
+        {/* 3. Total Posted Credits */}
+        <div className="bg-[#061e1c]/85 border border-[#164e48] rounded-2xl p-4 shadow-lg flex flex-col justify-between relative overflow-hidden backdrop-blur-md">
           <div className="flex items-center justify-between">
-            <span className="text-xs uppercase tracking-wider font-semibold text-[#7aa5a0]">Total Posted Credits</span>
-            <div className="p-2 rounded-lg bg-rose-950/80 text-rose-400 border border-rose-800/40">
+            <span className="text-[10px] font-bold text-[#8fa89e] uppercase tracking-wider">
+              Total Posted Credits
+            </span>
+            <div className="p-2 rounded-xl bg-[#021110] border border-[#164e48] text-[#fb7185]">
               <ArrowUpRight className="w-4 h-4" />
             </div>
           </div>
-          <div className="mt-3">
-            <span className="text-2xl font-mono font-bold text-rose-400 tracking-tight">
-              LKR {formatCurrency(kpis.totalCredit)}
-            </span>
+          <div className="mt-2">
+            <div className="text-2xl font-black text-[#fb7185] tracking-tight">
+              Rs. {formatCurrency(kpis.totalCredit)}
+            </div>
+            <div className="text-[11px] text-[#8fa89e] mt-1">
+              Total posted journal credits
+            </div>
           </div>
-          <div className="text-xs text-[#7aa5a0] mt-1">
-            Posted credit transactions
-          </div>
+          <div className="absolute -bottom-8 -right-8 w-24 h-24 bg-[#fb7185]/5 rounded-full blur-xl pointer-events-none" />
         </div>
 
-        {/* 4. Pending Drafts */}
-        <div className="bg-[#061e1c]/80 border border-[#164e48] rounded-xl p-4 shadow-sm backdrop-blur-md">
+        {/* 4. Drafts Awaiting Posting */}
+        <div className="bg-[#061e1c]/85 border border-[#164e48] rounded-2xl p-4 shadow-lg flex flex-col justify-between relative overflow-hidden backdrop-blur-md">
           <div className="flex items-center justify-between">
-            <span className="text-xs uppercase tracking-wider font-semibold text-[#7aa5a0]">Draft Journals</span>
-            <div className="p-2 rounded-lg bg-amber-950/80 text-amber-400 border border-amber-800/40">
+            <span className="text-[10px] font-bold text-[#8fa89e] uppercase tracking-wider">
+              Pending Drafts
+            </span>
+            <div className="p-2 rounded-xl bg-[#021110] border border-[#164e48] text-[#fbbf24]">
               <AlertTriangle className="w-4 h-4" />
             </div>
           </div>
-          <div className="mt-3">
-            <span className="text-2xl font-mono font-bold text-amber-400 tracking-tight">
-              {kpis.pendingDrafts}
+          <div className="mt-2">
+            <div className="text-2xl font-black text-[#fbbf24] tracking-tight">
+              {kpis.pendingDraftCount}
+            </div>
+            <div className="text-[11px] text-[#8fa89e] mt-1">
+              Rs. {formatCurrency(kpis.pendingDraftAmount)} awaiting GL posting
+            </div>
+          </div>
+          <div className="absolute -bottom-8 -right-8 w-24 h-24 bg-[#fbbf24]/5 rounded-full blur-xl pointer-events-none" />
+        </div>
+
+        {/* 5. Active Adjustment Notes */}
+        <div className="bg-[#061e1c]/85 border border-[#164e48] rounded-2xl p-4 shadow-lg flex flex-col justify-between relative overflow-hidden backdrop-blur-md">
+          <div className="flex items-center justify-between">
+            <span className="text-[10px] font-bold text-[#8fa89e] uppercase tracking-wider">
+              Adjustment Notes
             </span>
+            <div className="p-2 rounded-xl bg-[#021110] border border-[#164e48] text-[#38bdf8]">
+              <ArrowRightLeft className="w-4 h-4" />
+            </div>
           </div>
-          <div className="text-xs text-[#7aa5a0] mt-1">
-            Unposted vouchers in draft status
+          <div className="mt-2">
+            <div className="text-2xl font-black text-[#38bdf8] tracking-tight">
+              {kpis.totalNotes}
+            </div>
+            <div className="text-[11px] text-[#8fa89e] mt-1">
+              Customer & vendor debit/credit notes
+            </div>
           </div>
+          <div className="absolute -bottom-8 -right-8 w-24 h-24 bg-[#38bdf8]/5 rounded-full blur-xl pointer-events-none" />
         </div>
       </div>
 
-      {/* ── TABS ────────────────────────────────────────────────────────────── */}
-      <div className="flex items-center gap-4 border-b border-[#164e48]">
+      {/* ── 3 OPERATIONAL TABS ────────────────────────────────────────────── */}
+      <div className="flex items-center gap-2 border-b border-[#164e48] pb-3">
         <button
+          type="button"
           onClick={() => setActiveTab('journals')}
-          className={`pb-3 text-sm font-semibold flex items-center gap-2 border-b-2 transition-colors ${
+          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${
             activeTab === 'journals'
-              ? 'border-[#38d4c5] text-[#38d4c5]'
-              : 'border-transparent text-[#7aa5a0] hover:text-white'
+              ? 'bg-[#0d332e] text-[#38d4c5] border border-[#1b5e56] shadow-sm'
+              : 'text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#061e1c]'
           }`}
         >
           <FileSpreadsheet className="w-4 h-4" />
-          Journal Entries ({journals.length})
+          Journal Vouchers Registry ({filteredJournals.length})
         </button>
+
         <button
+          type="button"
+          onClick={() => setActiveTab('create')}
+          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+            activeTab === 'create'
+              ? 'bg-[#0d332e] text-[#38d4c5] border border-[#1b5e56] shadow-sm'
+              : 'text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#061e1c]'
+          }`}
+        >
+          <PlusCircle className="w-4 h-4" />
+          New Double-Entry Journal Voucher
+        </button>
+
+        <button
+          type="button"
           onClick={() => setActiveTab('notes')}
-          className={`pb-3 text-sm font-semibold flex items-center gap-2 border-b-2 transition-colors ${
+          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${
             activeTab === 'notes'
-              ? 'border-[#38d4c5] text-[#38d4c5]'
-              : 'border-transparent text-[#7aa5a0] hover:text-white'
+              ? 'bg-[#0d332e] text-[#38d4c5] border border-[#1b5e56] shadow-sm'
+              : 'text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#061e1c]'
           }`}
         >
           <ArrowRightLeft className="w-4 h-4" />
-          Debit / Credit Notes ({notes.length})
+          Debit & Credit Adjustment Notes ({notes.length})
         </button>
       </div>
 
-      {/* ── TAB 1: JOURNALS LIST ─────────────────────────────────────────────── */}
+      {/* ── TAB 1: JOURNAL VOUCHERS REGISTRY ──────────────────────────────── */}
       {activeTab === 'journals' && (
         <div className="space-y-4">
-          {loadingJournals ? (
-            <div className="bg-[#061e1c]/90 border border-[#164e48] rounded-xl p-12 text-center text-[#7aa5a0]">
-              <RefreshCw className="w-6 h-6 animate-spin mx-auto text-[#38d4c5] mb-2" />
-              Loading journal entries...
-            </div>
-          ) : journals.length === 0 ? (
-            <div className="bg-[#061e1c]/90 border border-[#164e48] rounded-xl p-12 text-center text-[#7aa5a0]">
-              <BookOpenCheck className="w-10 h-10 mx-auto text-[#164e48] mb-3" />
-              <p className="text-base font-semibold text-white">No manual journal entries posted yet.</p>
-              <p className="text-xs text-[#7aa5a0] mt-1">
-                Click "+ New Journal Entry" above to post a balanced double-entry voucher.
-              </p>
-            </div>
-          ) : (
-            journals.map((j) => (
-              <div
-                key={j.id}
-                className="bg-[#061e1c]/90 border border-[#164e48] rounded-xl p-5 space-y-4 shadow-md hover:border-[#1a5b54] transition-all"
+          {/* Filter Bar */}
+          <div className="bg-[#061e1c]/85 border border-[#164e48] rounded-2xl p-4 shadow-lg backdrop-blur-md flex flex-wrap items-center justify-between gap-4">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[11px] font-bold text-[#8fa89e] uppercase tracking-wider mr-1">
+                Status:
+              </span>
+              {(['all', 'draft', 'posted'] as const).map((st) => (
+                <button
+                  key={st}
+                  type="button"
+                  onClick={() => setStatusFilter(st)}
+                  className={`px-3 py-1.5 text-xs font-bold rounded-xl transition-all cursor-pointer ${
+                    statusFilter === st
+                      ? 'bg-[#10b981] text-white shadow-md'
+                      : 'bg-[#021110] text-[#8fa89e] border border-[#164e48] hover:bg-[#092925] hover:text-white'
+                  }`}
+                >
+                  {st.toUpperCase()}
+                </button>
+              ))}
+
+              <div className="h-5 w-[1px] bg-[#164e48] mx-2 hidden sm:block" />
+
+              <span className="text-[11px] font-bold text-[#8fa89e] uppercase tracking-wider mr-1">
+                Type:
+              </span>
+              <select
+                value={refTypeFilter}
+                onChange={(e) => setRefTypeFilter(e.target.value)}
+                className="px-3 py-1.5 text-xs font-semibold rounded-xl bg-[#021110] text-white border border-[#164e48] focus:border-[#38d4c5] outline-none"
               >
-                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#164e48]/70 pb-3">
-                  <div className="flex items-center gap-3">
-                    <span className="font-mono font-bold text-base text-[#00b4d8]">
-                      {j.entry_number}
-                    </span>
-                    <span className="text-xs text-[#7aa5a0] font-mono">
-                      {j.entry_date}
-                    </span>
-                    <span className="text-xs px-2.5 py-0.5 bg-[#113e3a] text-[#38d4c5] border border-[#164e48] rounded-full font-semibold capitalize">
-                      {j.reference_type || 'Manual'}
-                    </span>
-                  </div>
+                <option value="all">All Reference Types</option>
+                {REFERENCE_TYPES.map((t) => (
+                  <option key={t.value} value={t.value}>{t.label}</option>
+                ))}
+              </select>
+            </div>
 
-                  <div className="flex items-center gap-3">
-                    {j.status === 'draft' ? (
-                      <>
-                        <span className="px-2.5 py-0.5 bg-amber-950 text-amber-300 border border-amber-800/60 text-xs font-bold rounded-full">
-                          Draft
-                        </span>
-                        <button
-                          onClick={() => postJournalMutation.mutate(j.id)}
-                          disabled={postJournalMutation.isPending}
-                          className="px-3 py-1 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold rounded-lg flex items-center gap-1 shadow-sm transition-colors"
-                        >
-                          <CheckCircle2 className="w-3.5 h-3.5" /> Post Entry
-                        </button>
-                      </>
-                    ) : (
-                      <span className="px-2.5 py-0.5 bg-emerald-950 text-emerald-300 border border-emerald-800/60 text-xs font-bold rounded-full flex items-center gap-1">
-                        <CheckCircle2 className="w-3.5 h-3.5" /> Posted
+            <div className="flex items-center gap-3 w-full sm:w-auto">
+              <div className="relative flex-1 sm:w-72">
+                <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-[#5ec99a]" />
+                <input
+                  type="text"
+                  placeholder="Search JV #, description, or accounts..."
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  className="w-full pl-9 pr-3.5 py-1.5 text-xs rounded-xl bg-[#021110] text-white placeholder-[#507267] border border-[#164e48] focus:border-[#38d4c5] outline-none transition-all"
+                />
+              </div>
+
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold rounded-xl bg-[#021110] text-[#38d4c5] border border-[#164e48] hover:bg-[#0c302a] transition-all cursor-pointer"
+                title="Print Journal Register"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                Print Register
+              </button>
+            </div>
+          </div>
+
+          {/* Vouchers List / Cards */}
+          {loadingJournals ? (
+            <div className="p-16 text-center text-[#8fa89e] bg-[#061e1c]/85 border border-[#164e48] rounded-2xl">
+              <RefreshCw className="w-6 h-6 animate-spin mx-auto text-[#38d4c5] mb-2" />
+              Loading journal vouchers...
+            </div>
+          ) : filteredJournals.length > 0 ? (
+            <div className="space-y-3">
+              {filteredJournals.map((j) => (
+                <div
+                  key={j.id}
+                  className="bg-[#061e1c]/85 border border-[#164e48] rounded-2xl p-5 shadow-lg backdrop-blur-md hover:border-[#1b5e56] transition-all cursor-pointer group"
+                  onClick={() => setInspectJournal(j)}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#164e48]/70 pb-3">
+                    <div className="flex items-center gap-3">
+                      <span className="font-mono font-black text-sm text-[#38d4c5]">
+                        {j.entry_number}
                       </span>
-                    )}
+                      <span className="text-xs text-[#8fa89e] font-mono">
+                        {j.entry_date}
+                      </span>
+                      <span className="text-[10px] px-2.5 py-0.5 bg-[#021110] text-[#9abfad] border border-[#164e48] rounded-full font-bold uppercase tracking-wider">
+                        {j.reference_type || 'Manual'}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-2.5" onClick={(e) => e.stopPropagation()}>
+                      {j.status === 'draft' ? (
+                        <>
+                          <span className="px-2.5 py-0.5 bg-[#3b2308] text-[#fbbf24] border border-[#92400e] text-[10px] font-bold rounded-full uppercase tracking-wider">
+                            Draft (Unposted)
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => postJournalMutation.mutate(j.id)}
+                            disabled={postJournalMutation.isPending}
+                            className="px-3 py-1 bg-gradient-to-r from-[#10b981] to-[#059669] text-white text-xs font-bold rounded-xl shadow-sm hover:brightness-110 transition-all cursor-pointer flex items-center gap-1"
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" /> Post to GL
+                          </button>
+                        </>
+                      ) : (
+                        <span className="px-2.5 py-0.5 bg-[#062c26] text-[#34d399] border border-[#164e48] text-[10px] font-bold rounded-full uppercase tracking-wider flex items-center gap-1">
+                          <CheckCircle2 className="w-3 h-3" /> Posted to GL
+                        </span>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => handlePrintVoucher(j)}
+                        className="p-1.5 rounded-lg bg-[#021110] text-[#9abfad] hover:text-[#38d4c5] border border-[#164e48] transition-colors cursor-pointer"
+                        title="Print Official Journal Voucher"
+                      >
+                        <Printer className="w-3.5 h-3.5" />
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setInspectJournal(j)}
+                        className="p-1.5 rounded-lg bg-[#021110] text-[#8fa89e] hover:text-white border border-[#164e48] transition-colors cursor-pointer"
+                        title="Inspect Double-Entry Details"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
-                </div>
 
-                <p className="text-sm font-medium text-white">{j.description}</p>
+                  <p className="text-xs font-semibold text-white mt-3 mb-2">{j.description}</p>
 
-                {/* Lines Table */}
-                <div className="bg-[#041615] rounded-lg border border-[#164e48]/80 overflow-x-auto">
-                  <table className="w-full text-xs text-left">
-                    <thead className="bg-[#0a2f2b] text-[#7aa5a0] uppercase border-b border-[#164e48]">
-                      <tr>
-                        <th className="py-2 px-3">Account Code & Name</th>
-                        <th className="py-2 px-3">Line Particulars</th>
-                        <th className="py-2 px-3 text-right">Debit (LKR)</th>
-                        <th className="py-2 px-3 text-right">Credit (LKR)</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-[#164e48]/50">
-                      {j.lines?.map((line, idx) => (
-                        <tr key={idx} className="hover:bg-[#0c2e2a]/40">
-                          <td className="py-2 px-3 font-medium text-white">
-                            <span className="font-mono text-[#38d4c5] mr-1.5 font-bold">
-                              {line.account_code || 'ACC'}
-                            </span>
-                            - {line.account_name || 'Account'}
+                  {/* Lines Table Preview */}
+                  <div className="bg-[#021110] rounded-xl border border-[#164e48] overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-[#041a18] text-[#8fa89e] text-[10px] font-bold uppercase tracking-wider border-b border-[#164e48]">
+                        <tr>
+                          <th className="py-2 px-3">Account Code & Title</th>
+                          <th className="py-2 px-3">Particulars / Memo</th>
+                          <th className="py-2 px-3 text-right">Debit (LKR)</th>
+                          <th className="py-2 px-3 text-right">Credit (LKR)</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#164e48]/50">
+                        {j.lines?.map((line, idx) => (
+                          <tr key={idx} className="hover:bg-[#062421]/50">
+                            <td className="py-2 px-3 font-medium text-white">
+                              <span className="font-mono text-[#38d4c5] mr-1.5 font-bold">
+                                {line.account_code || 'ACC'}
+                              </span>
+                              - {line.account_name || 'Account'}
+                            </td>
+                            <td className="py-2 px-3 text-[#9abfad]">{line.description || '—'}</td>
+                            <td className="py-2 px-3 text-right font-mono font-bold text-[#34d399]">
+                              {line.debit > 0 ? formatCurrency(line.debit) : '—'}
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono font-bold text-[#fb7185]">
+                              {line.credit > 0 ? formatCurrency(line.credit) : '—'}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                      <tfoot className="border-t border-[#164e48] bg-[#021110] font-bold text-white text-xs">
+                        <tr>
+                          <td colSpan={2} className="py-2 px-3 text-right text-[#8fa89e]">
+                            Balanced Totals:
                           </td>
-                          <td className="py-2 px-3 text-[#a0c4c0]">{line.description || '-'}</td>
-                          <td className="py-2 px-3 text-right font-mono font-semibold text-emerald-400">
-                            {line.debit > 0 ? `LKR ${formatCurrency(line.debit)}` : '-'}
+                          <td className="py-2 px-3 text-right font-mono text-[#34d399] font-black">
+                            Rs. {formatCurrency(j.total_debit)}
                           </td>
-                          <td className="py-2 px-3 text-right font-mono font-semibold text-rose-400">
-                            {line.credit > 0 ? `LKR ${formatCurrency(line.credit)}` : '-'}
+                          <td className="py-2 px-3 text-right font-mono text-[#fb7185] font-black">
+                            Rs. {formatCurrency(j.total_credit)}
                           </td>
                         </tr>
-                      ))}
-                    </tbody>
-                    <tfoot className="border-t border-[#164e48] bg-[#0a2f2b]/60 font-bold text-white">
-                      <tr>
-                        <td colSpan={2} className="py-2 px-3 text-right text-[#7aa5a0]">
-                          Balanced Totals:
-                        </td>
-                        <td className="py-2 px-3 text-right font-mono text-emerald-400">
-                          LKR {formatCurrency(j.total_debit)}
-                        </td>
-                        <td className="py-2 px-3 text-right font-mono text-rose-400">
-                          LKR {formatCurrency(j.total_credit)}
-                        </td>
-                      </tr>
-                    </tfoot>
-                  </table>
+                      </tfoot>
+                    </table>
+                  </div>
                 </div>
-              </div>
-            ))
+              ))}
+            </div>
+          ) : (
+            <div className="bg-[#061e1c]/85 border border-[#164e48] rounded-2xl p-16 text-center text-[#8fa89e]">
+              <FileSpreadsheet className="w-12 h-12 text-[#1b5e56] mx-auto mb-3" />
+              <h3 className="text-base font-bold text-white">No journal vouchers found</h3>
+              <p className="text-xs text-[#8fa89e] mt-1 max-w-sm mx-auto">
+                Click "+ New Double-Entry Journal Voucher" to post adjusting, payroll, accrual, or depreciation journal vouchers.
+              </p>
+            </div>
           )}
         </div>
       )}
 
-      {/* ── TAB 2: NOTES SUMMARY ─────────────────────────────────────────────── */}
-      {activeTab === 'notes' && (
-        <div className="bg-[#061e1c]/90 border border-[#164e48] rounded-xl overflow-hidden shadow-lg">
-          <div className="p-4 border-b border-[#164e48] flex items-center justify-between">
-            <span className="text-xs text-[#7aa5a0]">
-              Showing Debit & Credit Notes records. For full workspace, visit{' '}
+      {/* ── TAB 2: NEW DOUBLE-ENTRY JOURNAL VOUCHER BUILDER ──────────────── */}
+      {activeTab === 'create' && (
+        <div className="space-y-6">
+          <div className="bg-[#061e1c]/85 border border-[#164e48] rounded-2xl p-6 shadow-xl backdrop-blur-md">
+            <div className="flex items-center justify-between border-b border-[#164e48] pb-4 mb-6">
+              <div>
+                <span className="text-[10px] font-bold text-[#38d4c5] uppercase tracking-wider flex items-center gap-1.5">
+                  <Sparkles className="w-3.5 h-3.5" />
+                  Double-Entry Journal Engine
+                </span>
+                <h3 className="text-lg font-black text-white mt-0.5">
+                  New Manual Journal Voucher (JV)
+                </h3>
+              </div>
               <button
-                onClick={() => navigate('/finance/adjustment-notes')}
-                className="text-[#38d4c5] underline font-semibold hover:text-white"
+                type="button"
+                onClick={() => setActiveTab('journals')}
+                className="px-3 py-1.5 rounded-xl bg-[#021110] text-[#9abfad] hover:text-white border border-[#164e48] text-xs font-semibold transition-colors cursor-pointer"
               >
-                Adjustment Notes Workspace
-              </button>
-            </span>
-          </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-sm">
-              <thead className="bg-[#0a2f2b] text-xs text-[#7aa5a0] uppercase font-semibold border-b border-[#164e48]">
-                <tr>
-                  <th className="px-4 py-3">Note No</th>
-                  <th className="px-4 py-3">Type</th>
-                  <th className="px-4 py-3">Entity Type</th>
-                  <th className="px-4 py-3">Date</th>
-                  <th className="px-4 py-3">Reason</th>
-                  <th className="px-4 py-3 text-right">Amount (LKR)</th>
-                  <th className="px-4 py-3 text-center">Status</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#164e48]/50">
-                {notes.length === 0 ? (
-                  <tr>
-                    <td colSpan={7} className="p-8 text-center text-[#7aa5a0]">
-                      No adjustment notes issued yet.
-                    </td>
-                  </tr>
-                ) : (
-                  notes.map((n) => (
-                    <tr key={n.id} className="hover:bg-[#0c2e2a]/60">
-                      <td className="px-4 py-3 font-mono font-bold text-[#00b4d8]">{n.note_number}</td>
-                      <td className="px-4 py-3">
-                        {n.note_type === 'debit_note' ? (
-                          <span className="px-2 py-0.5 bg-cyan-950 text-cyan-300 text-xs font-semibold rounded border border-cyan-800">
-                            Debit Note
-                          </span>
-                        ) : (
-                          <span className="px-2 py-0.5 bg-rose-950 text-rose-300 text-xs font-semibold rounded border border-rose-800">
-                            Credit Note
-                          </span>
-                        )}
-                      </td>
-                      <td className="px-4 py-3 capitalize text-white font-medium">{n.entity_type}</td>
-                      <td className="px-4 py-3 font-mono text-xs text-[#a0c4c0]">{n.note_date}</td>
-                      <td className="px-4 py-3 text-white max-w-xs truncate">{n.reason}</td>
-                      <td className="px-4 py-3 text-right font-mono font-bold text-white">
-                        LKR {formatCurrency(n.amount)}
-                      </td>
-                      <td className="px-4 py-3 text-center capitalize">
-                        <span className="px-2 py-0.5 rounded-full text-xs font-semibold bg-[#113e3a] text-[#38d4c5] border border-[#164e48]">
-                          {n.status}
-                        </span>
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
-
-      {/* ── CREATE JOURNAL MODAL ────────────────────────────────────────────── */}
-      {showJournalModal && (
-        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center z-50 p-4">
-          <div className="bg-[#082321] border border-[#164e48] rounded-xl max-w-3xl w-full p-6 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto text-left">
-            <div className="flex items-center justify-between border-b border-[#164e48] pb-3">
-              <h3 className="text-lg font-bold text-white flex items-center gap-2">
-                <BookOpenCheck className="w-5 h-5 text-[#38d4c5]" />
-                New Double-Entry Manual Journal Voucher
-              </h3>
-              <button
-                onClick={() => setShowJournalModal(false)}
-                className="text-[#7aa5a0] hover:text-white p-1 rounded-lg hover:bg-[#113e3a]"
-              >
-                <X className="w-5 h-5" />
+                Cancel & Return
               </button>
             </div>
 
-            {errorNotice && (
-              <div className="p-3 bg-rose-950/80 border border-rose-800 text-rose-200 text-xs font-medium rounded-lg flex items-center gap-2">
-                <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
-                <span>{errorNotice}</span>
-              </div>
-            )}
-
-            <div className="grid grid-cols-2 gap-3">
+            {/* Header Form Inputs */}
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-4 mb-6 text-xs">
               <div>
-                <label className="block text-xs font-medium text-[#7aa5a0] mb-1">Target Branch:</label>
+                <label className="block text-[10px] font-bold text-[#8fa89e] uppercase tracking-wider mb-1.5">
+                  Voucher Date *
+                </label>
+                <input
+                  type="date"
+                  value={entryDate}
+                  onChange={(e) => setEntryDate(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#021110] text-white border border-[#164e48] focus:border-[#38d4c5] outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-bold text-[#8fa89e] uppercase tracking-wider mb-1.5">
+                  Operating Branch *
+                </label>
                 <select
                   value={branchId}
                   onChange={(e) => setBranchId(e.target.value)}
-                  className="w-full px-3 py-2 bg-[#0c2e2a] border border-[#164e48] text-white rounded-lg text-xs focus:outline-none focus:ring-1 focus:ring-[#38d4c5]"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#021110] text-white border border-[#164e48] focus:border-[#38d4c5] outline-none"
                 >
-                  <option value="">Select Branch</option>
+                  <option value="">Main Flagship Store - Colombo 03</option>
                   {branches.map((b) => (
-                    <option key={b.value} value={b.value}>
-                      {b.label}
-                    </option>
+                    <option key={b.value} value={b.value}>{b.label}</option>
                   ))}
                 </select>
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-[#7aa5a0] mb-1">Entry Date:</label>
-                <input
-                  type="date"
-                  value={entryDate}
-                  onChange={(e) => setEntryDate(e.target.value)}
-                  className="w-full px-3 py-2 bg-[#0c2e2a] border border-[#164e48] text-white rounded-lg text-xs focus:outline-none focus:ring-1 focus:ring-[#38d4c5]"
-                />
+                <label className="block text-[10px] font-bold text-[#8fa89e] uppercase tracking-wider mb-1.5">
+                  Reference / Adjustment Type *
+                </label>
+                <select
+                  value={referenceType}
+                  onChange={(e) => setReferenceType(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#021110] text-white border border-[#164e48] focus:border-[#38d4c5] outline-none"
+                >
+                  {REFERENCE_TYPES.map((t) => (
+                    <option key={t.value} value={t.value}>{t.label}</option>
+                  ))}
+                </select>
               </div>
 
-              <div className="col-span-2">
-                <label className="block text-xs font-medium text-[#7aa5a0] mb-1">
-                  Journal Description / Particulars:
+              <div>
+                <label className="block text-[10px] font-bold text-[#8fa89e] uppercase tracking-wider mb-1.5">
+                  Primary Memo / Justification *
                 </label>
                 <input
                   type="text"
+                  placeholder="e.g. Month-End Showroom Depreciation Allocation"
                   value={journalDescription}
                   onChange={(e) => setJournalDescription(e.target.value)}
-                  placeholder="e.g. Month-end depreciation adjustment, asset reclassification..."
-                  className="w-full px-3 py-2 bg-[#0c2e2a] border border-[#164e48] text-white rounded-lg text-xs focus:outline-none focus:ring-1 focus:ring-[#38d4c5]"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#021110] text-white border border-[#164e48] focus:border-[#38d4c5] outline-none"
                 />
               </div>
             </div>
 
-            {/* Lines Editor */}
-            <div className="space-y-2 pt-2 border-t border-[#164e48]">
+            {/* Double-Entry Multi-Line Builder */}
+            <div className="space-y-3 mb-6">
               <div className="flex items-center justify-between">
-                <h4 className="text-xs font-bold text-[#7aa5a0] uppercase tracking-wider">
-                  Journal Lines (Debits & Credits)
-                </h4>
-                <button
-                  onClick={handleAddLine}
-                  className="text-xs text-[#38d4c5] hover:text-white font-bold flex items-center gap-1"
-                >
-                  <PlusCircle className="w-3.5 h-3.5" /> Add Line
-                </button>
-              </div>
-
-              <div className="space-y-2">
-                {lines.map((line, idx) => (
-                  <div
-                    key={idx}
-                    className="flex items-center gap-2 bg-[#051817] p-2.5 rounded-lg border border-[#164e48]"
-                  >
-                    <select
-                      value={line.account_id}
-                      onChange={(e) => updateLine(idx, 'account_id', e.target.value)}
-                      className="flex-1 px-2.5 py-1.5 bg-[#0c2e2a] border border-[#164e48] text-white rounded text-xs focus:outline-none"
-                    >
-                      <option value="">-- Account --</option>
-                      {accounts.map((a) => (
-                        <option key={a.value} value={a.value}>
-                          {a.label}
-                        </option>
-                      ))}
-                    </select>
-
-                    <input
-                      type="text"
-                      value={line.description}
-                      onChange={(e) => updateLine(idx, 'description', e.target.value)}
-                      placeholder="Line remark..."
-                      className="w-40 px-2.5 py-1.5 bg-[#0c2e2a] border border-[#164e48] text-white rounded text-xs focus:outline-none"
-                    />
-
-                    <input
-                      type="number"
-                      step="0.01"
-                      value={line.debit || ''}
-                      onChange={(e) => updateLine(idx, 'debit', parseFloat(e.target.value) || 0)}
-                      placeholder="Debit"
-                      className="w-28 px-2.5 py-1.5 bg-[#0c2e2a] border border-[#164e48] text-emerald-400 font-mono text-right rounded text-xs focus:outline-none font-semibold"
-                    />
-
-                    <input
-                      type="number"
-                      step="0.01"
-                      value={line.credit || ''}
-                      onChange={(e) => updateLine(idx, 'credit', parseFloat(e.target.value) || 0)}
-                      placeholder="Credit"
-                      className="w-28 px-2.5 py-1.5 bg-[#0c2e2a] border border-[#164e48] text-rose-400 font-mono text-right rounded text-xs focus:outline-none font-semibold"
-                    />
-
-                    <button
-                      onClick={() => handleRemoveLine(idx)}
-                      disabled={lines.length <= 2}
-                      className="p-1 text-[#7aa5a0] hover:text-rose-400 disabled:opacity-30"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  </div>
-                ))}
-              </div>
-
-              {/* Totals Balance Indicator */}
-              <div
-                className={`p-3 rounded-lg border flex items-center justify-between text-xs font-bold ${
-                  isBalanced
-                    ? 'bg-emerald-950/80 border-emerald-800 text-emerald-300'
-                    : 'bg-rose-950/80 border-rose-800 text-rose-300'
-                }`}
-              >
-                <span>
-                  {isBalanced
-                    ? '✓ Entry Balanced!'
-                    : `Unbalanced! Difference: LKR ${Math.abs(totalDebit - totalCredit).toFixed(2)}`}
+                <span className="text-xs font-bold text-white uppercase tracking-wider">
+                  Journal Lines Breakdown
                 </span>
-                <div className="space-x-4 font-mono">
-                  <span>Debits: LKR {formatCurrency(totalDebit)}</span>
-                  <span>Credits: LKR {formatCurrency(totalCredit)}</span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleAutoBalance}
+                    disabled={balanceDelta === 0}
+                    className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold rounded-xl bg-[#021110] text-[#fbbf24] hover:bg-[#0c302a] border border-[#164e48] disabled:opacity-40 transition-all cursor-pointer"
+                    title="Automatically balance debit and credit difference"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    Auto-Balance ({formatCurrency(balanceDelta)})
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleAddLine}
+                    className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold rounded-xl bg-[#0d332e] text-[#38d4c5] border border-[#1b5e56] hover:bg-[#12423c] transition-all cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Add Line
+                  </button>
                 </div>
+              </div>
+
+              <div className="bg-[#021110] rounded-2xl border border-[#164e48] overflow-hidden">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-[#041a18] text-[#8fa89e] text-[10px] font-bold uppercase tracking-wider border-b border-[#164e48]">
+                    <tr>
+                      <th className="py-2.5 px-3 w-1/3">Chart of Account *</th>
+                      <th className="py-2.5 px-3 w-1/3">Line Particulars / Sub-Memo</th>
+                      <th className="py-2.5 px-3 text-right w-1/6">Debit (LKR)</th>
+                      <th className="py-2.5 px-3 text-right w-1/6">Credit (LKR)</th>
+                      <th className="py-2.5 px-3 w-10 text-center"></th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#164e48]/50">
+                    {lines.map((line, idx) => (
+                      <tr key={idx} className="hover:bg-[#062421]/50">
+                        <td className="p-2">
+                          <select
+                            value={line.account_id}
+                            onChange={(e) => updateLine(idx, 'account_id', e.target.value)}
+                            className="w-full px-2.5 py-1.5 rounded-lg bg-[#061e1c] text-white border border-[#164e48] focus:border-[#38d4c5] outline-none text-xs"
+                          >
+                            <option value="">Select General Ledger Account...</option>
+                            {accounts.map((a) => (
+                              <option key={a.value} value={a.value}>{a.label}</option>
+                            ))}
+                          </select>
+                        </td>
+                        <td className="p-2">
+                          <input
+                            type="text"
+                            placeholder="Line narration or invoice reference"
+                            value={line.description}
+                            onChange={(e) => updateLine(idx, 'description', e.target.value)}
+                            className="w-full px-2.5 py-1.5 rounded-lg bg-[#061e1c] text-white border border-[#164e48] focus:border-[#38d4c5] outline-none text-xs"
+                          />
+                        </td>
+                        <td className="p-2 text-right">
+                          <input
+                            type="number"
+                            min="0"
+                            step="0.01"
+                            placeholder="0.00"
+                            value={line.debit || ''}
+                            onChange={(e) => updateLine(idx, 'debit', e.target.value)}
+                            className="w-full px-2.5 py-1.5 rounded-lg bg-[#061e1c] text-[#34d399] font-mono font-bold text-right border border-[#164e48] focus:border-[#38d4c5] outline-none text-xs"
+                          />
+                        </td>
+                        <td className="p-2 text-right">
+                          <input
+                            type="number"
+                            min="0"
+                            step="0.01"
+                            placeholder="0.00"
+                            value={line.credit || ''}
+                            onChange={(e) => updateLine(idx, 'credit', e.target.value)}
+                            className="w-full px-2.5 py-1.5 rounded-lg bg-[#061e1c] text-[#fb7185] font-mono font-bold text-right border border-[#164e48] focus:border-[#38d4c5] outline-none text-xs"
+                          />
+                        </td>
+                        <td className="p-2 text-center">
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveLine(idx)}
+                            disabled={lines.length <= 2}
+                            className="p-1 rounded text-[#8fa89e] hover:text-[#f43f5e] disabled:opacity-30 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                  <tfoot className="border-t border-[#164e48] bg-[#021110] font-bold text-white text-xs">
+                    <tr>
+                      <td colSpan={2} className="py-3 px-3 text-right text-[#8fa89e]">
+                        Total Entry Movement:
+                      </td>
+                      <td className="py-3 px-3 text-right font-mono text-[#34d399] font-black text-sm">
+                        Rs. {formatCurrency(totalDebit)}
+                      </td>
+                      <td className="py-3 px-3 text-right font-mono text-[#fb7185] font-black text-sm">
+                        Rs. {formatCurrency(totalCredit)}
+                      </td>
+                      <td></td>
+                    </tr>
+                  </tfoot>
+                </table>
               </div>
             </div>
 
-            <div className="flex justify-end gap-3 pt-4 border-t border-[#164e48]">
+            {/* Live Balance Status Indicator Banner */}
+            <div
+              className={`p-4 rounded-2xl flex items-center justify-between gap-4 border text-xs font-semibold ${
+                isBalanced
+                  ? 'bg-[#062c26]/90 text-[#34d399] border-[#164e48]'
+                  : 'bg-[#3b1219]/90 text-[#fca5a5] border-[#881337]'
+              }`}
+            >
+              <div className="flex items-center gap-3">
+                {isBalanced ? (
+                  <CheckCircle2 className="w-5 h-5 text-[#10b981] flex-shrink-0" />
+                ) : (
+                  <AlertTriangle className="w-5 h-5 text-[#f43f5e] flex-shrink-0 animate-pulse" />
+                )}
+                <div>
+                  <div className="font-bold text-sm text-white">
+                    {isBalanced ? 'Entry Is Perfectly Balanced (Debits = Credits)' : 'Entry Is Out of Balance!'}
+                  </div>
+                  <div className="mt-0.5">
+                    {isBalanced ? (
+                      <span>Ready to save and post to General Ledger. Net discrepancy is Rs. 0.00.</span>
+                    ) : (
+                      <span>
+                        Debits must equal Credits prior to saving. Difference is{' '}
+                        <strong className="text-white font-mono">Rs. {formatCurrency(balanceDelta)}</strong>.
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {!isBalanced && (
+                <button
+                  type="button"
+                  onClick={handleAutoBalance}
+                  className="px-3.5 py-1.5 bg-[#f43f5e] hover:bg-[#e11d48] text-white font-bold rounded-xl text-xs transition-colors cursor-pointer flex-shrink-0"
+                >
+                  Balance Entry
+                </button>
+              )}
+            </div>
+
+            {/* Form Footer Action */}
+            <div className="mt-6 pt-4 border-t border-[#164e48] flex items-center justify-end gap-3">
               <button
-                onClick={() => setShowJournalModal(false)}
-                className="px-4 py-2 border border-[#164e48] rounded-lg text-xs font-medium text-[#7aa5a0] hover:bg-[#0c2e2a]"
+                type="button"
+                onClick={resetJournalForm}
+                className="px-4 py-2 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-white transition-colors cursor-pointer"
               >
-                Cancel
+                Reset Form
               </button>
+
               <button
-                onClick={() => {
-                  const targetBranch = branchId || branches[0]?.value || 'branch-colombo'
+                type="button"
+                disabled={
+                  !isBalanced ||
+                  !journalDescription.trim() ||
+                  lines.some((l) => !l.account_id) ||
+                  createJournalMutation.isPending
+                }
+                onClick={() =>
                   createJournalMutation.mutate({
-                    branch_id: targetBranch,
+                    branch_id: branchId || branches[0]?.value || 'b1111111-1111-1111-1111-111111111111',
                     entry_date: entryDate,
+                    reference_type: referenceType,
                     description: journalDescription,
                     lines: lines.map((l) => ({
                       account_id: l.account_id,
-                      description: l.description,
+                      description: l.description || journalDescription,
                       debit: Number(l.debit) || 0,
                       credit: Number(l.credit) || 0,
                     })),
                   })
-                }}
-                disabled={
-                  createJournalMutation.isPending ||
-                  !isBalanced ||
-                  !journalDescription ||
-                  lines.some((l) => !l.account_id)
                 }
-                className="px-4 py-2 bg-[#00b4d8] hover:bg-[#0096c7] text-[#031413] rounded-lg text-xs font-bold disabled:opacity-50 transition-colors shadow-md shadow-[#00b4d8]/20"
+                className="px-6 py-2.5 bg-gradient-to-r from-[#10b981] to-[#059669] text-white text-xs font-bold rounded-xl shadow-lg hover:brightness-110 active:scale-95 disabled:opacity-40 transition-all cursor-pointer"
               >
-                Save Draft Journal
+                {createJournalMutation.isPending ? 'Saving...' : 'Create & Save Journal Voucher'}
               </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* ── CREATE NOTE MODAL ────────────────────────────────────────────────── */}
+      {/* ── TAB 3: DEBIT & CREDIT ADJUSTMENT NOTES ─────────────────────────── */}
+      {activeTab === 'notes' && (
+        <div className="space-y-4">
+          <div className="bg-[#061e1c]/85 border border-[#164e48] rounded-2xl p-4 shadow-lg backdrop-blur-md flex items-center justify-between">
+            <div>
+              <h4 className="text-sm font-bold text-white flex items-center gap-2">
+                <ArrowRightLeft className="w-4 h-4 text-[#38d4c5]" />
+                Customer & Supplier Adjustment Notes Registry
+              </h4>
+              <p className="text-xs text-[#8fa89e] mt-0.5">
+                Issue Credit Notes (reducing customer receivables / granting allowances) and Debit Notes (reducing supplier payables / charging back variances).
+              </p>
+            </div>
+
+            <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => navigate('/finance/adjustment-notes')}
+                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold rounded-xl bg-[#021110] text-[#38d4c5] border border-[#164e48] hover:bg-[#0c302a] transition-all cursor-pointer"
+              >
+                Full Adjustment Workspace <ExternalLink className="w-3.5 h-3.5" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowNoteModal(true)}
+                className="flex items-center gap-1.5 px-4 py-2 text-xs font-bold rounded-xl shadow-md bg-gradient-to-r from-[#10b981] to-[#059669] text-white hover:brightness-110 transition-all cursor-pointer"
+              >
+                <PlusCircle className="w-4 h-4" />
+                Issue Adjustment Note
+              </button>
+            </div>
+          </div>
+
+          <div className="bg-[#061e1c]/85 border border-[#164e48] rounded-2xl shadow-xl overflow-hidden backdrop-blur-md">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="border-b border-[#164e48] bg-[#021110]/95 text-[10px] font-bold text-[#8fa89e] uppercase tracking-wider">
+                    <th className="py-3 px-4">Note #</th>
+                    <th className="py-3 px-4">Type</th>
+                    <th className="py-3 px-4">Entity Type</th>
+                    <th className="py-3 px-4">Entity Name / Counterparty</th>
+                    <th className="py-3 px-4">Date</th>
+                    <th className="py-3 px-4">Reason / Particulars</th>
+                    <th className="py-3 px-4 text-right">Adjustment Amount</th>
+                    <th className="py-3 px-4 text-center">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#164e48]/50">
+                  {notes.map((n) => (
+                    <tr key={n.id} className="hover:bg-[#0a2e2a]/60 transition-colors">
+                      <td className="py-3 px-4 font-mono font-bold text-[#38d4c5]">
+                        {n.note_number}
+                      </td>
+                      <td className="py-3 px-4 whitespace-nowrap">
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider ${
+                            n.note_type === 'credit_note'
+                              ? 'bg-[#062c26] text-[#34d399] border border-[#164e48]'
+                              : 'bg-[#0c2738] text-[#38bdf8] border border-[#0369a1]'
+                          }`}
+                        >
+                          {n.note_type === 'credit_note' ? 'Credit Note' : 'Debit Note'}
+                        </span>
+                      </td>
+                      <td className="py-3 px-4 capitalize text-[#9abfad]">
+                        {n.entity_type}
+                      </td>
+                      <td className="py-3 px-4 font-bold text-white">
+                        {n.entity_name}
+                      </td>
+                      <td className="py-3 px-4 text-[#8fa89e] font-mono">
+                        {n.note_date}
+                      </td>
+                      <td className="py-3 px-4 max-w-[280px] truncate text-white" title={n.reason}>
+                        {n.reason}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono font-black text-white whitespace-nowrap">
+                        Rs. {formatCurrency(n.amount)}
+                      </td>
+                      <td className="py-3 px-4 text-center whitespace-nowrap">
+                        <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-[#062c26] text-[#34d399] border border-[#164e48] uppercase tracking-wider">
+                          {n.status}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── MODAL: ISSUE ADJUSTMENT NOTE ──────────────────────────────────── */}
       {showNoteModal && (
-        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center z-50 p-4">
-          <div className="bg-[#082321] border border-[#164e48] rounded-xl max-w-md w-full p-6 space-y-4 shadow-2xl text-left">
-            <div className="flex items-center justify-between border-b border-[#164e48] pb-3">
+        <div className="fixed inset-0 bg-black/75 backdrop-blur-sm z-50 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-[#061e1c] border border-[#164e48] rounded-2xl shadow-2xl max-w-lg w-full overflow-hidden text-white animate-in fade-in zoom-in-95 duration-150">
+            <div className="p-5 border-b border-[#164e48] flex items-center justify-between">
               <h3 className="text-base font-bold text-white flex items-center gap-2">
                 <ArrowRightLeft className="w-5 h-5 text-[#38d4c5]" />
                 Issue Debit / Credit Adjustment Note
               </h3>
               <button
+                type="button"
                 onClick={() => setShowNoteModal(false)}
-                className="text-[#7aa5a0] hover:text-white p-1 rounded-lg hover:bg-[#113e3a]"
+                className="text-[#8fa89e] hover:text-white p-1 rounded-lg cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <div className="space-y-3 text-xs">
-              <div>
-                <label className="block text-[#7aa5a0] mb-1 font-medium">Note Type:</label>
-                <select
-                  value={noteType}
-                  onChange={(e) => setNoteType(e.target.value as 'debit_note' | 'credit_note')}
-                  className="w-full px-3 py-2 bg-[#0c2e2a] border border-[#164e48] text-white rounded-lg focus:outline-none"
-                >
-                  <option value="debit_note">Debit Note (Reduce Payables / Charge Customer)</option>
-                  <option value="credit_note">Credit Note (Reduce Receivables / Vendor Allowance)</option>
-                </select>
+            <div className="p-5 space-y-4 text-xs">
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[10px] font-bold text-[#8fa89e] uppercase tracking-wider mb-1">
+                    Note Type
+                  </label>
+                  <select
+                    value={noteType}
+                    onChange={(e) => setNoteType(e.target.value as any)}
+                    className="w-full px-3 py-2 rounded-xl bg-[#021110] text-white border border-[#164e48] focus:border-[#38d4c5] outline-none"
+                  >
+                    <option value="credit_note">Credit Note (Credit Allowance)</option>
+                    <option value="debit_note">Debit Note (Debit Chargeback)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-bold text-[#8fa89e] uppercase tracking-wider mb-1">
+                    Counterparty Entity
+                  </label>
+                  <select
+                    value={entityType}
+                    onChange={(e) => {
+                      setEntityType(e.target.value as any)
+                      setEntityId('')
+                    }}
+                    className="w-full px-3 py-2 rounded-xl bg-[#021110] text-white border border-[#164e48] focus:border-[#38d4c5] outline-none"
+                  >
+                    <option value="customer">Customer (Receivables)</option>
+                    <option value="vendor">Supplier / Vendor (Payables)</option>
+                  </select>
+                </div>
               </div>
 
               <div>
-                <label className="block text-[#7aa5a0] mb-1 font-medium">Target Entity:</label>
-                <select
-                  value={entityType}
-                  onChange={(e) => setEntityType(e.target.value as 'customer' | 'vendor')}
-                  className="w-full px-3 py-2 bg-[#0c2e2a] border border-[#164e48] text-white rounded-lg focus:outline-none"
-                >
-                  <option value="customer">Customer</option>
-                  <option value="vendor">Vendor / Supplier</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-[#7aa5a0] mb-1 font-medium">Select Entity:</label>
+                <label className="block text-[10px] font-bold text-[#8fa89e] uppercase tracking-wider mb-1">
+                  Select {entityType === 'customer' ? 'Customer' : 'Supplier'} Account *
+                </label>
                 <select
                   value={entityId}
                   onChange={(e) => setEntityId(e.target.value)}
-                  className="w-full px-3 py-2 bg-[#0c2e2a] border border-[#164e48] text-white rounded-lg focus:outline-none"
+                  className="w-full px-3 py-2 rounded-xl bg-[#021110] text-white border border-[#164e48] focus:border-[#38d4c5] outline-none"
                 >
-                  <option value="">-- Choose {entityType} --</option>
-                  {(entityType === 'customer' ? customers : vendors).map((item) => (
-                    <option key={item.value} value={item.value}>
-                      {item.label}
-                    </option>
-                  ))}
+                  <option value="">Choose party...</option>
+                  {entityType === 'customer'
+                    ? customers.map((c) => (
+                        <option key={c.value} value={c.value}>{c.label}</option>
+                      ))
+                    : vendors.map((v) => (
+                        <option key={v.value} value={v.value}>{v.label}</option>
+                      ))}
                 </select>
               </div>
 
               <div>
-                <label className="block text-[#7aa5a0] mb-1 font-medium">Amount (LKR):</label>
+                <label className="block text-[10px] font-bold text-[#8fa89e] uppercase tracking-wider mb-1">
+                  Adjustment Amount (Rs.) *
+                </label>
                 <input
                   type="number"
-                  step="0.01"
+                  min="1"
+                  placeholder="2500"
                   value={noteAmount || ''}
-                  onChange={(e) => setNoteAmount(parseFloat(e.target.value) || 0)}
-                  placeholder="0.00"
-                  className="w-full px-3 py-2 bg-[#0c2e2a] border border-[#164e48] text-white rounded-lg font-mono focus:outline-none font-semibold"
+                  onChange={(e) => setNoteAmount(Number(e.target.value))}
+                  className="w-full px-3 py-2 rounded-xl bg-[#021110] text-[#38d4c5] font-bold border border-[#164e48] focus:border-[#38d4c5] outline-none"
                 />
               </div>
 
               <div>
-                <label className="block text-[#7aa5a0] mb-1 font-medium">Adjustment Reason:</label>
-                <input
-                  type="text"
+                <label className="block text-[10px] font-bold text-[#8fa89e] uppercase tracking-wider mb-1">
+                  Business Justification / Reason *
+                </label>
+                <textarea
+                  rows={2}
+                  placeholder="e.g. Price difference allowance or defective package return"
                   value={noteReason}
                   onChange={(e) => setNoteReason(e.target.value)}
-                  placeholder="e.g. Price difference, damaged item credit, rebate..."
-                  className="w-full px-3 py-2 bg-[#0c2e2a] border border-[#164e48] text-white rounded-lg focus:outline-none"
+                  className="w-full px-3 py-2 rounded-xl bg-[#021110] text-white border border-[#164e48] focus:border-[#38d4c5] outline-none"
                 />
               </div>
             </div>
 
-            <div className="flex justify-end gap-3 pt-4 border-t border-[#164e48]">
+            <div className="p-4 bg-[#021110] border-t border-[#164e48] flex items-center justify-end gap-3">
               <button
+                type="button"
                 onClick={() => setShowNoteModal(false)}
-                className="px-4 py-2 border border-[#164e48] rounded-lg text-xs font-medium text-[#7aa5a0] hover:bg-[#0c2e2a]"
+                className="px-4 py-2 text-xs font-semibold text-[#8fa89e] hover:text-white transition-colors cursor-pointer"
               >
                 Cancel
               </button>
               <button
-                onClick={() =>
+                type="button"
+                disabled={!entityId || noteAmount <= 0 || !noteReason.trim() || createNoteMutation.isPending}
+                onClick={() => {
+                  const selectedName =
+                    entityType === 'customer'
+                      ? customers.find((c) => c.value === entityId)?.label || 'Customer'
+                      : vendors.find((v) => v.value === entityId)?.label || 'Supplier'
+
                   createNoteMutation.mutate({
-                    branch_id: branchId || branches[0]?.value || '00000000-0000-0000-0000-000000000000',
+                    company_id: 'company-babybloom',
+                    branch_id: branchId || branches[0]?.value || 'b1111111-1111-1111-1111-111111111111',
                     note_type: noteType,
                     entity_type: entityType,
-                    entity_id: entityId || (entityType === 'customer' ? customers[0]?.value : vendors[0]?.value) || '00000000-0000-0000-0000-000000000000',
-                    note_date: new Date().toISOString().slice(0, 10),
+                    entity_id: entityId,
+                    entity_name: selectedName,
                     amount: noteAmount,
                     reason: noteReason,
                   })
-                }
-                disabled={createNoteMutation.isPending || noteAmount <= 0 || !noteReason}
-                className="px-4 py-2 bg-[#00b4d8] hover:bg-[#0096c7] text-[#031413] rounded-lg text-xs font-bold transition-colors shadow-md shadow-[#00b4d8]/20"
+                }}
+                className="px-5 py-2 bg-gradient-to-r from-[#10b981] to-[#059669] text-white text-xs font-bold rounded-xl shadow-md hover:brightness-110 disabled:opacity-40 transition-all cursor-pointer"
               >
-                Issue Note
+                {createNoteMutation.isPending ? 'Saving...' : 'Issue Note'}
               </button>
             </div>
           </div>
         </div>
       )}
+
+      {/* ── DRAWER: INSPECT JOURNAL VOUCHER ──────────────────────────────── */}
+      {inspectJournal && (
+        <div className="fixed inset-0 bg-black/75 backdrop-blur-sm z-50 flex justify-end animate-in fade-in duration-200">
+          <div className="w-full max-w-md bg-[#061e1c] border-l border-[#164e48] h-full shadow-2xl flex flex-col justify-between overflow-y-auto animate-in slide-in-from-right duration-200">
+            <div>
+              <div className="p-5 border-b border-[#164e48] flex items-center justify-between">
+                <div>
+                  <span className="text-[10px] font-bold text-[#38d4c5] uppercase tracking-wider">
+                    Journal Voucher Inspector
+                  </span>
+                  <h3 className="text-base font-black text-white font-mono mt-0.5">
+                    {inspectJournal.entry_number}
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setInspectJournal(null)}
+                  className="p-1 rounded-lg text-[#8fa89e] hover:text-white hover:bg-[#021110] transition-colors cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="p-5 space-y-4 text-xs">
+                {/* Value Card */}
+                <div className="p-4 rounded-xl bg-[#021110] border border-[#164e48] flex justify-between items-center">
+                  <div>
+                    <span className="text-[10px] text-[#8fa89e] uppercase font-bold">Voucher Value</span>
+                    <div className="text-xl font-black text-[#38d4c5] mt-0.5">
+                      Rs. {formatCurrency(inspectJournal.total_debit)}
+                    </div>
+                  </div>
+                  <span
+                    className={`px-3 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider ${
+                      inspectJournal.status === 'posted'
+                        ? 'bg-[#062c26] text-[#34d399] border border-[#164e48]'
+                        : 'bg-[#3b2308] text-[#fbbf24] border border-[#92400e]'
+                    }`}
+                  >
+                    {inspectJournal.status}
+                  </span>
+                </div>
+
+                <div className="space-y-2.5">
+                  <div className="flex justify-between py-1.5 border-b border-[#164e48]/50">
+                    <span className="text-[#8fa89e]">Posting Date:</span>
+                    <span className="font-bold text-white font-mono">{inspectJournal.entry_date}</span>
+                  </div>
+                  <div className="flex justify-between py-1.5 border-b border-[#164e48]/50">
+                    <span className="text-[#8fa89e]">Reference Type:</span>
+                    <span className="uppercase text-[#38d4c5] font-semibold">{inspectJournal.reference_type || 'Manual'}</span>
+                  </div>
+                  <div className="flex justify-between py-1.5 border-b border-[#164e48]/50">
+                    <span className="text-[#8fa89e]">Lines Count:</span>
+                    <span className="text-white font-bold">{inspectJournal.lines?.length || 0} accounts</span>
+                  </div>
+                </div>
+
+                <div>
+                  <span className="text-[10px] font-bold text-[#8fa89e] uppercase tracking-wider block mb-1">
+                    Voucher Description / Memo
+                  </span>
+                  <div className="p-3 rounded-xl bg-[#021110] border border-[#164e48] text-white text-xs leading-relaxed">
+                    {inspectJournal.description}
+                  </div>
+                </div>
+
+                {/* Lines breakdown */}
+                <div>
+                  <span className="text-[10px] font-bold text-[#8fa89e] uppercase tracking-wider block mb-1">
+                    Debit & Credit Accounts
+                  </span>
+                  <div className="space-y-2">
+                    {inspectJournal.lines?.map((line, idx) => (
+                      <div key={idx} className="p-2.5 rounded-xl bg-[#021110] border border-[#164e48]">
+                        <div className="flex justify-between items-start">
+                          <span className="font-mono text-[#38d4c5] font-bold">
+                            {line.account_code || 'ACC'}
+                          </span>
+                          <span className={`font-mono font-bold ${line.debit > 0 ? 'text-[#34d399]' : 'text-[#fb7185]'}`}>
+                            {line.debit > 0 ? `+Dr Rs. ${formatCurrency(line.debit)}` : `-Cr Rs. ${formatCurrency(line.credit)}`}
+                          </span>
+                        </div>
+                        <div className="text-white font-semibold mt-0.5">{line.account_name}</div>
+                        {line.description && (
+                          <div className="text-[#8fa89e] text-[10px] mt-0.5">{line.description}</div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="p-4 bg-[#021110] border-t border-[#164e48] flex items-center justify-between gap-3">
+              <button
+                type="button"
+                onClick={() => handlePrintVoucher(inspectJournal)}
+                className="flex items-center gap-1.5 px-3 py-2 text-xs font-bold rounded-xl bg-[#061e1c] text-[#38d4c5] border border-[#164e48] hover:bg-[#0c302a] transition-all cursor-pointer"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                Print Voucher
+              </button>
+
+              {inspectJournal.status === 'draft' ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    postJournalMutation.mutate(inspectJournal.id)
+                    setInspectJournal(null)
+                  }}
+                  className="px-4 py-2 bg-gradient-to-r from-[#10b981] to-[#059669] text-white text-xs font-bold rounded-xl shadow-md hover:brightness-110 transition-all cursor-pointer"
+                >
+                  Post to GL
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setInspectJournal(null)}
+                  className="px-4 py-2 bg-[#061e1c] text-white text-xs font-bold rounded-xl border border-[#164e48] hover:bg-[#0c302a] transition-all cursor-pointer"
+                >
+                  Close
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── PRINTABLE LAYOUT: OFFICIAL JOURNAL VOUCHER (A4) ──────────────── */}
+      <div id="journal-voucher-printable" className="hidden">
+        {journalToPrint && (
+          <div style={{ fontFamily: 'Arial, sans-serif', color: '#000', padding: '10mm', fontSize: '11px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', borderBottom: '2px solid #000', paddingBottom: '10px' }}>
+              <div>
+                <h1 style={{ fontSize: '18px', fontWeight: 'bold', margin: 0 }}>BABY BLOOM (PVT) LTD</h1>
+                <p style={{ margin: '2px 0', fontSize: '11px', color: '#333' }}>
+                  No. 142, Galle Road, Colombo 03, Sri Lanka | Finance & Accounting Division
+                </p>
+                <p style={{ margin: '2px 0', fontSize: '11px', color: '#555' }}>
+                  Branch: Main Flagship Store - Colombo 03
+                </p>
+              </div>
+              <div style={{ textAlign: 'right' }}>
+                <h2 style={{ fontSize: '16px', fontWeight: 'bold', margin: 0 }}>JOURNAL VOUCHER</h2>
+                <div style={{ fontSize: '13px', fontWeight: 'bold', fontFamily: 'monospace', marginTop: '4px' }}>
+                  {journalToPrint.entry_number}
+                </div>
+                <div style={{ fontSize: '11px', color: '#444', marginTop: '2px' }}>
+                  Date: {journalToPrint.entry_date}
+                </div>
+              </div>
+            </div>
+
+            <div style={{ marginTop: '15px', padding: '10px', background: '#f9f9f9', border: '1px solid #ddd' }}>
+              <div><strong>Voucher Purpose / Narration:</strong> {journalToPrint.description}</div>
+              <div style={{ marginTop: '4px', fontSize: '10px', color: '#555' }}>
+                Reference Type: {journalToPrint.reference_type || 'Manual'} &bull; Status: {journalToPrint.status.toUpperCase()}
+              </div>
+            </div>
+
+            <table style={{ width: '100%', marginTop: '20px', borderCollapse: 'collapse', fontSize: '11px' }}>
+              <thead>
+                <tr style={{ background: '#f0f0f0', borderTop: '1px solid #000', borderBottom: '1px solid #000' }}>
+                  <th style={{ padding: '8px', textAlign: 'left' }}>Account Code & Name</th>
+                  <th style={{ padding: '8px', textAlign: 'left' }}>Line Particulars</th>
+                  <th style={{ padding: '8px', textAlign: 'right', width: '130px' }}>Debit (LKR)</th>
+                  <th style={{ padding: '8px', textAlign: 'right', width: '130px' }}>Credit (LKR)</th>
+                </tr>
+              </thead>
+              <tbody>
+                {journalToPrint.lines?.map((line, idx) => (
+                  <tr key={idx} style={{ borderBottom: '1px solid #eee' }}>
+                    <td style={{ padding: '8px' }}>
+                      <strong>{line.account_code || 'ACC'}</strong> - {line.account_name}
+                    </td>
+                    <td style={{ padding: '8px', color: '#444' }}>{line.description || '—'}</td>
+                    <td style={{ padding: '8px', textAlign: 'right', fontFamily: 'monospace', fontWeight: 'bold' }}>
+                      {line.debit > 0 ? formatCurrency(line.debit) : '—'}
+                    </td>
+                    <td style={{ padding: '8px', textAlign: 'right', fontFamily: 'monospace', fontWeight: 'bold' }}>
+                      {line.credit > 0 ? formatCurrency(line.credit) : '—'}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+              <tfoot>
+                <tr style={{ borderTop: '2px solid #000', borderBottom: '2px solid #000', background: '#fafafa', fontWeight: 'bold' }}>
+                  <td colSpan={2} style={{ padding: '8px', textAlign: 'right' }}>BALANCED VOUCHER TOTALS:</td>
+                  <td style={{ padding: '8px', textAlign: 'right', fontFamily: 'monospace', fontSize: '13px' }}>
+                    Rs. {formatCurrency(journalToPrint.total_debit)}
+                  </td>
+                  <td style={{ padding: '8px', textAlign: 'right', fontFamily: 'monospace', fontSize: '13px' }}>
+                    Rs. {formatCurrency(journalToPrint.total_credit)}
+                  </td>
+                </tr>
+              </tfoot>
+            </table>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '20px', marginTop: '60px', textAlign: 'center' }}>
+              <div>
+                <div style={{ borderTop: '1px dashed #000', paddingTop: '6px', fontSize: '11px', fontWeight: 'bold' }}>
+                  Prepared By
+                </div>
+                <div style={{ fontSize: '10px', color: '#555', marginTop: '2px' }}>Accounts Executive</div>
+              </div>
+              <div>
+                <div style={{ borderTop: '1px dashed #000', paddingTop: '6px', fontSize: '11px', fontWeight: 'bold' }}>
+                  Checked & Verified
+                </div>
+                <div style={{ fontSize: '10px', color: '#555', marginTop: '2px' }}>Senior Accountant</div>
+              </div>
+              <div>
+                <div style={{ borderTop: '1px dashed #000', paddingTop: '6px', fontSize: '11px', fontWeight: 'bold' }}>
+                  Approved By
+                </div>
+                <div style={{ fontSize: '10px', color: '#555', marginTop: '2px' }}>Financial Controller</div>
+              </div>
+            </div>
+
+            <div style={{ marginTop: '30px', textAlign: 'center', fontSize: '9px', color: '#777', borderTop: '1px solid #eee', paddingTop: '8px' }}>
+              Baby Bloom ERP &bull; Official Fiscal Double-Entry Engine &bull; Generated {new Date().toLocaleString()}
+            </div>
+          </div>
+        )}
+      </div>
     </div>
   )
 }

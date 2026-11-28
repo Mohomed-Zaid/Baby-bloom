@@ -318,7 +318,22 @@ export function CustomersPage() {
         throwOnError(error)
       } else {
         const companyId = await currentCompanyId()
-        const effectiveBranchId = branchId || ''
+        const isUuid = (v?: string | null) =>
+          !!v && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v)
+        let effectiveBranchId = isUuid(branchId) ? branchId! : ''
+        if (!effectiveBranchId) {
+          const { data: firstBranch } = await supabase
+            .from('branches')
+            .select('id')
+            .eq('is_active', true)
+            .order('name')
+            .limit(1)
+            .maybeSingle()
+          const fb = firstBranch as unknown as { id?: string } | null
+          if (fb?.id && isUuid(fb.id)) {
+            effectiveBranchId = fb.id
+          }
+        }
         if (!companyId || !effectiveBranchId) {
           throw new Error('Active Company and Branch required to register customer')
         }

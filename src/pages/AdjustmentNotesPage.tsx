@@ -1,4 +1,5 @@
 import React, { useState, useMemo } from 'react'
+import { Link } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowRightLeft,
@@ -15,6 +16,13 @@ import {
   Send,
   Ban,
   DollarSign,
+  BookOpenCheck,
+  Layers,
+  Wallet,
+  Building2,
+  Banknote,
+  Coins,
+  Receipt,
 } from 'lucide-react'
 import { listLookup } from '../services/masterData'
 import {
@@ -106,6 +114,8 @@ export const AdjustmentNotesPage: React.FC = () => {
     queryKey: ['party-balance', formEntityType, formEntityId],
     queryFn: () => fetchPartyOutstandingBalance(formEntityType, formEntityId),
     enabled: !!formEntityId,
+    staleTime: 0,
+    refetchOnMount: 'always',
   })
 
   // ── Notes List Query ──────────────────────────────────────────────────────
@@ -124,6 +134,8 @@ export const AdjustmentNotesPage: React.FC = () => {
         branchId: branchFilter,
         search,
       }),
+    staleTime: 0,
+    refetchOnMount: 'always',
   })
 
   // ── KPI Calculations ──────────────────────────────────────────────────────
@@ -146,11 +158,36 @@ export const AdjustmentNotesPage: React.FC = () => {
   }, [notes])
 
   // ── Mutations ─────────────────────────────────────────────────────────────
+  const invalidateAllRelatedQueries = () => {
+    const keys = [
+      'adjustment-notes-list',
+      'party-balance',
+      'debit-credit-notes',
+      'journal-entries',
+      'general-ledger-report',
+      'gl-summary-by-account',
+      'gl-accounts-lookup',
+      'chart-of-accounts',
+      'coa-accounts',
+      'report-trial-balance',
+      'report-day-book',
+      'report-profit-loss',
+      'report-expense-summary',
+      'day-book-balance-report',
+      'customer-balances',
+      'customer-receivables',
+      'customer-statement',
+      'supplier-balances',
+      'supplier-statement',
+      'audit-trail',
+    ]
+    keys.forEach((key) => queryClient.invalidateQueries({ queryKey: [key] }))
+  }
+
   const createMutation = useMutation({
     mutationFn: createAdjustmentNote,
     onSuccess: (newNote) => {
-      queryClient.invalidateQueries({ queryKey: ['adjustment-notes-list'] })
-      queryClient.invalidateQueries({ queryKey: ['general-ledger-report'] })
+      invalidateAllRelatedQueries()
       notify(`Adjustment Note ${newNote.note_number} generated successfully!`)
       setActiveTab('registry')
       resetForm()
@@ -163,8 +200,7 @@ export const AdjustmentNotesPage: React.FC = () => {
   const postMutation = useMutation({
     mutationFn: postAdjustmentNote,
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['adjustment-notes-list'] })
-      queryClient.invalidateQueries({ queryKey: ['general-ledger-report'] })
+      invalidateAllRelatedQueries()
       notify('Adjustment Note successfully posted and committed to general ledger!')
     },
     onError: (err: Error) => {
@@ -176,7 +212,7 @@ export const AdjustmentNotesPage: React.FC = () => {
     mutationFn: ({ noteId, reason }: { noteId: string; reason: string }) =>
       cancelAdjustmentNote(noteId, reason),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['adjustment-notes-list'] })
+      invalidateAllRelatedQueries()
       setCancelModalNote(null)
       setCancellationReason('')
       notify('Adjustment Note has been marked cancelled.')
@@ -272,6 +308,67 @@ export const AdjustmentNotesPage: React.FC = () => {
           <span>{toast.message}</span>
         </div>
       )}
+
+      {/* ── SUB-NAVIGATION BAR ─────────────────────────────────────────────── */}
+      <div className="bg-[#031413]/85 backdrop-blur-md border border-[#164e48] rounded-2xl px-5 py-3 shadow-lg flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2 overflow-x-auto py-1 scrollbar-none">
+          <Link
+            to="/finance/adjustment-notes"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all bg-[#0d332e] text-[#38d4c5] border border-[#1b5e56] shadow-sm"
+          >
+            <ArrowRightLeft className="w-3.5 h-3.5 text-[#38d4c5]" />
+            Adjustment Notes
+          </Link>
+
+          <Link
+            to="/finance/journals"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#072421] transition-all"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5 text-[#818cf8]" />
+            Journal Entries & Adjustments
+          </Link>
+
+          <Link
+            to="/finance/general-ledger"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#072421] transition-all"
+          >
+            <BookOpenCheck className="w-3.5 h-3.5 text-[#5ec99a]" />
+            General Ledger
+          </Link>
+
+          <Link
+            to="/finance/chart-of-accounts"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#072421] transition-all"
+          >
+            <Layers className="w-3.5 h-3.5 text-[#fbbf24]" />
+            Chart of Accounts
+          </Link>
+
+          <Link
+            to="/finance/cash-book"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#072421] transition-all"
+          >
+            <Wallet className="w-3.5 h-3.5 text-[#5ec99a]" />
+            Cash Book
+          </Link>
+
+          <Link
+            to="/finance/bank-book"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#072421] transition-all"
+          >
+            <Building2 className="w-3.5 h-3.5 text-[#38bdf8]" />
+            Bank Book
+          </Link>
+
+          <Link
+            to="/finance/petty-cash"
+            className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-[#d1ede6] hover:bg-[#072421] transition-all"
+          >
+            <Banknote className="w-3.5 h-3.5 text-[#a78bfa]" />
+            Petty Cash & Imprest
+          </Link>
+        </div>
+      </div>
 
       {/* ── TOP HEADER ──────────────────────────────────────────────────────── */}
       <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4 border-b border-[#164e48] pb-6">

@@ -109,17 +109,23 @@ export const ThermalReceiptDocket: React.FC<ThermalReceiptDocketProps> = ({ rece
       {/* ── 1. STORE HEADER ─────────────────────────────────────────────────── */}
       <div className="text-center space-y-0.5 mb-2">
         <div className="text-[14px] font-bold tracking-wide uppercase">
-          {receipt.storeName || 'CHICKEN KING'}
+          {receipt.storeName || 'BABY BLOOM RETAIL'}
         </div>
-        <div className="text-[11px] font-normal leading-tight">
-          {receipt.addressLine1 || 'No: 15, Station Road,'}
-        </div>
-        <div className="text-[11px] font-normal leading-tight">
-          {receipt.addressLine2 || 'Gelioya.'}
-        </div>
-        <div className="text-[11px] font-normal leading-tight">
-          {receipt.phoneLine || '0775040808 | 0755552222'}
-        </div>
+        {receipt.addressLine1 !== '' && (
+          <div className="text-[11px] font-normal leading-tight">
+            {receipt.addressLine1 || 'No. 124 Galle Road, Colombo 03'}
+          </div>
+        )}
+        {receipt.addressLine2 && (
+          <div className="text-[11px] font-normal leading-tight">
+            {receipt.addressLine2}
+          </div>
+        )}
+        {receipt.phoneLine !== '' && (
+          <div className="text-[11px] font-normal leading-tight">
+            {receipt.phoneLine || '+94 11 234 5678'}
+          </div>
+        )}
       </div>
 
       {/* Dashed line */}
@@ -246,11 +252,15 @@ export const ThermalReceiptDocket: React.FC<ThermalReceiptDocketProps> = ({ rece
 
       {/* ── 8. FOOTER & POLICIES ────────────────────────────────────────────── */}
       <div className="text-center mt-3 pt-1 text-[11px]">
-        <div>{receipt.footerNote || 'Thank you. Please Visit Again.'}</div>
-        <div className="border-b border-dashed border-black my-2" />
-        <div className="text-[10px] text-black/80 font-normal tracking-wide">
-          {receipt.softwareAttribution || 'Software By  AJ POS'}
-        </div>
+        <div className="whitespace-pre-line">{receipt.footerNote || 'Thank you. Please Visit Again.'}</div>
+        {receipt.softwareAttribution && (
+          <>
+            <div className="border-b border-dashed border-black my-2" />
+            <div className="text-[10px] text-black font-normal tracking-wide">
+              {receipt.softwareAttribution}
+            </div>
+          </>
+        )}
       </div>
     </div>
   )

@@ -48,6 +48,10 @@ export const ProductBarcodesPage: React.FC = () => {
   // Print Modal State
   const [printRow, setPrintRow] = useState<ProductBarcodeRow | null>(null)
   const [printCopies, setPrintCopies] = useState(1)
+  const [printLayout, setPrintLayout] = useState<'a4_3col' | 'thermal_50x25' | 'thermal_38x25'>('a4_3col')
+  const [showLabelStore, setShowLabelStore] = useState(true)
+  const [showLabelVariant, setShowLabelVariant] = useState(true)
+  const [showLabelPrice, setShowLabelPrice] = useState(true)
 
   // Toast
   const [toast, setToast] = useState<{ message: string; isError?: boolean } | null>(null)
@@ -181,6 +185,19 @@ export const ProductBarcodesPage: React.FC = () => {
     },
   })
 
+  const printBarcodeSvg = useMemo(() => {
+    if (!printRow?.barcode) return ''
+    try {
+      return generateBarcodeSvg(printRow.barcode, {
+        height: printLayout === 'thermal_38x25' ? 32 : 40,
+        fontSize: printLayout === 'thermal_38x25' ? 9 : 10,
+        showText: true,
+      })
+    } catch {
+      return ''
+    }
+  }, [printRow?.barcode, printLayout])
+
   // Trigger browser print
   const handlePrint = () => {
     window.print()
@@ -198,6 +215,7 @@ export const ProductBarcodesPage: React.FC = () => {
         fontFamily: 'Inter, system-ui, sans-serif',
       }}
     >
+      <div className="no-print print:hidden">
       {/* ── Top Header ──────────────────────────────────────────────────────── */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '20px' }}>
         <div>
@@ -883,6 +901,7 @@ export const ProductBarcodesPage: React.FC = () => {
       {/* ── PRINT MODAL ─────────────────────────────────────────────────────── */}
       {printRow && (
         <div
+          className="no-print print:hidden"
           style={{
             position: 'fixed',
             inset: 0,
@@ -900,12 +919,13 @@ export const ProductBarcodesPage: React.FC = () => {
               backgroundColor: '#041c19',
               border: '1px solid #17534c',
               borderRadius: '6px',
-              width: '450px',
+              width: '480px',
+              maxWidth: '95vw',
               boxShadow: '0 20px 60px rgba(0, 0, 0, 0.8)',
               padding: '20px',
             }}
           >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px' }}>
               <h3 style={{ margin: 0, fontSize: '16px', fontWeight: 800, color: '#ffffff' }}>
                 PRINT BARCODE LABEL
               </h3>
@@ -926,53 +946,126 @@ export const ProductBarcodesPage: React.FC = () => {
                 padding: '14px',
                 borderRadius: '4px',
                 textAlign: 'center',
-                marginBottom: '16px',
+                marginBottom: '14px',
                 boxShadow: '0 2px 8px rgba(0,0,0,0.2)',
               }}
             >
-              <div style={{ fontSize: '10px', fontWeight: 800, letterSpacing: '0.05em', marginBottom: '2px' }}>
-                BABY BLOOM
-              </div>
-              <div style={{ fontSize: '12px', fontWeight: 700, marginBottom: '6px' }}>
+              {showLabelStore && (
+                <div style={{ fontSize: '10px', fontWeight: 800, letterSpacing: '0.05em', marginBottom: '2px' }}>
+                  BABY BLOOM
+                </div>
+              )}
+              <div style={{ fontSize: '12px', fontWeight: 700, marginBottom: '2px' }}>
                 {printRow.product_name}
               </div>
+              {showLabelVariant && printRow.variant_name && (
+                <div style={{ fontSize: '10px', color: '#334155', marginBottom: '4px' }}>
+                  {printRow.variant_name}
+                  {printRow.pack_quantity > 1 ? ` · Pack of ${printRow.pack_quantity}` : ''}
+                </div>
+              )}
               <div
                 dangerouslySetInnerHTML={{
-                  __html: generateBarcodeSvg(printRow.barcode, {
-                    height: 44,
-                    fontSize: 10,
-                    showText: true,
-                  }),
+                  __html: printBarcodeSvg,
                 }}
                 style={{ display: 'flex', justifyContent: 'center' }}
               />
-              <div style={{ fontSize: '13px', fontWeight: 900, marginTop: '6px' }}>
-                LKR {printRow.retail_price?.toLocaleString() || '0.00'}
+              {showLabelPrice && (
+                <div style={{ fontSize: '13px', fontWeight: 900, marginTop: '4px' }}>
+                  LKR {printRow.retail_price?.toLocaleString('en-LK', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) || '0.00'}
+                </div>
+              )}
+            </div>
+
+            {/* Number of Pieces / Copies */}
+            <div style={{ marginBottom: '12px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' }}>
+                <label style={{ fontSize: '12px', fontWeight: 700, color: '#e2e8f0' }}>
+                  Number of Pieces / Labels:
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={500}
+                  value={printCopies}
+                  onChange={(e) => setPrintCopies(Math.max(1, Math.min(500, parseInt(e.target.value, 10) || 1)))}
+                  style={{
+                    width: '90px',
+                    backgroundColor: '#0c2e2a',
+                    border: '1px solid #164e48',
+                    borderRadius: '4px',
+                    color: '#ffffff',
+                    padding: '6px 10px',
+                    textAlign: 'center',
+                    fontSize: '13px',
+                    fontWeight: 700,
+                    outline: 'none',
+                  }}
+                />
+              </div>
+              <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                {[1, 5, 10, 20, 50, 100].map((qty) => (
+                  <button
+                    key={qty}
+                    type="button"
+                    onClick={() => setPrintCopies(qty)}
+                    style={{
+                      padding: '4px 10px',
+                      borderRadius: '4px',
+                      fontSize: '11px',
+                      fontWeight: 700,
+                      border: '1px solid #164e48',
+                      backgroundColor: printCopies === qty ? '#0d9488' : '#0c2e2a',
+                      color: '#ffffff',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {qty} pcs
+                  </button>
+                ))}
               </div>
             </div>
 
-            {/* Copies control */}
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '18px' }}>
-              <label style={{ fontSize: '12px', fontWeight: 700, color: '#e2e8f0' }}>Number of Copies:</label>
-              <input
-                type="number"
-                min="1"
-                max="100"
-                value={printCopies}
-                onChange={(e) => setPrintCopies(Math.max(1, parseInt(e.target.value, 10) || 1))}
+            {/* Layout Selector */}
+            <div style={{ marginBottom: '12px' }}>
+              <label style={{ display: 'block', fontSize: '11px', fontWeight: 700, color: '#94a3b8', marginBottom: '4px' }}>
+                LABEL PAPER / LAYOUT
+              </label>
+              <select
+                value={printLayout}
+                onChange={(e) => setPrintLayout(e.target.value as 'a4_3col' | 'thermal_50x25' | 'thermal_38x25')}
                 style={{
-                  width: '80px',
+                  width: '100%',
                   backgroundColor: '#0c2e2a',
                   border: '1px solid #164e48',
                   borderRadius: '4px',
                   color: '#ffffff',
-                  padding: '6px 10px',
-                  textAlign: 'center',
-                  fontSize: '13px',
-                  fontWeight: 700,
+                  padding: '7px 10px',
+                  fontSize: '12px',
+                  fontWeight: 600,
                   outline: 'none',
                 }}
-              />
+              >
+                <option value="a4_3col">A4 Sticker Sheet (3 Columns · Multi-Label Grid)</option>
+                <option value="thermal_50x25">Thermal Label Roll (50mm × 25mm)</option>
+                <option value="thermal_38x25">Compact Thermal Roll (38mm × 25mm)</option>
+              </select>
+            </div>
+
+            {/* Label Fields Toggles */}
+            <div style={{ display: 'flex', gap: '14px', flexWrap: 'wrap', marginBottom: '16px', fontSize: '11px', color: '#cbd5e1' }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: '5px', cursor: 'pointer' }}>
+                <input type="checkbox" checked={showLabelStore} onChange={(e) => setShowLabelStore(e.target.checked)} />
+                Store Name
+              </label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: '5px', cursor: 'pointer' }}>
+                <input type="checkbox" checked={showLabelVariant} onChange={(e) => setShowLabelVariant(e.target.checked)} />
+                Variant / Pack
+              </label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: '5px', cursor: 'pointer' }}>
+                <input type="checkbox" checked={showLabelPrice} onChange={(e) => setShowLabelPrice(e.target.checked)} />
+                Retail Price
+              </label>
             </div>
 
             {/* Action Buttons */}
@@ -996,7 +1089,7 @@ export const ProductBarcodesPage: React.FC = () => {
                   gap: '6px',
                 }}
               >
-                <Printer size={16} /> PRINT NOW
+                <Printer size={16} /> PRINT {printCopies} {printCopies === 1 ? 'LABEL' : 'LABELS'}
               </button>
               <button
                 type="button"
@@ -1015,6 +1108,83 @@ export const ProductBarcodesPage: React.FC = () => {
                 CLOSE
               </button>
             </div>
+          </div>
+        </div>
+      )}
+      </div>
+
+      {/* ── DEDICATED PRINT SHEET (HIDDEN ON SCREEN, RENDERS EXACT COPIES) ───── */}
+      {printRow && (
+        <div className="barcode-print-sheet" style={{ backgroundColor: '#ffffff', color: '#000000' }}>
+          <div
+            style={{
+              display: printLayout === 'a4_3col' ? 'grid' : 'flex',
+              gridTemplateColumns: printLayout === 'a4_3col' ? 'repeat(3, minmax(0, 1fr))' : undefined,
+              flexDirection: printLayout === 'a4_3col' ? undefined : 'column',
+              gap: printLayout === 'a4_3col' ? '3mm' : '2mm',
+              backgroundColor: '#ffffff',
+              color: '#000000',
+            }}
+          >
+            {Array.from({ length: Math.max(1, Math.min(500, printCopies)) }).map((_, idx) => (
+              <div
+                key={`barcode-copy-${idx}`}
+                className="print-single-label"
+                style={{
+                  width:
+                    printLayout === 'thermal_50x25'
+                      ? '50mm'
+                      : printLayout === 'thermal_38x25'
+                      ? '38mm'
+                      : '100%',
+                  minHeight: printLayout === 'a4_3col' ? '30mm' : '24mm',
+                  border: '1px dashed #cbd5e1',
+                  padding: '2mm',
+                  textAlign: 'center',
+                  backgroundColor: '#ffffff',
+                  color: '#000000',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  justifyContent: 'center',
+                  alignItems: 'center',
+                  pageBreakInside: 'avoid',
+                  breakInside: 'avoid',
+                }}
+              >
+                {showLabelStore && (
+                  <div style={{ fontSize: '7pt', fontWeight: 800, letterSpacing: '0.05em', color: '#000000' }}>
+                    BABY BLOOM
+                  </div>
+                )}
+                <div
+                  style={{
+                    fontSize: printLayout === 'thermal_38x25' ? '7.5pt' : '8.5pt',
+                    fontWeight: 700,
+                    lineHeight: 1.15,
+                    color: '#000000',
+                    marginBottom: '1px',
+                  }}
+                >
+                  {printRow.product_name}
+                </div>
+                {showLabelVariant && printRow.variant_name && (
+                  <div style={{ fontSize: '6.5pt', color: '#000000', marginBottom: '2px' }}>
+                    {printRow.variant_name}
+                    {printRow.pack_quantity > 1 ? ` (Pack ${printRow.pack_quantity})` : ''}
+                  </div>
+                )}
+                <div
+                  className="p-barcode"
+                  dangerouslySetInnerHTML={{ __html: printBarcodeSvg }}
+                  style={{ display: 'flex', justifyContent: 'center', width: '100%' }}
+                />
+                {showLabelPrice && (
+                  <div style={{ fontSize: '9pt', fontWeight: 900, color: '#000000', marginTop: '1px' }}>
+                    LKR {printRow.retail_price?.toLocaleString('en-LK', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) || '0.00'}
+                  </div>
+                )}
+              </div>
+            ))}
           </div>
         </div>
       )}

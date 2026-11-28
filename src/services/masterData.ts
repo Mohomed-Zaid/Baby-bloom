@@ -304,8 +304,26 @@ export async function createMasterRecord(tableName: MasterTable, values: Record<
   }
   const companyId = await currentCompanyId()
   try {
+    const payload: Record<string, unknown> = { ...values, company_id: companyId }
+    const isUuid = (v: unknown) =>
+      typeof v === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v)
+    if (payload.branch_id !== undefined && !isUuid(payload.branch_id)) {
+      const { data: firstBranch } = await requireSupabase()
+        .from('branches')
+        .select('id')
+        .eq('is_active', true)
+        .order('name')
+        .limit(1)
+        .maybeSingle()
+      const fb = firstBranch as unknown as { id?: string } | null
+      if (fb?.id && isUuid(fb.id)) {
+        payload.branch_id = fb.id
+      } else {
+        delete payload.branch_id
+      }
+    }
     const { data, error } = await table(tableName)
-      .insert({ ...values, company_id: companyId } as never)
+      .insert(payload as never)
       .select('id').single()
     if (!error && data) return (data as unknown as { id: string }).id
   } catch { }
