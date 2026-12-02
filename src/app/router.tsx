@@ -61,6 +61,14 @@ import { StockAdjustmentPage } from '../pages/StockAdjustmentPage'
 import { DamagedStockPage } from '../pages/DamagedStockPage'
 import { StockWriteOffPage } from '../pages/StockWriteOffPage'
 import { CustomerBalancesPage } from '../pages/CustomerBalancesPage'
+import { SalesReportsPage } from '../pages/SalesReportsPage'
+import { ProfitLossReportPage } from '../pages/ProfitLossReportPage'
+import { PurchaseReportsPage } from '../pages/PurchaseReportsPage'
+import { InventoryReportsPage } from '../pages/InventoryReportsPage'
+import { CustomerReportsPage } from '../pages/CustomerReportsPage'
+import { SupplierReportsPage } from '../pages/SupplierReportsPage'
+import { StaffReportsPage } from '../pages/StaffReportsPage'
+import { AuditReportsPage } from '../pages/AuditReportsPage'
 
 const masterPages: ReadonlyArray<readonly [string, string]> = []
 
@@ -82,7 +90,7 @@ const implementedPrefixes = [
   '/inventory/low-stock','/inventory/stock-movement','/inventory/valuation','/inventory/generate-barcode',
   '/sales/pos','/sales/new-create','/sales/invoices','/sales/held','/sales/returns','/sales/new-return','/sales/refunds','/invoice/refunds',
   '/sales/orders','/sales/new-order',
-  '/admin/staff','/create/staff',
+  '/staff','/admin/staff','/create/staff',
   '/inventory/customer-orders','/inventory/order-delivery','/inventory/transfers/in-transit',
   '/pos/shift','/invoice/shift-and-cash-drawer',
   '/finance/petty-cash','/finance/petty-cash-vouchers',
@@ -95,6 +103,14 @@ const implementedPrefixes = [
   '/create/user-privilege','/create/branch-details','/create/cheque-book-and-card','/create/journal',
   '/finance/journal-entry','/finance/cheque-administration','/finance/credit-and-debit-note',
   '/reports/finance-reports','/reports/accounting-reports','/reports/day-book-balance','/finance/day-book-balance',
+  '/reports/profit-reports','/reports/profit-loss',
+  '/reports/sales-reports','/reports/sales','/sales/reports','/sales-reports',
+  '/reports/purchase-reports','/reports/purchases','/purchases/reports','/purchase-reports',
+  '/reports/inventory-reports','/reports/inventory','/inventory/reports','/inventory-reports',
+  '/reports/customer-reports','/reports/customers','/customers/reports','/customer-reports',
+  '/reports/supplier-reports','/reports/suppliers','/suppliers/reports','/vendors/reports','/supplier-reports',
+  '/reports/staff-reports','/reports/staff','/staff/reports','/staff-reports',
+  '/reports/audit-reports','/reports/audit','/audit/reports','/audit-reports',
   '/extras/shortcut-keys','/extras/price-check','/extras/barcode-labels','/extras/price-change',
   '/extras/backup-and-restore','/extras/system-settings',
   ...masterPages.map(([path]) => `/${path}`),
@@ -109,9 +125,9 @@ export const router = createBrowserRouter([
       { index: true, element: <Navigate to="/dashboard" replace /> },
       { path: 'dashboard', element: <DashboardPage /> },
       { path: 'customers', element: <CustomersPage /> },
-      { path: 'customers/balances', element: <CustomerBalancesPage mode="balances" /> },
+      { path: 'customers/balances/:customerId?', element: <CustomerBalancesPage mode="balances" /> },
       { path: 'customers/statement', element: <CustomerBalancesPage mode="statement" /> },
-      { path: 'finance/customer-balances', element: <CustomerBalancesPage mode="balances" /> },
+      { path: 'finance/customer-balances/:customerId?', element: <CustomerBalancesPage mode="balances" /> },
       { path: 'vendors/:id?', element: <VendorsPage /> },
       { path: 'create/vendor', element: <VendorsPage /> },
       { path: 'products/:id?', element: <ProductsPage /> },
@@ -203,9 +219,9 @@ export const router = createBrowserRouter([
       { path: 'purchases/returns', element: <PurchaseReturnsPage /> },
       { path: 'supplier-credits', element: <PurchaseReturnsPage /> },
       { path: 'supplier-payments', element: <SupplierAccountsPage mode='payments' /> },
-      { path: 'suppliers/balances', element: <SupplierAccountsPage mode='balances' /> },
+      { path: 'suppliers/balances/:vendorId?', element: <SupplierAccountsPage mode='balances' /> },
       { path: 'suppliers/statement', element: <SupplierAccountsPage mode='statement' /> },
-      { path: 'finance/supplier-balances', element: <SupplierAccountsPage mode='balances' /> },
+      { path: 'finance/supplier-balances/:vendorId?', element: <SupplierAccountsPage mode='balances' /> },
       { path: 'finance/supplier-statement', element: <SupplierAccountsPage mode='statement' /> },
       // Sales routes
       { path: 'sales/pos', element: <PosInvoicePage /> },
@@ -295,6 +311,37 @@ export const router = createBrowserRouter([
       { path: 'finance/day-book-balance', element: <DayBookBalanceReportPage /> },
       { path: 'day-book-balance', element: <DayBookBalanceReportPage /> },
       { path: 'reports/accounting-reports', element: <FinancialReportsPage /> },
+      { path: 'reports/profit-reports', element: <ProfitLossReportPage /> },
+      { path: 'reports/profit-loss', element: <ProfitLossReportPage /> },
+      { path: 'reports/sales-reports', element: <SalesReportsPage /> },
+      { path: 'reports/sales', element: <SalesReportsPage /> },
+      { path: 'sales/reports', element: <SalesReportsPage /> },
+      { path: 'sales-reports', element: <SalesReportsPage /> },
+      { path: 'reports/purchase-reports', element: <PurchaseReportsPage /> },
+      { path: 'reports/purchases', element: <PurchaseReportsPage /> },
+      { path: 'purchases/reports', element: <PurchaseReportsPage /> },
+      { path: 'purchase-reports', element: <PurchaseReportsPage /> },
+      { path: 'reports/inventory-reports', element: <InventoryReportsPage /> },
+      { path: 'reports/inventory', element: <InventoryReportsPage /> },
+      { path: 'inventory/reports', element: <InventoryReportsPage /> },
+      { path: 'inventory-reports', element: <InventoryReportsPage /> },
+      { path: 'reports/customer-reports', element: <CustomerReportsPage /> },
+      { path: 'reports/customers', element: <CustomerReportsPage /> },
+      { path: 'customers/reports', element: <CustomerReportsPage /> },
+      { path: 'customer-reports', element: <CustomerReportsPage /> },
+      { path: 'reports/supplier-reports', element: <SupplierReportsPage /> },
+      { path: 'reports/suppliers', element: <SupplierReportsPage /> },
+      { path: 'suppliers/reports', element: <SupplierReportsPage /> },
+      { path: 'vendors/reports', element: <SupplierReportsPage /> },
+      { path: 'supplier-reports', element: <SupplierReportsPage /> },
+      { path: 'reports/staff-reports', element: <StaffReportsPage /> },
+      { path: 'reports/staff', element: <StaffReportsPage /> },
+      { path: 'staff/reports', element: <StaffReportsPage /> },
+      { path: 'staff-reports', element: <StaffReportsPage /> },
+      { path: 'reports/audit-reports', element: <AuditReportsPage /> },
+      { path: 'reports/audit', element: <AuditReportsPage /> },
+      { path: 'audit/reports', element: <AuditReportsPage /> },
+      { path: 'audit-reports', element: <AuditReportsPage /> },
       // Document Number Sequences
       { path: 'number-sequences', element: <NumberSequencesPage /> },
       // Phase 13 Core Financial Engine & Subledgers

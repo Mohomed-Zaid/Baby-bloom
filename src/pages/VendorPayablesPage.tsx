@@ -35,7 +35,17 @@ import {
   fetchSupplierPaymentsHistory,
   fetchBankAccountsLookup,
 } from '../services/financeService'
+import { createCheque, fetchCheques } from '../services/bankingService'
 import { fetchBranchesLookup } from '../services/orderService'
+import {
+  ChequePayablesEditor,
+  type ChequePayableLine,
+} from '../components/purchasing/ChequePayablesEditor'
+import {
+  findDuplicateChequeNumbers,
+  isChequeLineValid,
+  validateChequeLines,
+} from '../lib/sriLankaBanks'
 import { formatLkr } from '../lib/currency'
 import { colomboNow, formatBusinessDate } from '../lib/dates'
 import { getErrorMessage } from '../lib/errors'
@@ -108,11 +118,13 @@ export function VendorPayablesPage() {
   const [branchId, setBranchId] = useState(activeBranchId || '')
   const [selectedPurchaseId, setSelectedPurchaseId] = useState('')
   const [paymentDate, setPaymentDate] = useState(colomboNow().format('YYYY-MM-DD'))
-  const [paymentMethod, setPaymentMethod] = useState<'cash' | 'bank' | 'card' | 'cheque' | 'online'>('cash')
+  const [paymentMethod, setPaymentMethod] = useState<'cash' | 'cheque' | 'bank' | 'other'>('cash')
+  const [otherSubMethod, setOtherSubMethod] = useState<'other' | 'card' | 'online'>('other')
   const [amount, setAmount] = useState<number>(0)
   const [bankAccountId, setBankAccountId] = useState('')
   const [referenceNumber, setReferenceNumber] = useState('')
   const [notes, setNotes] = useState('')
+  const [chequeLines, setChequeLines] = useState<ChequePayableLine[]>([])
 
   // Printable Payment Voucher Modal
   const [printedVoucher, setPrintedVoucher] = useState<SupplierPaymentHistoryItem | null>(null)
@@ -166,6 +178,30 @@ export function VendorPayablesPage() {
     refetchOnMount: 'always',
   })
 
+  // Existing Outbound Cheques (for duplicate cheque validation matching Shayan Kids Care)
+  const { data: outboundCheques } = useQuery({
+    queryKey: ['outbound-cheques-lookup'],
+    queryFn: () => fetchCheques({ direction: 'outbound' }),
+    enabled: isPaymentModalOpen,
+  })
+
+  const usedChequeNumbers = useMemo(() => {
+    const used = new Set<string>()
+    for (const c of outboundCheques || []) {
+      if (c.cheque_number && c.status !== 'cancelled') {
+        used.add(String(c.cheque_number).trim())
+      }
+    }
+    return used
+  }, [outboundCheques])
+
+  const isAllChequesValid = useMemo(() => {
+    if (chequeLines.length === 0) return false
+    const dupes = findDuplicateChequeNumbers(chequeLines.map((c) => c.chequeNumber))
+    if (dupes.size > 0) return false
+    return chequeLines.every((c) => isChequeLineValid(c, usedChequeNumbers))
+  }, [chequeLines, usedChequeNumbers])
+
   const selectedVendor = useMemo(() => {
     return payables?.find((v) => v.vendor_id === selectedVendorId) || null
   }, [payables, selectedVendorId])
@@ -180,6 +216,7 @@ export function VendorPayablesPage() {
       payment_method: 'cash' | 'bank' | 'card' | 'cheque' | 'online'
       amount: number
       bank_account_id?: string
+      cheque_id?: string
       reference_number?: string
       notes?: string
     }) => createAndPostSupplierPayment(payload),
@@ -196,9 +233,11 @@ export function VendorPayablesPage() {
       queryClient.invalidateQueries({ queryKey: ['report-trial-balance'] })
       queryClient.invalidateQueries({ queryKey: ['cash-bank-ledger'] })
       queryClient.invalidateQueries({ queryKey: ['day-book-balance-report'] })
+      queryClient.invalidateQueries({ queryKey: ['outbound-cheques-lookup'] })
       queryClient.invalidateQueries({ queryKey: ['cheques'] })
       queryClient.invalidateQueries({ queryKey: ['audit-trail'] })
       queryClient.invalidateQueries({ queryKey: ['dashboard-summary'] })
+      queryClient.invalidateQueries({ queryKey: ['executive-dashboard'] })
       void logSystemAction({
         branchId: branchId || activeBranchId,
         eventType: 'other',
@@ -302,26 +341,31 @@ export function VendorPayablesPage() {
   }, [paymentsHistory, paymentMethodFilter, paymentSearch])
 
   const handleOpenPaymentModal = (vendorId?: string) => {
+    const today = colomboNow().format('YYYY-MM-DD')
     const vid = vendorId || ''
     setSelectedVendorId(vid)
     setBranchId(activeBranchId || (branches?.[0]?.id ?? ''))
     setSelectedPurchaseId('')
-    setPaymentDate(colomboNow().format('YYYY-MM-DD'))
+    setPaymentDate(today)
     setPaymentMethod('cash')
+    setOtherSubMethod('other')
     setBankAccountId('')
     setReferenceNumber('')
     setNotes('')
 
-    if (vid && payables) {
-      const targetVendor = payables.find((v) => v.vendor_id === vid)
-      if (targetVendor) {
-        setAmount(Math.max(0, Number(targetVendor.total_outstanding)))
-      } else {
-        setAmount(0)
-      }
-    } else {
-      setAmount(0)
-    }
+    const targetVendor = vid && payables ? payables.find((v) => v.vendor_id === vid) : undefined
+    const initAmt = targetVendor ? Math.max(0, Number(targetVendor.total_outstanding)) : 0
+    setAmount(initAmt)
+    setChequeLines([
+      {
+        id: `chq-vp-${Date.now()}`,
+        chequeDate: today,
+        chequeNumber: '',
+        amount: initAmt,
+        bankCode: '',
+        bankName: '',
+      },
+    ])
 
     setIsPaymentModalOpen(true)
   }
@@ -332,11 +376,14 @@ export function VendorPayablesPage() {
       const match = unpaidPurchases.find((p) => p.id === purchaseId)
       if (match) {
         setAmount(Number(match.balance_amount))
+        if (chequeLines.length === 1 && chequeLines[0]) {
+          setChequeLines([{ ...chequeLines[0], amount: Number(match.balance_amount) }])
+        }
       }
     }
   }
 
-  const handleFormSubmit = (e: React.FormEvent) => {
+  const handleFormSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!selectedVendorId) {
       showToast('Please select a supplier.', 'error')
@@ -347,29 +394,78 @@ export function VendorPayablesPage() {
       showToast('Please select a disbursing branch.', 'error')
       return
     }
+
+    if (paymentMethod === 'cheque') {
+      const validation = validateChequeLines(chequeLines, usedChequeNumbers)
+      if (!validation.valid) {
+        showToast(validation.error || 'Please check cheque details.', 'error')
+        return
+      }
+
+      try {
+        for (const line of chequeLines) {
+          const createdCheque = await createCheque({
+            branch_id: targetBranchId,
+            direction: 'outbound',
+            bank_account_id: bankAccountId || undefined,
+            cheque_number: line.chequeNumber.trim(),
+            payee_payor_name: selectedVendor?.vendor_name || 'Supplier',
+            bank_name: line.bankName.trim() || undefined,
+            amount: Number(line.amount),
+            issue_date: paymentDate,
+            due_date: line.chequeDate || paymentDate,
+            notes: notes || `Supplier cheque payment (${line.bankCode || 'Outward'})`,
+          }).catch(() => null)
+
+          await paymentMutation.mutateAsync({
+            branch_id: targetBranchId,
+            vendor_id: selectedVendorId,
+            purchase_id: selectedPurchaseId || undefined,
+            payment_date: line.chequeDate || paymentDate,
+            payment_method: 'cheque',
+            amount: Number(line.amount),
+            bank_account_id: bankAccountId || undefined,
+            cheque_id: createdCheque?.id,
+            reference_number: line.chequeNumber.trim(),
+            notes:
+              notes ||
+              `Payable cheque ${line.chequeNumber.trim()}${line.bankName ? ` (${line.bankName})` : ''}`,
+          })
+        }
+      } catch {
+        // Error handled by mutation onError toast
+      }
+      return
+    }
+
     if (amount <= 0) {
       showToast('Payment amount must be greater than 0.', 'error')
       return
     }
-    if ((paymentMethod === 'bank' || paymentMethod === 'online') && !bankAccountId) {
+    if (paymentMethod === 'bank' && !bankAccountId) {
       showToast('Please select a company bank account.', 'error')
       return
     }
-    if (paymentMethod === 'cheque' && !referenceNumber.trim()) {
-      showToast('Please enter the cheque reference number.', 'error')
-      return
-    }
+
+    const resolvedMethod: 'cash' | 'bank' | 'card' | 'cheque' | 'online' =
+      paymentMethod === 'other'
+        ? otherSubMethod === 'card'
+          ? 'card'
+          : 'online'
+        : paymentMethod
+    const methodLabel =
+      paymentMethod === 'other' && otherSubMethod === 'other' ? '[Other] ' : ''
 
     paymentMutation.mutate({
       branch_id: targetBranchId,
       vendor_id: selectedVendorId,
       purchase_id: selectedPurchaseId || undefined,
       payment_date: paymentDate,
-      payment_method: paymentMethod,
+      payment_method: resolvedMethod,
       amount,
       bank_account_id: bankAccountId || undefined,
       reference_number: referenceNumber || undefined,
-      notes: notes || undefined,
+      notes: notes ? notes : methodLabel ? `${methodLabel}Supplier settlement` : undefined,
     })
   }
 
@@ -1242,8 +1338,18 @@ export function VendorPayablesPage() {
                       setSelectedVendorId(vid)
                       setSelectedPurchaseId('')
                       const v = payables?.find((item) => item.vendor_id === vid)
-                      if (v) setAmount(Math.max(0, Number(v.total_outstanding)))
-                      else setAmount(0)
+                      const nextAmt = v ? Math.max(0, Number(v.total_outstanding)) : 0
+                      setAmount(nextAmt)
+                      setChequeLines([
+                        {
+                          id: `chq-vp-${Date.now()}`,
+                          chequeDate: paymentDate,
+                          chequeNumber: '',
+                          amount: nextAmt,
+                          bankCode: '',
+                          bankName: '',
+                        },
+                      ])
                     }}
                     className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white focus:outline-none focus:border-[#38d4c5]"
                     required
@@ -1294,8 +1400,8 @@ export function VendorPayablesPage() {
                 </div>
               )}
 
-              {/* Linked Purchase (Optional) */}
-              {selectedVendorId && (
+              {/* Linked Purchase (Optional for non-cheque; cheque editor shows table directly) */}
+              {selectedVendorId && paymentMethod !== 'cheque' && (
                 <div>
                   <div className="flex items-center justify-between mb-1">
                     <label className="text-xs font-semibold text-[#8fa89e]">
@@ -1322,7 +1428,7 @@ export function VendorPayablesPage() {
               )}
 
               {/* Payment Date & Method */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="space-y-3">
                 <div>
                   <label className="block text-xs font-semibold text-[#8fa89e] mb-1">
                     Payment Date <span className="text-[#fb7185]">*</span>
@@ -1337,119 +1443,179 @@ export function VendorPayablesPage() {
                 </div>
 
                 <div>
+                  <label className="block text-xs font-semibold text-[#8fa89e] mb-1.5">
+                    Method <span className="text-[#fb7185]">*</span>
+                  </label>
+                  <div className="grid grid-cols-4 gap-2">
+                    {(
+                      [
+                        ['cash', 'CASH'],
+                        ['cheque', 'CHEQUE'],
+                        ['bank', 'BANK'],
+                        ['other', 'OTHER'],
+                      ] as const
+                    ).map(([mKey, label]) => {
+                      const isActive = paymentMethod === mKey
+                      return (
+                        <button
+                          key={mKey}
+                          type="button"
+                          onClick={() => {
+                            setPaymentMethod(mKey)
+                            if (mKey === 'cheque' && chequeLines.length === 0) {
+                              setChequeLines([
+                                {
+                                  id: `chq-vp-${Date.now()}`,
+                                  chequeDate: paymentDate,
+                                  chequeNumber: '',
+                                  amount: amount || Math.max(0, Number(selectedVendor?.total_outstanding || 0)),
+                                  bankCode: '',
+                                  bankName: '',
+                                },
+                              ])
+                            }
+                          }}
+                          className={`py-2 rounded-lg text-xs font-bold border transition cursor-pointer ${
+                            isActive
+                              ? 'bg-emerald-950/90 border-emerald-400 text-emerald-300 shadow-inner'
+                              : 'bg-[#041917] border-[#164e48] text-[#a0c4c0] hover:text-white hover:bg-[#0c2e2a]'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              {/* OTHER Type Sub-Method Selector (Matching Shayan Kids Care) */}
+              {paymentMethod === 'other' && (
+                <div>
                   <label className="block text-xs font-semibold text-[#8fa89e] mb-1">
-                    Payment Method <span className="text-[#fb7185]">*</span>
+                    Type
                   </label>
                   <select
-                    value={paymentMethod}
-                    onChange={(e) =>
-                      setPaymentMethod(e.target.value as 'cash' | 'bank' | 'card' | 'cheque' | 'online')
-                    }
+                    value={otherSubMethod}
+                    onChange={(e) => setOtherSubMethod(e.target.value as 'other' | 'card' | 'online')}
                     className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white focus:outline-none focus:border-[#38d4c5]"
                   >
-                    <option value="cash">Cash in Hand</option>
-                    <option value="bank">Bank Transfer / Wire</option>
-                    <option value="cheque">Cheque</option>
-                    <option value="card">Company Debit / Credit Card</option>
-                    <option value="online">Online Payment</option>
+                    <option value="other">Other</option>
+                    <option value="card">Card</option>
+                    <option value="online">Online Transfer</option>
                   </select>
                 </div>
-              </div>
+              )}
 
-              {/* Amount & Bank Account */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <div className="flex items-center justify-between mb-1">
-                    <label className="text-xs font-semibold text-[#8fa89e]">
-                      Payment Amount (LKR) <span className="text-[#fb7185]">*</span>
-                    </label>
-                    {selectedVendor && (
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => setAmount(Math.max(0, Number(selectedVendor.total_outstanding)))}
-                          className="text-[10px] text-[#38d4c5] hover:underline cursor-pointer"
-                        >
-                          Full Balance
-                        </button>
-                        {Number(selectedVendor.overdue_amount) > 0 && (
-                          <button
-                            type="button"
-                            onClick={() => setAmount(Number(selectedVendor.overdue_amount))}
-                            className="text-[10px] text-[#fb7185] hover:underline cursor-pointer"
-                          >
-                            Overdue Only
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                  <input
-                    type="number"
-                    step="0.01"
-                    min="0.01"
-                    value={amount || ''}
-                    onChange={(e) => setAmount(Number(e.target.value))}
-                    className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white font-mono font-bold focus:outline-none focus:border-[#38d4c5]"
-                    placeholder="0.00"
-                    required
-                  />
-                </div>
-
-                {/* Bank Account (Conditional) */}
-                {['bank', 'card', 'online', 'cheque'].includes(paymentMethod) ? (
-                  <div>
-                    <label className="block text-xs font-semibold text-[#8fa89e] mb-1">
-                      Paying Bank Account <span className="text-[#fb7185]">*</span>
-                    </label>
-                    <select
-                      value={bankAccountId}
-                      onChange={(e) => setBankAccountId(e.target.value)}
-                      className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white focus:outline-none focus:border-[#38d4c5]"
-                      required
-                    >
-                      <option value="">Select Bank Account</option>
-                      {bankAccounts?.map((ba) => (
-                        <option key={ba.id} value={ba.id}>
-                          {ba.bank_name ? `${ba.bank_name} - ` : ''}
-                          {ba.account_name} ({ba.account_number})
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                ) : (
-                  <div>
-                    <label className="block text-xs font-semibold text-[#8fa89e] mb-1">
-                      Reference / Memo
-                    </label>
-                    <input
-                      type="text"
-                      placeholder="Receipt or voucher memo"
-                      value={referenceNumber}
-                      onChange={(e) => setReferenceNumber(e.target.value)}
-                      className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white focus:outline-none focus:border-[#38d4c5]"
-                    />
-                  </div>
-                )}
-              </div>
-
-              {/* Cheque / Transaction Ref (if bank/card/cheque) */}
-              {['bank', 'card', 'online', 'cheque'].includes(paymentMethod) && (
+              {/* BANK Account Selector (Matching Shayan Kids Care) */}
+              {paymentMethod === 'bank' && (
                 <div>
                   <label className="block text-xs font-semibold text-[#8fa89e] mb-1">
-                    {paymentMethod === 'cheque' ? 'Cheque Number *' : 'Transaction / Reference Number'}
+                    Paying Bank Account <span className="text-[#fb7185]">*</span>
                   </label>
-                  <input
-                    type="text"
-                    placeholder={
-                      paymentMethod === 'cheque' ? 'e.g. CHQ-99210' : 'e.g. TXN-491 or Wire Reference'
-                    }
-                    value={referenceNumber}
-                    onChange={(e) => setReferenceNumber(e.target.value)}
+                  <select
+                    value={bankAccountId}
+                    onChange={(e) => setBankAccountId(e.target.value)}
                     className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white focus:outline-none focus:border-[#38d4c5]"
-                    required={paymentMethod === 'cheque'}
-                  />
+                    required
+                  >
+                    <option value="">Select bank</option>
+                    {bankAccounts?.map((ba) => (
+                      <option key={ba.id} value={ba.id}>
+                        {ba.bank_name ? `${ba.bank_name} - ` : ''}
+                        {ba.account_name} ({ba.account_number})
+                      </option>
+                    ))}
+                  </select>
                 </div>
+              )}
+
+              {/* Multi-Cheque Editor OR Standard Amount & Reference Inputs */}
+              {paymentMethod === 'cheque' ? (
+                <ChequePayablesEditor
+                  cheques={chequeLines}
+                  onChange={setChequeLines}
+                  defaultDate={paymentDate}
+                  totalOutstandingTarget={Math.max(0, Number(selectedVendor?.total_outstanding || 0))}
+                  outstandingPurchases={(unpaidPurchases || []).map((p) => ({
+                    id: p.id,
+                    purchase_number: p.purchase_number,
+                    purchase_date: p.purchase_date,
+                    grand_total: Number(p.grand_total || 0),
+                    paid_amount: Math.max(0, Number(p.grand_total || 0) - Number(p.balance_amount || 0)),
+                    balance_amount: Number(p.balance_amount || 0),
+                  }))}
+                  selectedPurchaseId={selectedPurchaseId}
+                  onSelectPurchaseId={(pid) => handlePurchaseSelect(pid)}
+                  bankAccounts={bankAccounts || []}
+                  selectedBankAccountId={bankAccountId}
+                  onSelectBankAccountId={setBankAccountId}
+                  usedChequeNumbers={usedChequeNumbers}
+                />
+              ) : (
+                <>
+                  {/* Amount & Reference */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="text-xs font-semibold text-[#8fa89e]">
+                          Amount (LKR) <span className="text-[#fb7185]">*</span>
+                        </label>
+                        {selectedVendor && (
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setAmount(Math.max(0, Number(selectedVendor.total_outstanding)))}
+                              className="text-[10px] text-[#38d4c5] hover:underline cursor-pointer"
+                            >
+                              Full Balance
+                            </button>
+                            {Number(selectedVendor.overdue_amount) > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setAmount(Number(selectedVendor.overdue_amount))}
+                                className="text-[10px] text-[#fb7185] hover:underline cursor-pointer"
+                              >
+                                Overdue Only
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0.01"
+                        value={amount || ''}
+                        onChange={(e) => setAmount(Number(e.target.value))}
+                        placeholder="0.00"
+                        className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white font-mono font-bold focus:outline-none focus:border-[#38d4c5]"
+                        required
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-[#8fa89e] mb-1">
+                        Reference
+                      </label>
+                      <input
+                        type="text"
+                        placeholder={
+                          paymentMethod === 'bank'
+                            ? 'Transfer / deposit slip ref'
+                            : paymentMethod === 'other' && otherSubMethod === 'card'
+                              ? 'Card slip / auth code'
+                              : paymentMethod === 'other'
+                                ? 'Payment reference / ID'
+                                : 'Voucher or receipt memo'
+                        }
+                        value={referenceNumber}
+                        onChange={(e) => setReferenceNumber(e.target.value)}
+                        className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white focus:outline-none focus:border-[#38d4c5]"
+                      />
+                    </div>
+                  </div>
+                </>
               )}
 
               {/* Notes */}
@@ -1477,7 +1643,11 @@ export function VendorPayablesPage() {
                 </button>
                 <button
                   type="submit"
-                  disabled={paymentMutation.isPending || amount <= 0 || !selectedVendorId}
+                  disabled={
+                    paymentMutation.isPending ||
+                    !selectedVendorId ||
+                    (paymentMethod === 'cheque' ? !isAllChequesValid : amount <= 0)
+                  }
                   className="px-5 py-2 rounded-xl text-xs font-bold text-[#021110] bg-gradient-to-r from-[#10b981] to-[#059669] hover:brightness-110 disabled:opacity-40 disabled:cursor-not-allowed shadow-md shadow-[#10b981]/20 flex items-center gap-2 transition cursor-pointer"
                 >
                   {paymentMutation.isPending ? (
@@ -1485,6 +1655,8 @@ export function VendorPayablesPage() {
                       <RefreshCw className="w-3.5 h-3.5 animate-spin" />
                       Posting...
                     </>
+                  ) : paymentMethod === 'cheque' ? (
+                    'Save Cheque Payment'
                   ) : (
                     'Post Supplier Settlement'
                   )}

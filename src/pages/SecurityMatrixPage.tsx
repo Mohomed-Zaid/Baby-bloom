@@ -87,8 +87,8 @@ export const SecurityMatrixPage: React.FC = () => {
     isFetching: fetchingMatrix,
     refetch,
   } = useQuery({
-    queryKey: ['security-matrix', selectedUserId],
-    queryFn: () => fetchUserPrivilegeMatrix(selectedUserId),
+    queryKey: ['security-matrix', selectedUserId, selectedStaff?.email || ''],
+    queryFn: () => fetchUserPrivilegeMatrix(selectedUserId, selectedStaff?.email),
     enabled: !!selectedUserId,
     staleTime: 0,
     refetchOnMount: 'always',
@@ -97,10 +97,10 @@ export const SecurityMatrixPage: React.FC = () => {
   // ── Single Toggle Mutation ────────────────────────────────────────────────
   const overrideMutation = useMutation({
     mutationFn: async ({ permissionId, isAllowed }: { permissionId: string; isAllowed: boolean | null }) => {
-      await toggleUserPermissionOverride(selectedUserId, permissionId, isAllowed)
+      await toggleUserPermissionOverride(selectedUserId, permissionId, isAllowed, selectedStaff?.email)
     },
     onSuccess: (_, variables) => {
-      queryClient.invalidateQueries({ queryKey: ['security-matrix', selectedUserId] })
+      queryClient.invalidateQueries({ queryKey: ['security-matrix', selectedUserId, selectedStaff?.email || ''] })
       queryClient.invalidateQueries({ queryKey: ['audit-trail'] })
       if (variables.isAllowed === true) notify('Override granted & applied live!')
       else if (variables.isAllowed === false) notify('Override revoked & applied live!')
@@ -114,10 +114,10 @@ export const SecurityMatrixPage: React.FC = () => {
   // ── Batch Toggle Mutation ─────────────────────────────────────────────────
   const batchOverrideMutation = useMutation({
     mutationFn: async ({ permissionIds, isAllowed }: { permissionIds: string[]; isAllowed: boolean | null }) => {
-      await batchSetUserPermissionOverrides(selectedUserId, permissionIds, isAllowed)
+      await batchSetUserPermissionOverrides(selectedUserId, permissionIds, isAllowed, selectedStaff?.email)
     },
     onSuccess: (_, variables) => {
-      queryClient.invalidateQueries({ queryKey: ['security-matrix', selectedUserId] })
+      queryClient.invalidateQueries({ queryKey: ['security-matrix', selectedUserId, selectedStaff?.email || ''] })
       queryClient.invalidateQueries({ queryKey: ['audit-trail'] })
       setShowResetConfirm(false)
       if (variables.isAllowed === true) notify(`Granted ${variables.permissionIds.length} permissions in module!`)

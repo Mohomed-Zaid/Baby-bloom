@@ -23,7 +23,7 @@ import {
 } from 'lucide-react'
 import { PageHeader } from '../components/common/PageHeader'
 import { useBranchStore } from '../stores/branchStore'
-import { fetchDashboardSummary, type UpcomingInwardCheque } from '../services/dashboardService'
+import { fetchDashboardSummary, type UpcomingPayableCheque } from '../services/dashboardService'
 import { transitionCheque } from '../services/bankingService'
 import { listLookup } from '../services/masterData'
 
@@ -34,8 +34,8 @@ export const DashboardPage: React.FC = () => {
   const branchName = useBranchStore((state) => state.branchName)
   const setBranch = useBranchStore((state) => state.setBranch)
 
-  const [depositCheque, setDepositCheque] = useState<UpcomingInwardCheque | null>(null)
-  const [depositDate, setDepositDate] = useState(new Date().toISOString().split('T')[0] || '')
+  const [clearCheque, setClearCheque] = useState<UpcomingPayableCheque | null>(null)
+  const [clearDate, setClearDate] = useState(new Date().toISOString().split('T')[0] || '')
 
   // Branches lookup
   const { data: branchList = [] } = useQuery({
@@ -55,13 +55,13 @@ export const DashboardPage: React.FC = () => {
     refetchInterval: 30000,
   })
 
-  // Deposit mutation
-  const depositMutation = useMutation({
+  // Clear payable cheque mutation
+  const clearChequeMutation = useMutation({
     mutationFn: async ({ id, date }: { id: string; date: string }) => {
-      await transitionCheque(id, 'deposited', { depositDate: date })
+      await transitionCheque(id, 'cleared', { clearDate: date })
     },
     onSuccess: () => {
-      setDepositCheque(null)
+      setClearCheque(null)
       void queryClient.invalidateQueries({ queryKey: ['executive-dashboard'] })
       void queryClient.invalidateQueries({ queryKey: ['cheques'] })
     },
@@ -82,7 +82,7 @@ export const DashboardPage: React.FC = () => {
       {/* HEADER SECTION */}
       <PageHeader
         title="Executive Dashboard"
-        description="Real-time financial status, inward cheques due, daily sales, and quick operations."
+        description="Real-time financial status, payable cheques due, daily sales, and quick operations."
         breadcrumbs={[{ label: 'Executive Workspace' }]}
         actions={
           <div className="flex items-center gap-2.5">
@@ -124,7 +124,7 @@ export const DashboardPage: React.FC = () => {
 
       {/* TOP 5 KPI SUMMARY CARDS (5-COLUMN GRID) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
-        {/* Card 1: Inward Cheques */}
+        {/* Card 1: Payable Cheques */}
         <div
           onClick={() => navigate('/banking/cheques')}
           className="bg-[#061e1c]/80 border border-[#164e48] rounded-2xl p-4 shadow-lg backdrop-blur-md relative overflow-hidden group hover:border-teal-400/50 cursor-pointer flex flex-col justify-between min-h-[142px] transition-all"
@@ -132,7 +132,7 @@ export const DashboardPage: React.FC = () => {
           <div className="absolute top-0 right-0 w-24 h-24 bg-teal-500/10 rounded-full blur-2xl -mr-6 -mt-6 pointer-events-none" />
           <div className="flex items-center justify-between">
             <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-teal-950/80 border border-teal-500/30 text-teal-300">
-              In Hand
+              Issued
             </span>
             <div className="p-2 rounded-xl bg-teal-950/80 border border-teal-500/30 text-teal-400">
               <Landmark size={16} />
@@ -141,16 +141,16 @@ export const DashboardPage: React.FC = () => {
 
           <div className="mt-2.5">
             <span className="text-[11px] font-semibold text-[#8fa89e] uppercase tracking-wider block">
-              Inward Cheques Tally
+              Payable Cheques Tally
             </span>
             <div className="text-xl font-bold text-white tracking-tight mt-1">
-              {isLoading ? '...' : formatCurrency(metrics?.inward_cheques_total || 0)}
+              {isLoading ? '...' : formatCurrency(metrics?.payable_cheques_total || 0)}
             </div>
           </div>
 
           <div className="flex items-center justify-between text-xs text-[#8fa89e] border-t border-[#164e48]/60 pt-2 mt-2">
             <span className="flex items-center gap-1 text-[11px]">
-              <Clock size={12} className="text-teal-400" /> {metrics?.inward_cheques_count || 0} in hand
+              <Clock size={12} className="text-teal-400" /> {metrics?.payable_cheques_count || 0} pending
             </span>
             <span className="font-semibold text-teal-400 flex items-center gap-0.5 text-[11px] group-hover:translate-x-0.5 transition-transform">
               View <ArrowUpRight size={12} />
@@ -295,17 +295,17 @@ export const DashboardPage: React.FC = () => {
         </div>
       </div>
 
-      {/* MAIN TWO-COLUMN SPLIT: INWARD CHEQUES SCHEDULE + FAST OPERATIONS LAUNCHER */}
+      {/* MAIN TWO-COLUMN SPLIT: PAYABLE CHEQUES SCHEDULE + FAST OPERATIONS LAUNCHER */}
       <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)] gap-4 items-start">
-        {/* LEFT COLUMN: INWARD CHEQUES MATURITY SCHEDULE */}
+        {/* LEFT COLUMN: PAYABLE CHEQUES MATURITY SCHEDULE */}
         <section className="bg-[#061e1c]/80 border border-[#164e48] rounded-2xl shadow-xl backdrop-blur-md overflow-hidden">
           <div className="flex items-center justify-between px-5 py-4 border-b border-[#164e48] bg-[#041917]/90">
             <div>
               <span className="text-[10px] font-bold text-teal-400 uppercase tracking-widest block">
-                Receivables Pipeline
+                Payables Pipeline
               </span>
               <h2 className="text-base font-bold text-white mt-0.5">
-                Inward Cheques Maturity Schedule
+                Payable Cheques Maturity Schedule
               </h2>
             </div>
 
@@ -322,7 +322,7 @@ export const DashboardPage: React.FC = () => {
               <thead>
                 <tr className="bg-[#041917] text-teal-300 font-semibold uppercase text-[11px] tracking-wider border-b border-[#164e48]">
                   <th className="py-3 px-4">Maturity Date</th>
-                  <th className="py-3 px-4">Customer / Payer</th>
+                  <th className="py-3 px-4">Supplier / Payee</th>
                   <th className="py-3 px-4">Cheque No</th>
                   <th className="py-3 px-4">Bank</th>
                   <th className="py-3 px-4 text-right">Amount</th>
@@ -335,19 +335,19 @@ export const DashboardPage: React.FC = () => {
                   <tr>
                     <td colSpan={7} className="p-8 text-center text-[#8fa89e]">
                       <div className="w-6 h-6 border-2 border-teal-500 border-t-transparent rounded-full animate-spin mx-auto mb-2" />
-                      Loading inward cheques schedule...
+                      Loading payable cheques schedule...
                     </td>
                   </tr>
-                ) : !metrics?.upcoming_inward_cheques || metrics.upcoming_inward_cheques.length === 0 ? (
+                ) : !metrics?.upcoming_payable_cheques || metrics.upcoming_payable_cheques.length === 0 ? (
                   <tr>
                     <td colSpan={7} className="p-8 text-center text-[#8fa89e]">
                       <Landmark size={28} className="mx-auto mb-2 opacity-40 text-teal-400" />
-                      <div className="font-semibold text-white">No pending inward cheques in hand</div>
-                      <small className="text-[#8fa89e]">Inward customer cheques registered in Banking will appear here.</small>
+                      <div className="font-semibold text-white">No pending payable cheques</div>
+                      <small className="text-[#8fa89e]">Issued supplier &amp; expense cheques (Outbound) registered in Banking will appear here.</small>
                     </td>
                   </tr>
                 ) : (
-                  metrics.upcoming_inward_cheques.map((c) => {
+                  metrics.upcoming_payable_cheques.map((c) => {
                     const isDueToday = c.due_date <= todayIso
                     return (
                       <tr
@@ -368,7 +368,7 @@ export const DashboardPage: React.FC = () => {
                         </td>
 
                         <td className="py-3 px-4">
-                          <strong className="text-white text-xs">{c.customer_name}</strong>
+                          <strong className="text-white text-xs">{c.payee_name}</strong>
                         </td>
 
                         <td className="py-3 px-4">
@@ -386,24 +386,22 @@ export const DashboardPage: React.FC = () => {
                         <td className="py-3 px-4 text-center">
                           <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full capitalize border ${
                             c.status === 'in_hand'
-                              ? 'bg-emerald-950/80 text-emerald-300 border-emerald-500/30'
-                              : 'bg-amber-950/80 text-amber-300 border-amber-500/30'
+                              ? 'bg-amber-950/80 text-amber-300 border-amber-500/30'
+                              : 'bg-cyan-950/80 text-cyan-300 border-cyan-500/30'
                           }`}>
-                            {c.status.replace('_', ' ')}
+                            {c.status === 'in_hand' ? 'Issued' : c.status.replace('_', ' ')}
                           </span>
                         </td>
 
                         <td className="py-3 px-4 text-right">
                           <div className="flex items-center gap-1.5 justify-end">
-                            {c.status === 'in_hand' && (
-                              <button
-                                className="button primary min-h-[26px] px-2 text-[11px] rounded-lg"
-                                onClick={() => setDepositCheque(c)}
-                                title="Deposit into Bank Account"
-                              >
-                                Deposit
-                              </button>
-                            )}
+                            <button
+                              className="button primary min-h-[26px] px-2 text-[11px] rounded-lg"
+                              onClick={() => setClearCheque(c)}
+                              title="Mark payable cheque as cleared by bank"
+                            >
+                              Clear
+                            </button>
                             <button
                               className="button secondary min-h-[26px] px-2 text-[11px] rounded-lg"
                               onClick={() => navigate('/banking/cheques')}
@@ -533,15 +531,15 @@ export const DashboardPage: React.FC = () => {
         </section>
       </div>
 
-      {/* DEPOSIT MODAL */}
-      {depositCheque && (
+      {/* CLEAR PAYABLE CHEQUE MODAL */}
+      {clearCheque && (
         <div className="modal-overlay">
           <div className="modal-box deposit-modal-box">
             <div className="modal-header">
-              <h3>Deposit Inward Cheque</h3>
+              <h3>Mark Payable Cheque Cleared</h3>
               <button
                 className="modal-close"
-                onClick={() => setDepositCheque(null)}
+                onClick={() => setClearCheque(null)}
               >
                 &times;
               </button>
@@ -550,27 +548,27 @@ export const DashboardPage: React.FC = () => {
               <div className="deposit-info-card">
                 <div>
                   <span className="text-muted">Cheque Number</span>
-                  <strong>{depositCheque.cheque_number}</strong>
+                  <strong>{clearCheque.cheque_number}</strong>
                 </div>
                 <div>
-                  <span className="text-muted">Payer</span>
-                  <strong>{depositCheque.customer_name}</strong>
+                  <span className="text-muted">Payee</span>
+                  <strong>{clearCheque.payee_name}</strong>
                 </div>
                 <div>
                   <span className="text-muted">Amount</span>
                   <strong className="text-emerald-700">
-                    {formatCurrency(depositCheque.amount)}
+                    {formatCurrency(clearCheque.amount)}
                   </strong>
                 </div>
               </div>
 
               <div className="form-group mt-3">
-                <label className="field-label">Deposit Slip Date</label>
+                <label className="field-label">Bank Clearance Date</label>
                 <input
                   type="date"
                   className="text-input"
-                  value={depositDate}
-                  onChange={(e) => setDepositDate(e.target.value)}
+                  value={clearDate}
+                  onChange={(e) => setClearDate(e.target.value)}
                 />
               </div>
 
@@ -578,27 +576,27 @@ export const DashboardPage: React.FC = () => {
                 <button
                   type="button"
                   className="button secondary"
-                  onClick={() => setDepositCheque(null)}
+                  onClick={() => setClearCheque(null)}
                 >
                   Cancel
                 </button>
                 <button
                   type="button"
                   className="button primary"
-                  disabled={depositMutation.isPending}
+                  disabled={clearChequeMutation.isPending}
                   onClick={() => {
-                    if (depositCheque) {
-                      depositMutation.mutate({
-                        id: depositCheque.id,
-                        date: depositDate,
+                    if (clearCheque) {
+                      clearChequeMutation.mutate({
+                        id: clearCheque.id,
+                        date: clearDate,
                       })
                     }
                   }}
                 >
                   <CheckCircle2 size={15} />
-                  {depositMutation.isPending
+                  {clearChequeMutation.isPending
                     ? 'Processing...'
-                    : 'Confirm Deposit'}
+                    : 'Confirm Clearance'}
                 </button>
               </div>
             </div>

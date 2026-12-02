@@ -428,6 +428,12 @@ export const FinancialReportsPage: React.FC = () => {
 
         <div className="flex flex-wrap items-center gap-2">
           <Link
+            to="/reports/profit-reports"
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#082622] hover:bg-[#0d3b35] border border-[#164e48] text-emerald-300 text-xs font-semibold transition"
+          >
+            Profit &amp; Loss Report <ArrowRight className="w-3.5 h-3.5" />
+          </Link>
+          <Link
             to="/reports/day-book-balance"
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#082622] hover:bg-[#0d3b35] border border-[#164e48] text-teal-300 text-xs font-semibold transition"
           >

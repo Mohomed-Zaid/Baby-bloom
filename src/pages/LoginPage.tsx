@@ -45,6 +45,12 @@ import { useAuthStore } from '../stores/authStore'
 import { useBranchStore } from '../stores/branchStore'
 import { logLoginEvent } from '../services/auditService'
 import { permissions } from '../config/permissions'
+import {
+  CASHIER_PERMISSION_KEYS,
+  getEffectivePermissionsForUser,
+  isAdminEmail as checkAdminEmail,
+  isCashierEmail as checkCashierEmail,
+} from '../services/adminService'
 import { listBranches, DEFAULT_INITIAL_BRANCHES } from '../services/branches'
 import { colomboNow } from '../lib/dates'
 import type { AuthUser } from '../types/auth'
@@ -133,10 +139,14 @@ export const LoginPage: React.FC = () => {
       .catch(() => {})
   }, [selectedBranchId])
 
-  // ── If already authenticated, redirect to dashboard ──────────────────────────
+  // ── If already authenticated, redirect to landing route ──────────────────────
   useEffect(() => {
     if (isInitialized && user) {
-      navigate('/dashboard', { replace: true })
+      const target =
+        user.role === 'admin' || user.permissions?.includes(permissions.dashboardView)
+          ? '/dashboard'
+          : '/sales/pos'
+      navigate(target, { replace: true })
     }
   }, [isInitialized, user, navigate])
 
@@ -226,14 +236,21 @@ export const LoginPage: React.FC = () => {
       if (data?.user) {
         const authUser = data.user
         const isBabyBloom = cleanEmail === 'babybloom@gmail.com'
-        const isAdminEmail =
-          cleanEmail === 'zaidn2848@gmail.com' ||
-          isBabyBloom ||
-          cleanEmail.startsWith('admin@')
+        const isAdminEmail = checkAdminEmail(cleanEmail)
+        const isCashierEmail = !isAdminEmail && checkCashierEmail(cleanEmail)
+        const fallbackPerms = isCashierEmail
+          ? [...CASHIER_PERMISSION_KEYS]
+          : isAdminEmail
+          ? Object.values(permissions)
+          : []
 
         // Fetch user's profile from Supabase profiles table
-        let displayName = isBabyBloom ? 'babybloom' : (cleanEmail.split('@')[0] ?? cleanEmail)
-        let role = isAdminEmail ? 'admin' : 'staff'
+        let displayName = isBabyBloom
+          ? 'babybloom'
+          : isCashierEmail
+          ? 'Cashier'
+          : (cleanEmail.split('@')[0] ?? cleanEmail)
+        const role = isAdminEmail ? 'admin' : isCashierEmail ? 'cashier' : 'staff'
 
         try {
           const { data: rawProfile } = await supabase
@@ -263,11 +280,15 @@ export const LoginPage: React.FC = () => {
           // Continue with fallback
         }
 
+        const effectivePermissions = await getEffectivePermissionsForUser(authUser.id, cleanEmail).catch(
+          () => fallbackPerms
+        )
+
         const realUser: AuthUser = {
           id: authUser.id,
           email: cleanEmail,
           displayName,
-          permissions: Object.values(permissions),
+          permissions: effectivePermissions,
           role,
           branchId: currentBranch.id,
           branchName: currentBranch.name,
@@ -292,9 +313,14 @@ export const LoginPage: React.FC = () => {
           role,
         })
 
+        const landingRoute =
+          role === 'admin' || effectivePermissions.includes(permissions.dashboardView)
+            ? '/dashboard'
+            : '/sales/pos'
+
         notify(`Welcome, ${realUser.displayName}! Signed in to ${currentBranch.name}.`)
         setIsSubmitting(false)
-        navigate('/dashboard', { replace: true })
+        navigate(landingRoute, { replace: true })
       }
     } catch (err: unknown) {
       setIsSubmitting(false)
@@ -366,13 +392,24 @@ export const LoginPage: React.FC = () => {
 
       if (data?.session && data.user) {
         // Immediate sign in if auto-confirm is enabled in Supabase
-        const isAdmin = isBabyBloom || cleanEmail === 'zaidn2848@gmail.com' || cleanEmail.startsWith('admin@')
+        const isAdmin = checkAdminEmail(cleanEmail)
+        const isCashier = !isAdmin && checkCashierEmail(cleanEmail)
+        const fallbackPerms = isCashier
+          ? [...CASHIER_PERMISSION_KEYS]
+          : isAdmin
+          ? Object.values(permissions)
+          : []
+        const effectivePermissions = await getEffectivePermissionsForUser(data.user.id, cleanEmail).catch(
+          () => fallbackPerms
+        )
+        const role = isAdmin ? 'admin' : isCashier ? 'cashier' : 'staff'
+        const resolvedDisplayName = finalFullName || (isCashier ? 'Cashier' : cleanEmail.split('@')[0] || 'User')
         const realUser: AuthUser = {
           id: data.user.id,
           email: cleanEmail,
-          displayName: finalFullName,
-          permissions: Object.values(permissions),
-          role: isAdmin ? 'admin' : 'staff',
+          displayName: resolvedDisplayName,
+          permissions: effectivePermissions,
+          role,
           branchId: currentBranch.id,
           branchName: currentBranch.name,
         }
@@ -381,8 +418,13 @@ export const LoginPage: React.FC = () => {
         setUser(realUser)
         setBranch(currentBranch.id, currentBranch.name)
 
-        notify(`Account created! Welcome, ${cleanName}.`)
-        navigate('/dashboard', { replace: true })
+        const landingRoute =
+          role === 'admin' || effectivePermissions.includes(permissions.dashboardView)
+            ? '/dashboard'
+            : '/sales/pos'
+
+        notify(`Account created! Welcome, ${resolvedDisplayName}.`)
+        navigate(landingRoute, { replace: true })
       } else {
         // Email confirmation is required by Supabase project
         setSuccessNotice(

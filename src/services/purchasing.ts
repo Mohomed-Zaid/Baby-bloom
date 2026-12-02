@@ -1700,7 +1700,7 @@ function savePersistedReturns(
   } catch {}
 }
 
-function getAllLocalReturns(): Array<{
+export function getAllLocalReturns(): Array<{
   header: PurchaseReturnRow
   items: PurchaseReturnItemDetail[]
 }> {
@@ -2372,14 +2372,24 @@ export async function listSupplierBalances(search=''):Promise<SupplierBalance[]>
     const merged = remoteRows.map(rr => {
       const lr = localMap.get(rr.vendor_id)
       if (!lr) return rr
+      const extraLocalPaid = Math.max(0, Number(lr.payment_balance || 0) - Number(rr.payment_balance || 0))
       if (lr.purchase_balance > rr.purchase_balance && lr.total_outstanding > rr.total_outstanding) {
         return {
           ...rr,
           purchase_balance: lr.purchase_balance,
-          payment_balance: lr.payment_balance,
+          payment_balance: Math.max(Number(rr.payment_balance || 0), Number(lr.payment_balance || 0)),
           total_outstanding: lr.total_outstanding,
           overdue_amount: lr.overdue_amount,
           next_due_date: lr.next_due_date || rr.next_due_date,
+          last_transaction_date: lr.last_transaction_date || rr.last_transaction_date,
+        }
+      }
+      if (extraLocalPaid > 0.005) {
+        return {
+          ...rr,
+          payment_balance: Number(lr.payment_balance || 0),
+          total_outstanding: Math.max(0, Number(rr.total_outstanding || 0) - extraLocalPaid),
+          overdue_amount: Math.max(0, Number(rr.overdue_amount || 0) - extraLocalPaid),
           last_transaction_date: lr.last_transaction_date || rr.last_transaction_date,
         }
       }

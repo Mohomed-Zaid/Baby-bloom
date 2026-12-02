@@ -10,8 +10,11 @@ import {
   getStoredSupplierPayments,
   saveStoredSupplierPayments,
   getAllLocalPurchases,
+  getAllLocalReturns,
   listSupplierBalances,
+  listSupplierPayments,
 } from './purchasing'
+import type { PurchaseItemRow, PurchasePayment } from '../types/purchasing'
 import { useAuthStore } from '../stores/authStore'
 import {
   getStoredPettyCashVouchers,
@@ -19,7 +22,7 @@ import {
 } from './pettyCashService'
 import { getStoredChartAccountsList, saveStoredChartAccountsList } from './chartOfAccounts'
 import { getStoredGlEntries, saveStoredGlEntries } from './generalLedger'
-import { getStoredCheques, saveStoredCheques } from './bankingService'
+import { getStoredCheques, saveStoredCheques, fetchCheques } from './bankingService'
 import { logSystemAction } from './auditService'
 import { useBranchStore } from '../stores/branchStore'
 import {
@@ -30,8 +33,12 @@ import {
   saveStoredCustomerReceipts,
   getCustomerCreditProfiles,
   getStoredInvoices,
+  saveStoredInvoices,
   listInvoices,
+  getStoredReturns,
+  getStoredArAdjustments,
 } from './sales'
+import type { SalesInvoiceItemRow } from '../types/sales'
 import type {
   ChartOfAccount,
   CustomerReceipt,
@@ -157,60 +164,73 @@ export async function createChartAccount(payload: {
 // ============================================================================
 
 export async function fetchCustomerReceivablesSummary() {
-  if (!isBackendOffline()) {
-    try {
-      const companyId = await currentCompanyId().catch(() => 'company-babybloom')
-      const { data, error } = await getTable('customer_balance')
-        .select('*')
-        .eq('company_id', companyId)
-        .gt('total_outstanding', 0)
-        .order('total_outstanding', { ascending: false })
-
-      if (!error && data && data.length > 0) {
-        return data as unknown as Array<{
-          customer_id: string
-          customer_code: string
-          customer_name: string
-          phone?: string
-          email?: string
-          credit_limit: number
-          total_outstanding: number
-          overdue_amount: number
-          last_transaction_date?: string
-        }>
-      }
-    } catch {}
+  const balances = await listCustomerBalances()
+  if (balances.length > 0) {
+    return balances
+      .filter((c) => c.customer_id !== 'cust-walkin' && Number(c.total_outstanding || 0) > 0)
+      .sort((a, b) => Number(b.total_outstanding || 0) - Number(a.total_outstanding || 0))
+      .map((c) => ({
+        customer_id: c.customer_id,
+        customer_code: c.customer_code,
+        customer_name: c.customer_name,
+        phone: c.phone ?? undefined,
+        email: c.email ?? undefined,
+        credit_limit: c.credit_limit,
+        total_outstanding: c.total_outstanding,
+        overdue_amount: c.overdue_amount,
+        last_transaction_date: c.last_transaction_date ?? undefined,
+      }))
   }
 
-  const balances = await listCustomerBalances()
-  return balances
-    .filter((c) => c.customer_id !== 'cust-walkin' && Number(c.total_outstanding || 0) > 0)
-    .sort((a, b) => Number(b.total_outstanding || 0) - Number(a.total_outstanding || 0))
-    .map((c) => ({
-      customer_id: c.customer_id,
-      customer_code: c.customer_code,
-      customer_name: c.customer_name,
-      phone: c.phone ?? undefined,
-      email: c.email ?? undefined,
-      credit_limit: c.credit_limit,
-      total_outstanding: c.total_outstanding,
-      overdue_amount: c.overdue_amount,
-      last_transaction_date: c.last_transaction_date ?? undefined,
-    }))
+  return []
 }
 
 export async function fetchUnpaidCustomerInvoices(customerId: string) {
-  const localStored = getStoredArInvoices()
-    .filter((inv) => inv.customer_id === customerId && Number(inv.balance_amount) > 0)
-    .map((inv) => ({
-      id: inv.id,
-      invoice_number: inv.invoice_number,
-      invoice_date: inv.invoice_date,
-      due_date: inv.due_date,
-      grand_total: inv.grand_total,
-      paid_amount: inv.paid_amount,
-      balance_amount: inv.balance_amount,
+  const arList = getStoredArInvoices().filter((inv) => inv.customer_id === customerId)
+  const posList = getStoredInvoices()
+    .filter((s) => s.header.customer_id === customerId && s.header.status === 'posted')
+    .map((s) => ({
+      id: s.header.id,
+      invoice_number: s.header.invoice_number,
+      invoice_date: (s.header.invoice_date || '').slice(0, 10),
+      due_date: (s.header.due_date || s.header.invoice_date || '').slice(0, 10),
+      grand_total: Number(s.header.grand_total || 0),
+      paid_amount: Number(s.header.paid_amount || 0),
+      balance_amount: Number(s.header.balance_amount || 0),
     }))
+
+  const localMap = new Map<
+    string,
+    {
+      id: string
+      invoice_number: string
+      invoice_date: string
+      due_date: string
+      grand_total: number
+      paid_amount: number
+      balance_amount: number
+    }
+  >()
+  for (const inv of posList) {
+    localMap.set(inv.id, { ...inv })
+  }
+  for (const ar of arList) {
+    const existing = localMap.get(ar.id) || Array.from(localMap.values()).find((x) => x.invoice_number === ar.invoice_number)
+    if (existing) {
+      existing.paid_amount = Math.max(existing.paid_amount, Number(ar.paid_amount || 0))
+      existing.balance_amount = Math.min(existing.balance_amount, Number(ar.balance_amount ?? existing.balance_amount))
+    } else {
+      localMap.set(ar.id, {
+        id: ar.id,
+        invoice_number: ar.invoice_number,
+        invoice_date: ar.invoice_date,
+        due_date: ar.due_date,
+        grand_total: Number(ar.grand_total || 0),
+        paid_amount: Number(ar.paid_amount || 0),
+        balance_amount: Number(ar.balance_amount || 0),
+      })
+    }
+  }
 
   if (!isBackendOffline()) {
     try {
@@ -233,15 +253,31 @@ export async function fetchUnpaidCustomerInvoices(customerId: string) {
           paid_amount: number
           balance_amount: number
         }>
+        const merged = remote
+          .map((r) => {
+            const loc = localMap.get(r.id) || Array.from(localMap.values()).find((x) => x.invoice_number === r.invoice_number)
+            if (loc) {
+              const paid = Math.max(Number(r.paid_amount || 0), loc.paid_amount)
+              const balance = Math.min(Number(r.balance_amount || 0), loc.balance_amount)
+              return { ...r, paid_amount: paid, balance_amount: balance }
+            }
+            return r
+          })
+          .filter((r) => Number(r.balance_amount || 0) > 0.005)
+
         const remoteIds = new Set(remote.map((r) => r.id))
         const remoteNums = new Set(remote.map((r) => r.invoice_number))
-        const localOnly = localStored.filter((l) => !remoteIds.has(l.id) && !remoteNums.has(l.invoice_number))
-        return [...remote, ...localOnly].sort((a, b) => a.invoice_date.localeCompare(b.invoice_date))
+        const localOnly = Array.from(localMap.values()).filter(
+          (l) => !remoteIds.has(l.id) && !remoteNums.has(l.invoice_number) && Number(l.balance_amount || 0) > 0.005
+        )
+        return [...merged, ...localOnly].sort((a, b) => a.invoice_date.localeCompare(b.invoice_date))
       }
     } catch {}
   }
 
-  return localStored.sort((a, b) => a.invoice_date.localeCompare(b.invoice_date))
+  return Array.from(localMap.values())
+    .filter((inv) => Number(inv.balance_amount || 0) > 0.005)
+    .sort((a, b) => a.invoice_date.localeCompare(b.invoice_date))
 }
 
 export async function createAndPostCustomerReceipt(
@@ -250,8 +286,10 @@ export async function createAndPostCustomerReceipt(
     customer_id: string
     payment_method: 'cash' | 'bank_transfer' | 'card' | 'cheque'
     amount: number
+    receipt_date?: string
     bank_account_id?: string
     cheque_id?: string
+    skip_cheque_auto_register?: boolean
     card_reference?: string
     notes?: string
   },
@@ -261,9 +299,12 @@ export async function createAndPostCustomerReceipt(
   const nextSeq = 85 + existingReceipts.length
   const fallbackReceiptNum = `REC-2026-${String(nextSeq).padStart(4, '0')}`
   const nowIso = new Date().toISOString()
+  const receiptDateStr = receiptData.receipt_date || nowIso.slice(0, 10)
 
-  // Update local AR invoices and persist customer receipt so offline/demo mode is 100% reactive
+  // Update local AR invoices and POS invoices so offline, pending-cheque, & optimistic updates stay accurate
   const allInvoices = getStoredArInvoices()
+  const posInvoices = getStoredInvoices()
+  let posModified = false
   const profiles = getCustomerCreditProfiles()
   const custProfile = profiles.find((p) => p.customer_id === receiptData.customer_id)
 
@@ -272,7 +313,37 @@ export async function createAndPostCustomerReceipt(
   for (const alloc of allocations) {
     const amt = Number(alloc.allocated_amount || 0)
     if (amt <= 0) continue
-    const inv = allInvoices.find((i) => i.id === alloc.invoice_id)
+
+    const posMatch = posInvoices.find((p) => p.header.id === alloc.invoice_id)
+    if (posMatch) {
+      posMatch.header.paid_amount = Number(posMatch.header.paid_amount || 0) + amt
+      posMatch.header.balance_amount = Math.max(0, Number(posMatch.header.balance_amount || 0) - amt)
+      posMatch.header.payment_status =
+        posMatch.header.balance_amount <= 0.01 ? 'paid' : 'partial'
+      posModified = true
+    }
+
+    let inv = allInvoices.find((i) => i.id === alloc.invoice_id)
+    if (!inv && posMatch) {
+      inv = {
+        id: posMatch.header.id,
+        customer_id: receiptData.customer_id,
+        customer_code: posMatch.header.customer_code || custProfile?.customer_code || 'CUST',
+        customer_name: posMatch.header.customer_name || custProfile?.customer_name || 'Customer',
+        invoice_number: posMatch.header.invoice_number,
+        invoice_date: (posMatch.header.invoice_date || receiptDateStr).slice(0, 10),
+        due_date: (posMatch.header.due_date || posMatch.header.invoice_date || receiptDateStr).slice(0, 10),
+        branch_id: receiptData.branch_id || posMatch.header.branch_id,
+        branch_name: posMatch.header.branch_name || 'Main Store',
+        grand_total: Number(posMatch.header.grand_total || 0),
+        paid_amount: Number(posMatch.header.paid_amount || 0),
+        balance_amount: Number(posMatch.header.balance_amount || 0),
+        notes: posMatch.header.notes || '',
+        status: 'posted',
+      }
+      allInvoices.push(inv)
+    }
+
     if (inv) {
       inv.paid_amount = Number(inv.paid_amount || 0) + amt
       inv.balance_amount = Math.max(0, Number(inv.balance_amount || 0) - amt)
@@ -289,9 +360,19 @@ export async function createAndPostCustomerReceipt(
           balance_amount: inv.balance_amount,
         },
       })
+    } else {
+      // Remote Supabase invoice without a local copy yet — still record allocation reference on receipt
+      resolvedAllocations.push({
+        id: `alloc-${Date.now()}-${alloc.invoice_id}`,
+        allocated_amount: amt,
+        invoice_id: alloc.invoice_id,
+      })
     }
   }
   saveStoredArInvoices(allInvoices)
+  if (posModified) {
+    saveStoredInvoices(posInvoices)
+  }
 
   // If unallocated payment or excess over allocated invoices, reduce customer opening_balance if applicable
   const allocatedSum = allocations.reduce((s, a) => s + Number(a.allocated_amount || 0), 0)
@@ -310,11 +391,12 @@ export async function createAndPostCustomerReceipt(
     branch_id: receiptData.branch_id || 'branch-colombo',
     receipt_number: fallbackReceiptNum,
     created_at: nowIso,
-    receipt_date: nowIso.slice(0, 10),
+    receipt_date: receiptDateStr,
     customer_id: receiptData.customer_id,
     payment_method: receiptData.payment_method,
     amount: Number(receiptData.amount || 0),
-    reference_number: receiptData.card_reference || undefined,
+    card_reference: receiptData.card_reference || undefined,
+    cheque_id: receiptData.cheque_id || undefined,
     notes: receiptData.notes || undefined,
     status: 'posted' as const,
     customer: {
@@ -345,8 +427,12 @@ export async function createAndPostCustomerReceipt(
     }
   }
 
-  // Register inbound cheque in Cheque Registry if payment_method === 'cheque'
-  if (receiptData.payment_method === 'cheque' && Number(receiptData.amount || 0) > 0) {
+  // Register inbound cheque in Cheque Registry if payment_method === 'cheque' and caller didn't pre-create it
+  if (
+    receiptData.payment_method === 'cheque' &&
+    Number(receiptData.amount || 0) > 0 &&
+    !receiptData.skip_cheque_auto_register
+  ) {
     try {
       const chequeNumber = (receiptData.cheque_id || receiptData.card_reference || `CHQ-${Date.now().toString().slice(-6)}`).trim()
       const existingCheques = getStoredCheques()
@@ -458,59 +544,88 @@ export async function createAndPostCustomerReceipt(
 
   if (!isBackendOffline()) {
     try {
+      const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
       const companyId = await currentCompanyId().catch(() => 'company-babybloom')
 
-      let receiptNumber = fallbackReceiptNum
-      try {
-        const seqRes = await callRpc<string>('generate_number_sequence', {
-          p_company_id: companyId,
-          p_branch_id: receiptData.branch_id,
-          p_sequence_type: 'receipt',
-        })
-        if (seqRes.data) receiptNumber = seqRes.data
-      } catch {}
-
-      const { data: receiptRecord, error: recErr } = await getTable('customer_receipts')
-        .insert({
-          company_id: companyId,
-          branch_id: receiptData.branch_id,
-          receipt_number: receiptNumber,
-          customer_id: receiptData.customer_id,
-          payment_method: receiptData.payment_method,
-          amount: receiptData.amount,
-          bank_account_id: receiptData.bank_account_id || null,
-          cheque_id: receiptData.cheque_id || null,
-          card_reference: receiptData.card_reference || null,
-          notes: receiptData.notes || null,
-          status: 'draft',
-        })
-        .select()
-        .single()
-
-      throwOnError(recErr)
-      const createdReceipt = receiptRecord as unknown as { id: string }
-
-      if (allocations.length > 0) {
-        const allocRows = allocations.map((a) => ({
-          company_id: companyId,
-          receipt_id: createdReceipt.id,
-          invoice_id: a.invoice_id,
-          allocated_amount: a.allocated_amount,
-        }))
-
-        const { error: allocErr } = await getTable('customer_receipt_allocations').insert(allocRows)
-        throwOnError(allocErr)
-      }
-
-      const postRes = await callRpc<{ success: boolean; receipt_number: string; status: string }>(
-        'post_customer_receipt',
-        {
-          p_receipt_id: createdReceipt.id,
+      if (
+        uuidRe.test(companyId) &&
+        uuidRe.test(receiptData.branch_id) &&
+        uuidRe.test(receiptData.customer_id)
+      ) {
+        // Resolve an active branch bank account for card / bank_transfer (required by invoice_payments constraint)
+        let resolvedBankId =
+          receiptData.bank_account_id && uuidRe.test(receiptData.bank_account_id)
+            ? receiptData.bank_account_id
+            : null
+        if (
+          !resolvedBankId &&
+          (receiptData.payment_method === 'card' || receiptData.payment_method === 'bank_transfer')
+        ) {
+          const { data: bankRows } = await getTable('bank_accounts')
+            .select('id')
+            .eq('company_id', companyId)
+            .eq('branch_id', receiptData.branch_id)
+            .eq('is_active', true)
+            .limit(1)
+          resolvedBankId = (bankRows as unknown as Array<{ id?: string }> | null)?.[0]?.id || null
+          if (!resolvedBankId) {
+            const { data: anyBankRows } = await getTable('bank_accounts')
+              .select('id')
+              .eq('company_id', companyId)
+              .eq('is_active', true)
+              .limit(1)
+            resolvedBankId = (anyBankRows as unknown as Array<{ id?: string }> | null)?.[0]?.id || null
+          }
         }
-      )
 
-      throwOnError(postRes.error)
-      return postRes.data || { success: true, receipt_number: receiptNumber, status: 'posted' }
+        const targets =
+          allocations.filter((a) => Number(a.allocated_amount || 0) > 0 && uuidRe.test(a.invoice_id)).length > 0
+            ? allocations.filter((a) => Number(a.allocated_amount || 0) > 0 && uuidRe.test(a.invoice_id))
+            : []
+
+        let lastDocNo = fallbackReceiptNum
+        for (const t of targets) {
+          const { data: createdPay, error: createErr } = await callRpc<{
+            id: string
+            document_number: string
+            status: string
+          }>('create_customer_payment', {
+            p_input: {
+              branch_id: receiptData.branch_id,
+              invoice_id: t.invoice_id,
+              customer_id: receiptData.customer_id,
+              payment_date: receiptDateStr,
+              payment_method: receiptData.payment_method,
+              amount: Number(t.allocated_amount),
+              bank_account_id: resolvedBankId,
+              card_reference: receiptData.card_reference || null,
+              cheque_number:
+                receiptData.payment_method === 'cheque'
+                  ? receiptData.card_reference || receiptData.cheque_id || fallbackReceiptNum
+                  : null,
+              cheque_date: receiptData.payment_method === 'cheque' ? receiptDateStr : null,
+              notes: receiptData.notes || null,
+            },
+          })
+
+          if (!createErr && createdPay?.id) {
+            lastDocNo = createdPay.document_number || lastDocNo
+            if (receiptData.payment_method !== 'cheque') {
+              await callRpc('post_customer_payment', {
+                p_payment_id: createdPay.id,
+              }).catch(() => {})
+            }
+          }
+        }
+
+        if (targets.length > 0) {
+          return {
+            success: true,
+            receipt_number: lastDocNo,
+            status: 'posted',
+          }
+        }
+      }
     } catch {}
   }
 
@@ -526,32 +641,523 @@ export async function fetchCustomerReceipts(limit = 100): Promise<CustomerReceip
   if (!isBackendOffline()) {
     try {
       const companyId = await currentCompanyId().catch(() => 'company-babybloom')
-      const { data, error } = await getTable('customer_receipts')
-        .select(`
-          *,
-          customer:customer_id (id, name, customer_code, phone),
-          allocations:customer_receipt_allocations (
-            id, allocated_amount, invoice_id,
-            invoice:invoice_id (id, invoice_number, grand_total, balance_amount)
-          )
-        `)
+      const { data, error } = await getTable('invoice_payment_history')
+        .select('*')
         .eq('company_id', companyId)
         .order('created_at', { ascending: false })
         .limit(limit)
 
       if (!error && data && data.length > 0) {
-        const remote = data as unknown as CustomerReceipt[]
+        const remote = (data as unknown as Array<{
+          id: string
+          company_id: string
+          branch_id: string
+          invoice_id: string | null
+          customer_id: string
+          payment_number: string
+          payment_date: string
+          payment_method: 'cash' | 'bank_transfer' | 'card' | 'cheque'
+          amount: number
+          bank_account_id: string | null
+          card_reference: string | null
+          cheque_number: string | null
+          notes: string | null
+          status: 'draft' | 'posted' | 'reversed'
+          posted_at: string | null
+          created_at: string
+          customer_name: string
+          customer_code: string
+          invoice_number: string | null
+        }>).map((row) => ({
+          id: row.id,
+          company_id: row.company_id,
+          branch_id: row.branch_id,
+          receipt_number: row.payment_number,
+          receipt_date: row.payment_date,
+          customer_id: row.customer_id,
+          payment_method: row.payment_method,
+          amount: Number(row.amount || 0),
+          bank_account_id: row.bank_account_id,
+          card_reference: row.cheque_number || row.card_reference,
+          notes: row.notes,
+          status: row.status,
+          posted_at: row.posted_at,
+          created_at: row.created_at,
+          customer: {
+            id: row.customer_id,
+            name: row.customer_name,
+            customer_code: row.customer_code,
+          },
+          allocations: row.invoice_id
+            ? [
+                {
+                  id: `alloc-${row.id}`,
+                  receipt_id: row.id,
+                  invoice_id: row.invoice_id,
+                  allocated_amount: Number(row.amount || 0),
+                  invoice: row.invoice_number
+                    ? {
+                        id: row.invoice_id,
+                        invoice_number: row.invoice_number,
+                        invoice_date: row.payment_date,
+                        grand_total: Number(row.amount || 0),
+                        paid_amount: Number(row.amount || 0),
+                        balance_amount: 0,
+                      }
+                    : undefined,
+                },
+              ]
+            : [],
+        })) as CustomerReceipt[]
+
         const remoteIds = new Set(remote.map((r) => r.id))
         const remoteNums = new Set(remote.map((r) => r.receipt_number))
         const localOnly = localReceipts.filter((l) => !remoteIds.has(l.id) && !remoteNums.has(l.receipt_number))
         return [...remote, ...localOnly]
-          .sort((a, b) => new Date(b.created_at || b.receipt_date).getTime() - new Date(a.created_at || a.receipt_date).getTime())
+          .sort(
+            (a, b) =>
+              new Date(b.created_at || b.receipt_date).getTime() -
+              new Date(a.created_at || a.receipt_date).getTime()
+          )
           .slice(0, limit)
       }
     } catch {}
   }
 
   return localReceipts.slice(0, limit)
+}
+
+export interface CustomerAccountInvoicePayment {
+  id: string
+  receiptNumber: string
+  paidAt: string
+  method: string
+  amount: number
+  reference: string | null
+  bankName: string | null
+  notes: string | null
+  status: string
+}
+
+export interface CustomerAccountInvoiceRow {
+  id: string
+  invoiceNumber: string
+  invoiceDate: string
+  dueDate: string | null
+  invoiceType: string
+  grandTotal: number
+  returnedAmount: number
+  paidAmount: number
+  balanceAmount: number
+  daysOutstanding: number
+  agingBucket: 'Current' | '31-60' | '61-90' | '91-120' | 'Over 120'
+  status: 'paid' | 'partial' | 'unpaid'
+  payments: CustomerAccountInvoicePayment[]
+  items: SalesInvoiceItemRow[]
+}
+
+export type CustomerInboundCheque = Awaited<ReturnType<typeof fetchCheques>>[number]
+
+export interface CustomerAccountDetailDataset {
+  customerId: string
+  customerCode: string
+  customerName: string
+  phone: string
+  email: string
+  customerType: string
+  creditStatus: 'active' | 'watch' | 'hold'
+  creditLimit: number
+  creditDays: number
+  openingBalance: number
+  customerCredit: number
+  totalInvoiced: number
+  totalReturned: number
+  totalPaid: number
+  totalOutstanding: number
+  availableCredit: number
+  outstandingInvoiceCount: number
+  latestInvoiceDays: number | null
+  aging: {
+    total: number
+    current: number
+    bucket31_60: number
+    bucket61_90: number
+    bucket91_120: number
+    over120: number
+  }
+  invoices: CustomerAccountInvoiceRow[]
+  receipts: CustomerReceipt[]
+  chequesInHand: CustomerInboundCheque[]
+  returnedOrHandedOverCheques: CustomerInboundCheque[]
+  adjustments: Array<{
+    id: string
+    date: string
+    type: string
+    direction: 'debit' | 'credit'
+    reference: string
+    amount: number
+    notes: string
+  }>
+}
+
+function resolveAgingBucket(days: number): CustomerAccountInvoiceRow['agingBucket'] {
+  if (days <= 30) return 'Current'
+  if (days <= 60) return '31-60'
+  if (days <= 90) return '61-90'
+  if (days <= 120) return '91-120'
+  return 'Over 120'
+}
+
+export async function fetchCustomerAccountDetail(
+  customerId: string
+): Promise<CustomerAccountDetailDataset> {
+  const [balancesList, allReceipts, allInboundCheques] = await Promise.all([
+    listCustomerBalances().catch(() => []),
+    fetchCustomerReceipts(250).catch(() => []),
+    fetchCheques({ direction: 'inbound' }).catch(() => []),
+  ])
+
+  const balanceRow = balancesList.find((b) => b.customer_id === customerId)
+  const profiles = getCustomerCreditProfiles()
+  const profile = profiles.find((p) => p.customer_id === customerId)
+
+  // Gather all customer invoices (paid, partial, and unpaid)
+  const localAr = getStoredArInvoices().filter((inv) => inv.customer_id === customerId)
+  const localPos = getStoredInvoices().filter(
+    (s) => s.header.customer_id === customerId && s.header.status === 'posted'
+  )
+
+  type MergedInv = {
+    id: string
+    invoiceNumber: string
+    invoiceDate: string
+    dueDate: string | null
+    invoiceType: string
+    grandTotal: number
+    paidAmount: number
+    balanceAmount: number
+    items: SalesInvoiceItemRow[]
+    directPayments: CustomerAccountInvoicePayment[]
+  }
+
+  const invMap = new Map<string, MergedInv>()
+
+  for (const s of localPos) {
+    const h = s.header
+    invMap.set(h.id, {
+      id: h.id,
+      invoiceNumber: h.invoice_number,
+      invoiceDate: (h.invoice_date || '').slice(0, 10),
+      dueDate: h.due_date ? String(h.due_date).slice(0, 10) : null,
+      invoiceType: h.invoice_type || 'credit',
+      grandTotal: Number(h.grand_total || 0),
+      paidAmount: Number(h.paid_amount || 0),
+      balanceAmount: Number(h.balance_amount || 0),
+      items: s.items || [],
+      directPayments: (s.payments || [])
+        .filter((p) => Number(p.amount || 0) > 0 && p.status !== 'reversed')
+        .map((p) => ({
+          id: p.id,
+          receiptNumber: p.payment_number || h.invoice_number,
+          paidAt: (p.payment_date || h.invoice_date || '').slice(0, 10),
+          method: p.payment_method,
+          amount: Number(p.amount || 0),
+          reference: p.cheque_number || p.card_reference || null,
+          bankName: p.bank_account_name || null,
+          notes: p.notes || null,
+          status: p.status || 'posted',
+        })),
+    })
+  }
+
+  for (const ar of localAr) {
+    const existing =
+      invMap.get(ar.id) ||
+      Array.from(invMap.values()).find((x) => x.invoiceNumber === ar.invoice_number)
+    if (existing) {
+      existing.paidAmount = Math.max(existing.paidAmount, Number(ar.paid_amount || 0))
+      existing.balanceAmount = Number(ar.balance_amount ?? existing.balanceAmount)
+    } else {
+      invMap.set(ar.id, {
+        id: ar.id,
+        invoiceNumber: ar.invoice_number,
+        invoiceDate: (ar.invoice_date || '').slice(0, 10),
+        dueDate: ar.due_date ? String(ar.due_date).slice(0, 10) : null,
+        invoiceType: 'credit',
+        grandTotal: Number(ar.grand_total || 0),
+        paidAmount: Number(ar.paid_amount || 0),
+        balanceAmount: Number(ar.balance_amount || 0),
+        items: [],
+        directPayments: [],
+      })
+    }
+  }
+
+  if (!isBackendOffline()) {
+    try {
+      const companyId = await currentCompanyId().catch(() => 'company-babybloom')
+      const { data, error } = await getTable('sales_invoices')
+        .select('id, invoice_number, invoice_date, due_date, grand_total, paid_amount, balance_amount, invoice_type, status')
+        .eq('company_id', companyId)
+        .eq('customer_id', customerId)
+        .eq('status', 'posted')
+        .order('invoice_date', { ascending: false })
+
+      if (!error && data && data.length > 0) {
+        const remote = data as unknown as Array<{
+          id: string
+          invoice_number: string
+          invoice_date: string
+          due_date?: string | null
+          grand_total: number
+          paid_amount: number
+          balance_amount: number
+          invoice_type?: string | null
+        }>
+        for (const r of remote) {
+          const existing =
+            invMap.get(r.id) ||
+            Array.from(invMap.values()).find((x) => x.invoiceNumber === r.invoice_number)
+          if (existing) {
+            existing.grandTotal = Number(r.grand_total || existing.grandTotal)
+            existing.paidAmount = Number(r.paid_amount ?? existing.paidAmount)
+            existing.balanceAmount = Number(r.balance_amount ?? existing.balanceAmount)
+            existing.invoiceType = r.invoice_type || existing.invoiceType
+          } else {
+            invMap.set(r.id, {
+              id: r.id,
+              invoiceNumber: r.invoice_number,
+              invoiceDate: (r.invoice_date || '').slice(0, 10),
+              dueDate: r.due_date ? String(r.due_date).slice(0, 10) : null,
+              invoiceType: r.invoice_type || 'credit',
+              grandTotal: Number(r.grand_total || 0),
+              paidAmount: Number(r.paid_amount || 0),
+              balanceAmount: Number(r.balance_amount || 0),
+              items: [],
+              directPayments: [],
+            })
+          }
+        }
+      }
+    } catch {}
+  }
+
+  // Receipts belonging to this customer
+  const customerReceipts = allReceipts
+    .filter((r) => r.customer_id === customerId && r.status !== 'reversed')
+    .sort(
+      (a, b) =>
+        new Date(b.receipt_date || b.created_at).getTime() -
+        new Date(a.receipt_date || a.created_at).getTime()
+    )
+
+  // Map inbound cheques to reference -> bank name lookup
+  const customerCheques = allInboundCheques.filter(
+    (c) =>
+      c.reference_id === customerId ||
+      (balanceRow?.customer_name &&
+        c.payee_payor_name?.toLowerCase().trim() === balanceRow.customer_name.toLowerCase().trim())
+  )
+  const chequeByNo = new Map(
+    customerCheques.map((c) => [String(c.cheque_number || '').trim(), c])
+  )
+
+  // Map receipt allocations by invoice id & invoice number
+  const paymentsByInvoiceId = new Map<string, CustomerAccountInvoicePayment[]>()
+  for (const rec of customerReceipts) {
+    for (const alloc of rec.allocations || []) {
+      const targetId = alloc.invoice_id
+      const chqMatch = rec.card_reference ? chequeByNo.get(String(rec.card_reference).trim()) : undefined
+      const item: CustomerAccountInvoicePayment = {
+        id: `${rec.id}-${targetId}`,
+        receiptNumber: rec.receipt_number,
+        paidAt: (rec.receipt_date || rec.created_at || '').slice(0, 10),
+        method: rec.payment_method,
+        amount: Number(alloc.allocated_amount || rec.amount || 0),
+        reference: rec.card_reference || chqMatch?.cheque_number || null,
+        bankName: chqMatch?.bank_name || null,
+        notes: rec.notes || null,
+        status: rec.status || 'posted',
+      }
+      const list = paymentsByInvoiceId.get(targetId) || []
+      list.push(item)
+      paymentsByInvoiceId.set(targetId, list)
+    }
+  }
+
+  // Returns & Ledger Adjustments for this customer
+  const returnsForCustomer = getStoredReturns().filter(
+    (r) => r.header.customer_id === customerId && r.header.status === 'posted'
+  )
+  const returnSumByInvoice = new Map<string, number>()
+  for (const ret of returnsForCustomer) {
+    const invKey = ret.header.sales_invoice_id || ret.header.invoice_id
+    if (invKey) {
+      returnSumByInvoice.set(
+        invKey,
+        (returnSumByInvoice.get(invKey) || 0) + Number(ret.header.grand_total || 0)
+      )
+    }
+  }
+
+  const arAdjustments = getStoredArAdjustments().filter((a) => a.customer_id === customerId)
+  const nowMs = Date.now()
+
+  const invoiceRows: CustomerAccountInvoiceRow[] = Array.from(invMap.values())
+    .map((inv) => {
+      const invDateMs = inv.invoiceDate ? new Date(inv.invoiceDate).getTime() : nowMs
+      const daysOutstanding = Math.max(0, Math.floor((nowMs - invDateMs) / 86_400_000))
+      const agingBucket = resolveAgingBucket(daysOutstanding)
+      const retAmt = returnSumByInvoice.get(inv.id) || 0
+
+      // Combine receipt allocations + direct invoice payments without duplicating same date/amount/method
+      const receiptPays = paymentsByInvoiceId.get(inv.id) || []
+      const combinedPayments = [...receiptPays]
+      for (const dp of inv.directPayments) {
+        const alreadyInReceipts = receiptPays.some(
+          (rp) =>
+            Math.abs(rp.amount - dp.amount) < 0.01 &&
+            rp.method === dp.method &&
+            rp.paidAt === dp.paidAt
+        )
+        if (!alreadyInReceipts) {
+          combinedPayments.push(dp)
+        }
+      }
+      combinedPayments.sort(
+        (a, b) => new Date(b.paidAt || 0).getTime() - new Date(a.paidAt || 0).getTime()
+      )
+
+      const balance = Math.max(0, Number(inv.balanceAmount || 0))
+      const paid = Math.max(0, Number(inv.paidAmount || 0))
+      const status: 'paid' | 'partial' | 'unpaid' =
+        balance <= 0.01 ? 'paid' : paid > 0.01 ? 'partial' : 'unpaid'
+
+      return {
+        id: inv.id,
+        invoiceNumber: inv.invoiceNumber,
+        invoiceDate: inv.invoiceDate,
+        dueDate: inv.dueDate,
+        invoiceType: inv.invoiceType,
+        grandTotal: inv.grandTotal,
+        returnedAmount: retAmt,
+        paidAmount: paid,
+        balanceAmount: balance,
+        daysOutstanding,
+        agingBucket,
+        status,
+        payments: combinedPayments,
+        items: inv.items,
+      }
+    })
+    .sort((a, b) => (b.invoiceDate || '').localeCompare(a.invoiceDate || ''))
+
+  // Aging totals across open invoice balances
+  const aging = { total: 0, current: 0, bucket31_60: 0, bucket61_90: 0, bucket91_120: 0, over120: 0 }
+  for (const inv of invoiceRows) {
+    if (inv.balanceAmount <= 0) continue
+    aging.total += inv.balanceAmount
+    if (inv.agingBucket === 'Current') aging.current += inv.balanceAmount
+    else if (inv.agingBucket === '31-60') aging.bucket31_60 += inv.balanceAmount
+    else if (inv.agingBucket === '61-90') aging.bucket61_90 += inv.balanceAmount
+    else if (inv.agingBucket === '91-120') aging.bucket91_120 += inv.balanceAmount
+    else aging.over120 += inv.balanceAmount
+  }
+
+  const outstandingInvoices = invoiceRows.filter((i) => i.balanceAmount > 0.01)
+  const latestInvoiceDays =
+    outstandingInvoices.length > 0
+      ? Math.min(...outstandingInvoices.map((i) => i.daysOutstanding))
+      : null
+
+  const totalInvoiced =
+    invoiceRows.length > 0
+      ? invoiceRows.reduce((s, i) => s + i.grandTotal, 0)
+      : Number(balanceRow?.invoice_balance || 0)
+  const totalReturned =
+    returnsForCustomer.reduce((s, r) => s + Number(r.header.grand_total || 0), 0) +
+    Number(balanceRow?.return_balance || 0)
+  const totalPaid = Math.max(
+    invoiceRows.reduce((s, i) => s + i.paidAmount, 0),
+    Number(balanceRow?.payment_balance || 0)
+  )
+  const totalOutstanding =
+    balanceRow !== undefined
+      ? Number(balanceRow.total_outstanding || 0)
+      : Math.max(0, Number(profile?.opening_balance || 0) + aging.total)
+
+  // Customer advance credit (if negative opening balance or unallocated overpayments)
+  const creditLimit = Number(profile?.credit_limit ?? balanceRow?.credit_limit ?? 0)
+  const availableCredit = creditLimit > 0 ? creditLimit - totalOutstanding : 0
+  const unallocatedReceiptSum = customerReceipts
+    .filter((r) => !(r.allocations && r.allocations.length > 0))
+    .reduce((s, r) => s + Number(r.amount || 0), 0)
+  const openingAdv = Number(profile?.opening_balance || 0) < 0 ? Math.abs(Number(profile?.opening_balance || 0)) : 0
+  const customerCredit = Math.max(0, openingAdv || (totalOutstanding === 0 ? unallocatedReceiptSum : 0))
+
+  const adjustments = [
+    ...returnsForCustomer.map((ret) => ({
+      id: `ret-${ret.header.id}`,
+      date: ret.header.return_date,
+      type: 'Sales Return',
+      direction: 'credit' as const,
+      reference: ret.header.return_number,
+      amount: Number(ret.header.grand_total || 0),
+      notes: ret.header.reason || ret.header.notes || 'Customer return',
+    })),
+    ...arAdjustments.map((adj) => ({
+      id: adj.id,
+      date: adj.entry_date,
+      type:
+        adj.entry_type === 'cheque_return'
+          ? 'Dishonoured Cheque'
+          : adj.entry_type === 'return'
+            ? 'Return Credit Note'
+            : adj.entry_type === 'debit_note'
+              ? 'Debit Note'
+              : 'Ledger Adjustment',
+      direction: adj.direction,
+      reference: adj.reference_number || adj.entry_type.toUpperCase(),
+      amount: Number(adj.amount || 0),
+      notes: adj.notes || 'Manual subledger adjustment',
+    })),
+  ].sort((a, b) => (b.date || '').localeCompare(a.date || ''))
+
+  return {
+    customerId,
+    customerCode: balanceRow?.customer_code || profile?.customer_code || 'CUST',
+    customerName: balanceRow?.customer_name || profile?.customer_name || 'Customer',
+    phone: balanceRow?.phone || profile?.phone || '—',
+    email: balanceRow?.email || profile?.email || '—',
+    customerType: profile?.customer_type || 'retail',
+    creditStatus: profile?.credit_status || 'active',
+    creditLimit,
+    creditDays: Number(profile?.credit_days ?? 30),
+    openingBalance: Number(profile?.opening_balance ?? 0),
+    customerCredit,
+    totalInvoiced,
+    totalReturned,
+    totalPaid,
+    totalOutstanding,
+    availableCredit,
+    outstandingInvoiceCount: outstandingInvoices.length,
+    latestInvoiceDays,
+    aging: {
+      total: aging.total > 0 ? aging.total : totalOutstanding,
+      current: aging.current,
+      bucket31_60: aging.bucket31_60,
+      bucket61_90: aging.bucket61_90,
+      bucket91_120: aging.bucket91_120,
+      over120: aging.over120,
+    },
+    invoices: invoiceRows,
+    receipts: customerReceipts,
+    chequesInHand: customerCheques.filter((c) => c.status === 'in_hand' || c.status === 'deposited'),
+    returnedOrHandedOverCheques: customerCheques.filter(
+      (c) => c.status === 'returned' || c.status === 'cancelled'
+    ),
+    adjustments,
+  }
 }
 
 // ============================================================================
@@ -700,8 +1306,8 @@ export async function createAndPostSupplierPayment(payload: {
     saveStoredSupplierPayments([newRecord as any, ...existingPayments])
   } catch {}
 
-  // 1b. Register outbound cheque in Cheque Registry if payment_method === 'cheque'
-  if (payload.payment_method === 'cheque' && Number(payload.amount || 0) > 0) {
+  // 1b. Register outbound cheque in Cheque Registry if payment_method === 'cheque' and caller didn't pre-create it
+  if (payload.payment_method === 'cheque' && Number(payload.amount || 0) > 0 && !payload.cheque_id) {
     try {
       const chequeNumber = (payload.reference_number || payload.cheque_id || `CHQ-${Date.now().toString().slice(-6)}`).trim()
       const existingCheques = getStoredCheques()
@@ -823,6 +1429,30 @@ export async function createAndPostSupplierPayment(payload: {
 
   if (!isBackendOffline()) {
     try {
+      const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+      const companyId = await currentCompanyId().catch(() => '')
+      let resolvedBankId =
+        payload.bank_account_id && uuidRe.test(payload.bank_account_id)
+          ? payload.bank_account_id
+          : null
+
+      if (
+        !resolvedBankId &&
+        ['bank', 'card', 'online'].includes(payload.payment_method) &&
+        uuidRe.test(companyId)
+      ) {
+        const { data: bankRows } = await getTable('bank_accounts')
+          .select('id')
+          .eq('company_id', companyId)
+          .eq('is_active', true)
+          .limit(1)
+        resolvedBankId = (bankRows as unknown as Array<{ id?: string }> | null)?.[0]?.id || null
+      }
+
+      const supabaseMethod = !payload.purchase_id && payload.payment_method !== 'cheque'
+        ? 'supplier_advance'
+        : payload.payment_method
+
       // Create supplier payment draft
       const createRes = await callRpc<{ id: string; document_number: string; status: string }>(
         'create_supplier_payment',
@@ -832,9 +1462,9 @@ export async function createAndPostSupplierPayment(payload: {
             vendor_id: payload.vendor_id,
             purchase_id: payload.purchase_id || null,
             payment_date: payload.payment_date,
-            payment_method: payload.payment_method,
+            payment_method: supabaseMethod,
             amount: payload.amount,
-            bank_account_id: payload.bank_account_id || null,
+            bank_account_id: resolvedBankId,
             cheque_id: payload.cheque_id || null,
             reference_number: payload.reference_number || null,
             notes: payload.notes || null,
@@ -915,6 +1545,456 @@ export async function fetchSupplierPaymentsHistory(limit = 100) {
   }
 
   return localMapped.slice(0, limit)
+}
+
+export interface SupplierAccountPurchasePayment {
+  id: string
+  paymentNumber: string
+  paidAt: string
+  method: string
+  amount: number
+  reference: string | null
+  bankName: string | null
+  notes: string | null
+  status: string
+}
+
+export interface SupplierAccountPurchaseRow {
+  id: string
+  purchaseNumber: string
+  vendorInvoiceNumber: string | null
+  purchaseDate: string
+  dueDate: string | null
+  paymentType: string
+  grandTotal: number
+  returnedAmount: number
+  paidAmount: number
+  balanceAmount: number
+  daysOutstanding: number
+  agingBucket: 'Current' | '31-60' | '61-90' | '91-120' | 'Over 120'
+  status: 'paid' | 'partial' | 'unpaid' | 'reversed'
+  payments: SupplierAccountPurchasePayment[]
+  items: PurchaseItemRow[]
+}
+
+export interface SupplierAccountDetailDataset {
+  vendorId: string
+  vendorCode: string
+  vendorName: string
+  phone: string
+  email: string
+  openingBalance: number
+  supplierAdvance: number
+  totalPurchased: number
+  totalReturned: number
+  totalPaid: number
+  totalOutstanding: number
+  overdueAmount: number
+  outstandingBillCount: number
+  latestBillDays: number | null
+  aging: {
+    total: number
+    current: number
+    bucket31_60: number
+    bucket61_90: number
+    bucket91_120: number
+    over120: number
+  }
+  purchases: SupplierAccountPurchaseRow[]
+  payments: PurchasePayment[]
+  outboundCheques: CustomerInboundCheque[]
+  adjustments: Array<{
+    id: string
+    date: string
+    type: string
+    direction: 'debit' | 'credit'
+    reference: string
+    amount: number
+    notes: string
+  }>
+}
+
+export async function fetchSupplierAccountDetail(
+  vendorId: string
+): Promise<SupplierAccountDetailDataset> {
+  const [balancesList, allPayments, allOutboundCheques] = await Promise.all([
+    listSupplierBalances().catch(() => []),
+    listSupplierPayments().catch(() => []),
+    fetchCheques({ direction: 'outbound' }).catch(() => []),
+  ])
+
+  const balanceRow = balancesList.find((v) => v.vendor_id === vendorId)
+  const localPurchases = getAllLocalPurchases().filter((p) => p.header.vendor_id === vendorId)
+
+  type MergedPur = {
+    id: string
+    purchaseNumber: string
+    vendorInvoiceNumber: string | null
+    purchaseDate: string
+    dueDate: string | null
+    paymentType: string
+    statusStr: string
+    grandTotal: number
+    returnedAmount: number
+    paidAmount: number
+    balanceAmount: number
+    items: PurchaseItemRow[]
+    directPayments: SupplierAccountPurchasePayment[]
+  }
+
+  const purMap = new Map<string, MergedPur>()
+  for (const p of localPurchases) {
+    const h = p.header
+    purMap.set(h.id, {
+      id: h.id,
+      purchaseNumber: h.purchase_number,
+      vendorInvoiceNumber: h.vendor_invoice_number || h.internal_reference || null,
+      purchaseDate: (h.purchase_date || '').slice(0, 10),
+      dueDate: h.due_date ? String(h.due_date).slice(0, 10) : null,
+      paymentType: h.purchase_type || 'credit',
+      statusStr: h.status || 'posted',
+      grandTotal: Number(h.grand_total || 0),
+      returnedAmount: Number(h.returned_amount || 0),
+      paidAmount: Number(h.paid_amount || 0),
+      balanceAmount: Number(h.balance_amount || 0),
+      items: p.items || [],
+      directPayments: (p.payments || [])
+        .filter((pay) => Number(pay.amount || 0) > 0 && pay.status !== 'reversed')
+        .map((pay) => ({
+          id: pay.id,
+          paymentNumber: pay.payment_number || h.purchase_number,
+          paidAt: (pay.payment_date || h.purchase_date || '').slice(0, 10),
+          method: pay.payment_method,
+          amount: Number(pay.amount || 0),
+          reference: pay.reference_number || null,
+          bankName: pay.bank_account_name || null,
+          notes: pay.notes || null,
+          status: pay.status || 'posted',
+        })),
+    })
+  }
+
+  if (!isBackendOffline()) {
+    try {
+      const companyId = await currentCompanyId().catch(() => 'company-babybloom')
+      const { data, error } = await getTable('purchase_history')
+        .select('*')
+        .eq('company_id', companyId)
+        .eq('vendor_id', vendorId)
+        .in('status', ['posted', 'reversed'])
+        .order('purchase_date', { ascending: false })
+
+      if (!error && data && data.length > 0) {
+        const remote = data as unknown as Array<{
+          id: string
+          purchase_number: string
+          vendor_invoice_number?: string | null
+          purchase_date: string
+          due_date?: string | null
+          purchase_type?: string | null
+          status?: string
+          grand_total: number
+          returned_amount?: number
+          paid_amount: number
+          balance_amount: number
+        }>
+        for (const r of remote) {
+          const existing =
+            purMap.get(r.id) ||
+            Array.from(purMap.values()).find((x) => x.purchaseNumber === r.purchase_number)
+          if (existing) {
+            existing.grandTotal = Number(r.grand_total ?? existing.grandTotal)
+            existing.paidAmount = Math.max(existing.paidAmount, Number(r.paid_amount || 0))
+            existing.balanceAmount = Math.min(existing.balanceAmount, Number(r.balance_amount ?? existing.balanceAmount))
+            existing.returnedAmount = Math.max(existing.returnedAmount, Number(r.returned_amount || 0))
+            existing.statusStr = r.status || existing.statusStr
+          } else {
+            purMap.set(r.id, {
+              id: r.id,
+              purchaseNumber: r.purchase_number,
+              vendorInvoiceNumber: r.vendor_invoice_number || null,
+              purchaseDate: (r.purchase_date || '').slice(0, 10),
+              dueDate: r.due_date ? String(r.due_date).slice(0, 10) : null,
+              paymentType: r.purchase_type || 'credit',
+              statusStr: r.status || 'posted',
+              grandTotal: Number(r.grand_total || 0),
+              returnedAmount: Number(r.returned_amount || 0),
+              paidAmount: Number(r.paid_amount || 0),
+              balanceAmount: Number(r.balance_amount || 0),
+              items: [],
+              directPayments: [],
+            })
+          }
+        }
+      }
+    } catch {}
+  }
+
+  const vendorPayments = allPayments
+    .filter((p) => p.vendor_id === vendorId && p.status !== 'reversed')
+    .sort(
+      (a, b) =>
+        new Date(b.payment_date || b.created_at || 0).getTime() -
+        new Date(a.payment_date || a.created_at || 0).getTime()
+    )
+
+  const vendorCheques = allOutboundCheques.filter(
+    (c) =>
+      c.reference_id === vendorId ||
+      (balanceRow?.vendor_name &&
+        c.payee_payor_name?.toLowerCase().trim() === balanceRow.vendor_name.toLowerCase().trim())
+  )
+  const chequeByNo = new Map(vendorCheques.map((c) => [String(c.cheque_number || '').trim(), c]))
+
+  // Match payments linked directly to a purchase OR fallback FIFO across open bills for on-account supplier payments
+  const paymentsByPurchaseId = new Map<string, SupplierAccountPurchasePayment[]>()
+  const unlinkedPayments: PurchasePayment[] = []
+
+  for (const pay of vendorPayments) {
+    const chqMatch = pay.reference_number ? chequeByNo.get(String(pay.reference_number).trim()) : undefined
+    const mapped: SupplierAccountPurchasePayment = {
+      id: pay.id,
+      paymentNumber: pay.payment_number,
+      paidAt: (pay.payment_date || pay.created_at || '').slice(0, 10),
+      method: pay.payment_method,
+      amount: Number(pay.amount || 0),
+      reference: pay.reference_number || null,
+      bankName: chqMatch?.bank_name || pay.bank_account_name || null,
+      notes: pay.notes || null,
+      status: pay.status || 'posted',
+    }
+    if (pay.purchase_id) {
+      const list = paymentsByPurchaseId.get(pay.purchase_id) || []
+      list.push(mapped)
+      paymentsByPurchaseId.set(pay.purchase_id, list)
+    } else {
+      unlinkedPayments.push(pay)
+    }
+  }
+
+  // Apply direct bill payments first, and allocate unlinked payments FIFO so bill balances & payment details stay accurate
+  const sortedAsc = Array.from(purMap.values())
+    .filter((p) => p.statusStr !== 'draft' && p.statusStr !== 'cancelled')
+    .sort((a, b) => (a.purchaseDate || '').localeCompare(b.purchaseDate || ''))
+
+  for (const pur of sortedAsc) {
+    const linked = paymentsByPurchaseId.get(pur.id) || []
+    for (const lp of linked) {
+      const alreadyInDirect = pur.directPayments.some(
+        (dp) =>
+          Math.abs(dp.amount - lp.amount) < 0.01 &&
+          dp.method === lp.method &&
+          dp.paidAt === lp.paidAt
+      )
+      if (!alreadyInDirect) {
+        pur.paidAmount = Math.min(pur.grandTotal, pur.paidAmount + lp.amount)
+        pur.balanceAmount = Math.max(0, pur.grandTotal - pur.returnedAmount - pur.paidAmount)
+      }
+    }
+  }
+
+  // Allocate general on-account payments FIFO so paid/balance & payment details reflect on bills
+  for (const pay of unlinkedPayments) {
+    let rem = Number(pay.amount || 0)
+    const chqMatch = pay.reference_number ? chequeByNo.get(String(pay.reference_number).trim()) : undefined
+    for (const pur of sortedAsc) {
+      if (rem <= 0.005 || pur.balanceAmount <= 0.005) continue
+      const alloc = Math.min(rem, pur.balanceAmount)
+      pur.paidAmount = Math.round((pur.paidAmount + alloc) * 100) / 100
+      pur.balanceAmount = Math.max(0, Math.round((pur.balanceAmount - alloc) * 100) / 100)
+      rem = Math.round((rem - alloc) * 100) / 100
+
+      const list = paymentsByPurchaseId.get(pur.id) || []
+      list.push({
+        id: `${pay.id}-${pur.id}`,
+        paymentNumber: pay.payment_number,
+        paidAt: (pay.payment_date || pay.created_at || '').slice(0, 10),
+        method: pay.payment_method,
+        amount: alloc,
+        reference: pay.reference_number || null,
+        bankName: chqMatch?.bank_name || pay.bank_account_name || null,
+        notes: pay.notes || null,
+        status: pay.status || 'posted',
+      })
+      paymentsByPurchaseId.set(pur.id, list)
+    }
+  }
+
+  const returnsForVendor = getAllLocalReturns().filter(
+    (r) => r.header.vendor_id === vendorId && r.header.status === 'posted'
+  )
+  const nowMs = Date.now()
+
+  const purchaseRows: SupplierAccountPurchaseRow[] = Array.from(purMap.values())
+    .filter((p) => p.statusStr !== 'draft' && p.statusStr !== 'cancelled')
+    .map((p) => {
+      const pDateMs = p.purchaseDate ? new Date(p.purchaseDate).getTime() : nowMs
+      const daysOutstanding = Math.max(0, Math.floor((nowMs - pDateMs) / 86_400_000))
+      const agingBucket = resolveAgingBucket(daysOutstanding)
+
+      const linkedPays = paymentsByPurchaseId.get(p.id) || []
+      const combinedPayments = [...linkedPays]
+      for (const dp of p.directPayments) {
+        const dup = linkedPays.some(
+          (lp) =>
+            Math.abs(lp.amount - dp.amount) < 0.01 &&
+            lp.method === dp.method &&
+            lp.paidAt === dp.paidAt
+        )
+        if (!dup) combinedPayments.push(dp)
+      }
+      combinedPayments.sort(
+        (a, b) => new Date(b.paidAt || 0).getTime() - new Date(a.paidAt || 0).getTime()
+      )
+
+      const balance = Math.max(0, Number(p.balanceAmount || 0))
+      const paid = Math.max(0, Number(p.paidAmount || 0))
+      const status: SupplierAccountPurchaseRow['status'] =
+        p.statusStr === 'reversed'
+          ? 'reversed'
+          : balance <= 0.01
+            ? 'paid'
+            : paid > 0.01
+              ? 'partial'
+              : 'unpaid'
+
+      return {
+        id: p.id,
+        purchaseNumber: p.purchaseNumber,
+        vendorInvoiceNumber: p.vendorInvoiceNumber,
+        purchaseDate: p.purchaseDate,
+        dueDate: p.dueDate,
+        paymentType: p.paymentType,
+        grandTotal: p.grandTotal,
+        returnedAmount: p.returnedAmount,
+        paidAmount: paid,
+        balanceAmount: balance,
+        daysOutstanding,
+        agingBucket,
+        status,
+        payments: combinedPayments,
+        items: p.items,
+      }
+    })
+    .sort((a, b) => (b.purchaseDate || '').localeCompare(a.purchaseDate || ''))
+
+  const aging = { total: 0, current: 0, bucket31_60: 0, bucket61_90: 0, bucket91_120: 0, over120: 0 }
+  for (const pur of purchaseRows) {
+    if (pur.status === 'reversed' || pur.balanceAmount <= 0) continue
+    aging.total += pur.balanceAmount
+    if (pur.agingBucket === 'Current') aging.current += pur.balanceAmount
+    else if (pur.agingBucket === '31-60') aging.bucket31_60 += pur.balanceAmount
+    else if (pur.agingBucket === '61-90') aging.bucket61_90 += pur.balanceAmount
+    else if (pur.agingBucket === '91-120') aging.bucket91_120 += pur.balanceAmount
+    else aging.over120 += pur.balanceAmount
+  }
+
+  const openBills = purchaseRows.filter((p) => p.status !== 'reversed' && p.balanceAmount > 0.01)
+  const latestBillDays =
+    openBills.length > 0 ? Math.min(...openBills.map((b) => b.daysOutstanding)) : null
+
+  const totalPurchased =
+    purchaseRows.length > 0
+      ? purchaseRows.reduce((s, p) => s + p.grandTotal, 0)
+      : Number(balanceRow?.purchase_balance || 0)
+  const totalReturned = Math.max(
+    returnsForVendor.reduce((s, r) => s + Number(r.header.balance_adjustment || r.header.grand_total || 0), 0),
+    Number(balanceRow?.purchase_return_balance || 0)
+  )
+  const totalPaid = Math.max(
+    purchaseRows.reduce((s, p) => s + p.paidAmount, 0),
+    Number(balanceRow?.payment_balance || 0)
+  )
+  const rawOutstanding =
+    balanceRow !== undefined
+      ? Number(balanceRow.total_outstanding || 0)
+      : aging.total
+  const totalOutstanding = Math.max(0, rawOutstanding)
+  const supplierAdvance =
+    balanceRow?.supplier_advance !== undefined && Number(balanceRow.supplier_advance) > 0
+      ? Number(balanceRow.supplier_advance)
+      : rawOutstanding < 0
+        ? Math.abs(rawOutstanding)
+        : 0
+
+  let vendorNotes: Array<{
+    id: string
+    date: string
+    type: string
+    direction: 'debit' | 'credit'
+    reference: string
+    amount: number
+    notes: string
+  }> = []
+  try {
+    const rawNotes = localStorage.getItem('bb_debit_credit_notes_list')
+    if (rawNotes) {
+      const parsed = JSON.parse(rawNotes) as Array<{
+        id: string
+        entity_type: string
+        entity_id: string
+        note_type: string
+        note_number?: string
+        note_date?: string
+        status: string
+        amount: number
+        reason?: string
+      }>
+      vendorNotes = parsed
+        .filter((n) => n.entity_type === 'vendor' && n.entity_id === vendorId && n.status === 'posted')
+        .map((n) => ({
+          id: n.id,
+          date: n.note_date || '',
+          type: n.note_type === 'debit_note' ? 'Debit Note' : 'Credit Note',
+          direction: n.note_type === 'debit_note' ? ('debit' as const) : ('credit' as const),
+          reference: n.note_number || n.note_type.toUpperCase(),
+          amount: Number(n.amount || 0),
+          notes: n.reason || 'Supplier ledger note',
+        }))
+    }
+  } catch {}
+
+  const adjustments = [
+    ...returnsForVendor.map((ret) => ({
+      id: `pret-${ret.header.id}`,
+      date: ret.header.return_date,
+      type: 'Purchase Return',
+      direction: 'debit' as const,
+      reference: ret.header.return_number,
+      amount: Number(ret.header.grand_total || 0),
+      notes: ret.header.reason || ret.header.notes || 'Supplier return',
+    })),
+    ...vendorNotes,
+  ].sort((a, b) => (b.date || '').localeCompare(a.date || ''))
+
+  return {
+    vendorId,
+    vendorCode: balanceRow?.vendor_code || 'VEND',
+    vendorName: balanceRow?.vendor_name || 'Supplier',
+    phone: balanceRow?.phone || '—',
+    email: balanceRow?.email || '—',
+    openingBalance: Number(balanceRow?.opening_balance || 0),
+    supplierAdvance,
+    totalPurchased,
+    totalReturned,
+    totalPaid,
+    totalOutstanding,
+    overdueAmount: Number(balanceRow?.overdue_amount || 0),
+    outstandingBillCount: openBills.length,
+    latestBillDays,
+    aging: {
+      total: aging.total > 0 ? aging.total : totalOutstanding,
+      current: aging.current,
+      bucket31_60: aging.bucket31_60,
+      bucket61_90: aging.bucket61_90,
+      bucket91_120: aging.bucket91_120,
+      over120: aging.over120,
+    },
+    purchases: purchaseRows,
+    payments: vendorPayments,
+    outboundCheques: vendorCheques,
+    adjustments,
+  }
 }
 
 

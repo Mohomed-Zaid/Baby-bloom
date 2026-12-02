@@ -1,6 +1,6 @@
 import { useState, useMemo, useEffect } from 'react'
-import { Link } from 'react-router-dom'
-import { useQuery } from '@tanstack/react-query'
+import { Link, useSearchParams } from 'react-router-dom'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Barcode as BarcodeIcon,
   Printer,
@@ -24,12 +24,16 @@ import {
   X,
   Copy,
   Hash,
+  Save,
 } from 'lucide-react'
 import { generateBarcodeSvg } from '../lib/barcodeGenerator'
 import { formatLkr } from '../lib/currency'
 import {
   type BarcodeLabelTemplate,
+  deleteBarcodeTemplate,
+  fetchBarcodeTemplates,
   lookupPriceCheck,
+  saveBarcodeTemplate,
   type PriceCheckResult,
 } from '../services/extrasService'
 import { listOpeningStockVariants, listCurrentStock } from '../services/inventory'
@@ -144,6 +148,8 @@ const PRESET_TEMPLATES: BarcodeLabelTemplate[] = [
 
 export const BarcodeGeneratorPage: React.FC = () => {
   const branchId = useBranchStore((state) => state.branchId)
+  const queryClient = useQueryClient()
+  const [searchParams] = useSearchParams()
 
   // ── Navigation Tabs ──────────────────────────────────────────────────────────
   const [activeTab, setActiveTab] = useState<'single' | 'batch' | 'templates'>('single')
@@ -176,6 +182,8 @@ export const BarcodeGeneratorPage: React.FC = () => {
 
   // ── Template State ───────────────────────────────────────────────────────────
   const [selectedPresetIndex, setSelectedPresetIndex] = useState(0)
+  const [selectedSavedTemplate, setSelectedSavedTemplate] = useState<BarcodeLabelTemplate | null>(null)
+  const [customTemplateName, setCustomTemplateName] = useState('Baby Bloom Custom Label')
   const [customWidthMm, setCustomWidthMm] = useState<number>(50)
   const [customHeightMm, setCustomHeightMm] = useState<number>(25)
   const [customColumns, setCustomColumns] = useState<number>(1)
@@ -231,10 +239,68 @@ export const BarcodeGeneratorPage: React.FC = () => {
   }
 
   // ── Active Template Calculation ──────────────────────────────────────────────
+  const { data: savedTemplates = [] } = useQuery({
+    queryKey: ['barcode-saved-templates'],
+    queryFn: fetchBarcodeTemplates,
+    staleTime: 30_000,
+  })
+
+  const saveTemplateMutation = useMutation({
+    mutationFn: (tpl: BarcodeLabelTemplate) => saveBarcodeTemplate(tpl),
+    onSuccess: (saved) => {
+      setSelectedSavedTemplate(saved)
+      setIsCustomTemplate(false)
+      void queryClient.invalidateQueries({ queryKey: ['barcode-saved-templates'] })
+      showToast(`Saved template "${saved.template_name}"`, 'success')
+    },
+    onError: (err: unknown) => {
+      showToast(err instanceof Error ? err.message : 'Unable to save template', 'error')
+    },
+  })
+
+  const deleteTemplateMutation = useMutation({
+    mutationFn: (id: string) => deleteBarcodeTemplate(id),
+    onSuccess: (_res, deletedId) => {
+      if (selectedSavedTemplate?.id === deletedId) {
+        setSelectedSavedTemplate(null)
+      }
+      void queryClient.invalidateQueries({ queryKey: ['barcode-saved-templates'] })
+      showToast('Deleted custom template', 'info')
+    },
+  })
+
+  // Preload item cleanly if navigated from Price Checker / Product catalog (?barcode=...)
+  useEffect(() => {
+    const paramCode = (
+      searchParams.get('barcode') ||
+      searchParams.get('sku') ||
+      searchParams.get('q') ||
+      ''
+    ).trim()
+    if (!paramCode) return
+    let cancelled = false
+    void lookupPriceCheck(paramCode, branchId || undefined).then((matches) => {
+      if (cancelled || !matches || matches.length === 0) return
+      const prod = matches[0]
+      if (!prod) return
+      setSelectedProduct(prod)
+      setCustomTitle(prod.product_name)
+      setCustomBarcode(prod.barcode || prod.sku)
+      setCustomPrice(prod.retail_price)
+      showToast(`Loaded "${prod.product_name}" (${prod.sku}) for label design`, 'info')
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [searchParams, branchId])
+
   const currentTemplate: BarcodeLabelTemplate = useMemo(() => {
+    if (selectedSavedTemplate) {
+      return selectedSavedTemplate
+    }
     if (isCustomTemplate) {
       return {
-        template_name: `Custom ${customWidthMm}mm × ${customHeightMm}mm`,
+        template_name: customTemplateName.trim() || `Custom ${customWidthMm}mm × ${customHeightMm}mm`,
         paper_width_mm: customWidthMm,
         paper_height_mm: customHeightMm,
         columns: customColumns,
@@ -246,7 +312,18 @@ export const BarcodeGeneratorPage: React.FC = () => {
       }
     }
     return (PRESET_TEMPLATES[selectedPresetIndex] ?? PRESET_TEMPLATES[0])!
-  }, [isCustomTemplate, customWidthMm, customHeightMm, customColumns, showBarcode, showPrice, showMfgExp, selectedPresetIndex])
+  }, [
+    selectedSavedTemplate,
+    isCustomTemplate,
+    customTemplateName,
+    customWidthMm,
+    customHeightMm,
+    customColumns,
+    showBarcode,
+    showPrice,
+    showMfgExp,
+    selectedPresetIndex,
+  ])
 
   // ── Product Searches ─────────────────────────────────────────────────────────
   const { data: searchResults = [], isLoading: isSearching } = useQuery({
@@ -349,6 +426,55 @@ export const BarcodeGeneratorPage: React.FC = () => {
     a.click()
     URL.revokeObjectURL(url)
     showToast(`Downloaded vector barcode-${activeBarcode}.svg`, 'success')
+  }
+
+  // Download High-DPI PNG Barcode Sticker
+  const handleDownloadPng = () => {
+    const svgBlob = new Blob([singleSvgMarkup], { type: 'image/svg+xml;charset=utf-8' })
+    const url = URL.createObjectURL(svgBlob)
+    const img = new Image()
+    img.onload = () => {
+      const paddingX = 28
+      const topHeight = showCompany ? 52 : 34
+      const bottomHeight = showPrice ? 34 : 18
+      const width = Math.max(380, img.width * 2 + paddingX * 2)
+      const height = topHeight + barcodeHeight * 2 + bottomHeight
+      const canvas = document.createElement('canvas')
+      canvas.width = width
+      canvas.height = height
+      const ctx = canvas.getContext('2d')
+      if (ctx) {
+        ctx.fillStyle = '#ffffff'
+        ctx.fillRect(0, 0, width, height)
+        ctx.fillStyle = '#0f172a'
+        ctx.textAlign = 'center'
+        let cursorY = 18
+        if (showCompany) {
+          ctx.font = 'bold 12px Arial, sans-serif'
+          ctx.fillText(storeHeader.toUpperCase(), width / 2, cursorY)
+          cursorY += 18
+        }
+        ctx.font = 'bold 14px Arial, sans-serif'
+        ctx.fillText(activeTitle.slice(0, 46), width / 2, cursorY)
+        ctx.drawImage(img, paddingX, topHeight - 4, width - paddingX * 2, barcodeHeight * 2)
+        if (showPrice) {
+          ctx.font = '900 15px Arial, sans-serif'
+          ctx.fillText(`${currencySymbol}${activePrice.toFixed(2)}`, width / 2, height - 10)
+        }
+        const pngUrl = canvas.toDataURL('image/png')
+        const a = document.createElement('a')
+        a.href = pngUrl
+        a.download = `barcode-${activeBarcode}.png`
+        a.click()
+        showToast(`Downloaded raster barcode-${activeBarcode}.png`, 'success')
+      }
+      URL.revokeObjectURL(url)
+    }
+    img.onerror = () => {
+      URL.revokeObjectURL(url)
+      showToast('Unable to rasterize PNG barcode image', 'error')
+    }
+    img.src = url
   }
 
   // ── Batch Operations ─────────────────────────────────────────────────────────
@@ -777,6 +903,13 @@ export const BarcodeGeneratorPage: React.FC = () => {
               <BarcodeIcon className="w-8 h-8 text-teal-300" />
             </div>
             <div>
+              <nav className="breadcrumbs mb-1" aria-label="Breadcrumb">
+                <Link to="/dashboard">Home</Link>
+                <span>/</span>
+                <span>Extras</span>
+                <span>/</span>
+                <span aria-current="page">Barcode Labels</span>
+              </nav>
               <div className="flex items-center gap-2 flex-wrap">
                 <h1 className="text-2xl font-bold tracking-tight text-white">
                   Barcode Generator &amp; Batch Label Designer
@@ -1510,14 +1643,14 @@ export const BarcodeGeneratorPage: React.FC = () => {
                     Print {singleCopies} {singleCopies === 1 ? 'Label' : 'Labels'} Now
                   </button>
 
-                  <div className="grid grid-cols-2 gap-2">
+                  <div className="grid grid-cols-3 gap-2">
                     <button
                       type="button"
                       onClick={() => handleAddToBatch()}
                       className="py-2.5 bg-teal-900/60 hover:bg-teal-800/80 border border-teal-700/60 text-teal-200 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition"
                     >
                       <PlusCircle className="w-4 h-4 text-teal-400" />
-                      Add ({singleCopies}) to Batch
+                      Add ({singleCopies})
                     </button>
 
                     <button
@@ -1526,7 +1659,16 @@ export const BarcodeGeneratorPage: React.FC = () => {
                       className="py-2.5 bg-teal-950/80 hover:bg-teal-900 border border-teal-800 text-cyan-300 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition"
                     >
                       <Download className="w-4 h-4" />
-                      Download SVG
+                      SVG
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleDownloadPng}
+                      className="py-2.5 bg-teal-950/80 hover:bg-teal-900 border border-teal-800 text-emerald-300 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition"
+                    >
+                      <Download className="w-4 h-4" />
+                      PNG
                     </button>
                   </div>
                 </div>
@@ -1848,12 +1990,13 @@ export const BarcodeGeneratorPage: React.FC = () => {
 
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                 {PRESET_TEMPLATES.map((preset, idx) => {
-                  const isSelected = !isCustomTemplate && selectedPresetIndex === idx
+                  const isSelected = !isCustomTemplate && !selectedSavedTemplate && selectedPresetIndex === idx
                   return (
                     <button
                       key={preset.template_name}
                       type="button"
                       onClick={() => {
+                        setSelectedSavedTemplate(null)
                         setSelectedPresetIndex(idx)
                         setIsCustomTemplate(false)
                         showToast(`Activated template: ${preset.template_name}`, 'info')
@@ -1908,7 +2051,24 @@ export const BarcodeGeneratorPage: React.FC = () => {
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
+                <div>
+                  <label className="block text-xs font-semibold text-teal-300/80 mb-1">
+                    Template Name
+                  </label>
+                  <input
+                    type="text"
+                    value={customTemplateName}
+                    onChange={(e) => {
+                      setCustomTemplateName(e.target.value)
+                      setSelectedSavedTemplate(null)
+                      setIsCustomTemplate(true)
+                    }}
+                    placeholder="e.g. Rack Hang Tag 45x25mm"
+                    className="w-full px-3 py-2 text-sm bg-teal-950/70 border border-teal-800/70 rounded-xl text-white"
+                  />
+                </div>
+
                 <div>
                   <label className="block text-xs font-semibold text-teal-300/80 mb-1">
                     Label Width (mm)
@@ -1920,6 +2080,7 @@ export const BarcodeGeneratorPage: React.FC = () => {
                     value={customWidthMm}
                     onChange={(e) => {
                       setCustomWidthMm(Number(e.target.value))
+                      setSelectedSavedTemplate(null)
                       setIsCustomTemplate(true)
                     }}
                     className="w-full px-3 py-2 text-sm bg-teal-950/70 border border-teal-800/70 rounded-xl text-white font-mono"
@@ -1937,6 +2098,7 @@ export const BarcodeGeneratorPage: React.FC = () => {
                     value={customHeightMm}
                     onChange={(e) => {
                       setCustomHeightMm(Number(e.target.value))
+                      setSelectedSavedTemplate(null)
                       setIsCustomTemplate(true)
                     }}
                     className="w-full px-3 py-2 text-sm bg-teal-950/70 border border-teal-800/70 rounded-xl text-white font-mono"
@@ -1954,11 +2116,114 @@ export const BarcodeGeneratorPage: React.FC = () => {
                     value={customColumns}
                     onChange={(e) => {
                       setCustomColumns(Number(e.target.value))
+                      setSelectedSavedTemplate(null)
                       setIsCustomTemplate(true)
                     }}
                     className="w-full px-3 py-2 text-sm bg-teal-950/70 border border-teal-800/70 rounded-xl text-white font-mono"
                   />
                 </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-teal-900/60">
+                <span className="text-xs text-teal-300/75">
+                  Save custom dimensions and toggles to Baby Bloom Company Templates ({savedTemplates.length} stored).
+                </span>
+                <button
+                  type="button"
+                  disabled={saveTemplateMutation.isPending}
+                  onClick={() =>
+                    saveTemplateMutation.mutate({
+                      template_name:
+                        customTemplateName.trim() || `Custom ${customWidthMm}x${customHeightMm}mm`,
+                      paper_width_mm: Math.max(20, customWidthMm || 50),
+                      paper_height_mm: Math.max(15, customHeightMm || 25),
+                      columns: Math.max(1, Math.min(5, customColumns || 1)),
+                      show_barcode: showBarcode,
+                      show_price: showPrice,
+                      show_mfg_date: showMfgExp,
+                      show_exp_date: showMfgExp,
+                      is_default: false,
+                    })
+                  }
+                  className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  {saveTemplateMutation.isPending ? 'Saving...' : 'Save Company Template'}
+                </button>
+              </div>
+            </div>
+
+            {/* Saved Company Templates */}
+            <div className="bg-[#0b2926]/70 border border-teal-800/40 rounded-2xl p-5 shadow-xl backdrop-blur-md space-y-4">
+              <div className="flex items-center justify-between border-b border-teal-900/60 pb-3">
+                <div className="flex items-center gap-2">
+                  <Settings2 className="w-5 h-5 text-emerald-400" />
+                  <h3 className="font-bold text-white text-base">
+                    Saved Company Label Templates ({savedTemplates.length})
+                  </h3>
+                </div>
+                <span className="text-xs text-teal-300/60">Persisted in Supabase / local store</span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                {savedTemplates.map((tpl) => {
+                  const isActive =
+                    selectedSavedTemplate &&
+                    (selectedSavedTemplate.id
+                      ? selectedSavedTemplate.id === tpl.id
+                      : selectedSavedTemplate.template_name === tpl.template_name)
+                  return (
+                    <div
+                      key={tpl.id || tpl.template_name}
+                      className={`p-4 rounded-xl border flex flex-col justify-between gap-3 transition ${
+                        isActive
+                          ? 'bg-emerald-500/15 border-emerald-400 text-white'
+                          : 'bg-teal-950/40 border-teal-800/40 text-teal-100'
+                      }`}
+                    >
+                      <div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-300">
+                            {tpl.columns > 1 ? `Sheet (${tpl.columns} Cols)` : 'Thermal Roll'}
+                          </span>
+                          {tpl.is_default && (
+                            <span className="px-1.5 py-0.5 rounded bg-teal-900 text-[10px] text-teal-200 font-semibold">
+                              Default
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-sm font-bold text-white mt-1">{tpl.template_name}</div>
+                        <div className="text-xs text-teal-300/70 mt-1 font-mono">
+                          {tpl.paper_width_mm}mm &times; {tpl.paper_height_mm}mm
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 pt-2 border-t border-teal-900/50">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedSavedTemplate(tpl)
+                            setIsCustomTemplate(false)
+                            showToast(`Activated "${tpl.template_name}"`, 'success')
+                          }}
+                          className="px-3 py-1 rounded-lg bg-teal-700/70 hover:bg-teal-600 text-white text-xs font-semibold cursor-pointer"
+                        >
+                          {isActive ? 'Active' : 'Use Template'}
+                        </button>
+                        {tpl.id && !['tmpl-1', 'tmpl-2', 'tmpl-3'].includes(tpl.id) && (
+                          <button
+                            type="button"
+                            onClick={() => deleteTemplateMutation.mutate(tpl.id!)}
+                            className="p-1.5 text-rose-300 hover:text-rose-200 cursor-pointer"
+                            title="Delete saved template"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )
+                })}
               </div>
             </div>
           </div>

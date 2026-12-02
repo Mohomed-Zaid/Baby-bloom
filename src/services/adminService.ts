@@ -19,6 +19,47 @@ const getTable = (tableName: string) => requireSupabase().from(tableName as 'cus
 const isUuid = (str: string | null | undefined): boolean =>
   typeof str === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(str)
 
+export function isAdminEmail(email?: string | null): boolean {
+  const normalized = (email || '').trim().toLowerCase()
+  return (
+    normalized === 'babybloom@gmail.com' ||
+    normalized === 'admin@babybloom.lk' ||
+    normalized === 'zaidn2848@gmail.com' ||
+    normalized.startsWith('admin@')
+  )
+}
+
+export function isCashierEmail(email?: string | null): boolean {
+  const normalized = (email || '').trim().toLowerCase()
+  return normalized === 'cashier@gmail.com' || normalized.startsWith('cashier@')
+}
+
+export const CASHIER_PERMISSION_KEYS: string[] = [
+  'sales.view',
+  'sales.create',
+  'sales.update_draft',
+  'sales.post',
+  'sales.cancel',
+  'sales.print',
+  'sales_returns.view',
+  'sales_returns.create',
+  'sales_returns.post',
+  'shifts.view',
+  'shifts.manage',
+  'shifts.close',
+  'customers.view',
+  'customers.create',
+  'customer_statements.view',
+  'receivables.view',
+  'receivables.receive',
+  'orders.view',
+  'orders.create',
+  'orders.dispatch',
+  'orders.deliver',
+  'products.view',
+  'inventory.view',
+]
+
 // --- User Privilege Matrix ---
 
 const STORAGE_KEY_USER_PERMS = 'bb_user_permission_overrides'
@@ -163,9 +204,10 @@ export const STANDARD_PERMISSIONS_CATALOGUE = [
   { id: '80000000-0000-0000-0000-000000000009', permission_key: 'products.update', module: 'inventory', name: 'Update Products', description: 'Modify product pricing, tax and reorder levels' },
   { id: '80000000-0000-0000-0000-000000000010', permission_key: 'income_expense.view', module: 'finance', name: 'View Direct Income & Expenses', description: 'Inspect direct income and operating expense vouchers' },
   { id: '80000000-0000-0000-0000-000000000011', permission_key: 'income_expense.create', module: 'finance', name: 'Post Direct Income & Expenses', description: 'Record direct cash/bank income and expense vouchers' },
+  { id: '80000000-0000-0000-0000-000000000012', permission_key: 'customer_statements.view', module: 'orders', name: 'View Customer Statements & Balances', description: 'Access customer ledger balances and statement reports' },
 ]
 
-export async function fetchUserPrivilegeMatrix(userId: string): Promise<PrivilegeMatrixRow[]> {
+export async function fetchUserPrivilegeMatrix(userId: string, userEmail?: string | null): Promise<PrivilegeMatrixRow[]> {
   const companyId = await currentCompanyId()
   const client = requireSupabase()
 
@@ -202,52 +244,44 @@ export async function fetchUserPrivilegeMatrix(userId: string): Promise<Privileg
   // 2. Fetch or compute role baseline permissions
   const roleAllowedMap: Record<string, boolean> = {}
 
-  // Determine intelligent baseline based on staff role & designation
+  // Determine intelligent baseline based on email, staff role & designation
+  const normalizedInputEmail = (userEmail || '').trim().toLowerCase()
   const storedStaff = getStoredStaffList()
-  const currentStaff = storedStaff.find((s) => s.user_id === userId || s.id === userId)
-  const isSuperAdmin =
-    !currentStaff ||
-    userId === '00000000-0000-0000-0000-000000000000' ||
-    userId === 'user-admin' ||
-    currentStaff.role_level === 'LEVEL 1' ||
-    currentStaff.designation?.toLowerCase().includes('manager') ||
-    currentStaff.designation?.toLowerCase().includes('admin')
+  const currentStaff = storedStaff.find(
+    (s) =>
+      s.user_id === userId ||
+      s.id === userId ||
+      (normalizedInputEmail !== '' && (s.email || '').trim().toLowerCase() === normalizedInputEmail)
+  )
+  const effectiveEmail = (normalizedInputEmail || currentStaff?.email || (userId.includes('@') ? userId : '')).trim().toLowerCase()
 
   const isCashier =
-    currentStaff?.role_level?.toLowerCase().includes('cashier') ||
-    currentStaff?.designation?.toLowerCase().includes('cashier')
+    isCashierEmail(effectiveEmail) ||
+    Boolean(currentStaff?.role_level?.toLowerCase().includes('cashier')) ||
+    Boolean(currentStaff?.designation?.toLowerCase().includes('cashier'))
+
+  const isSuperAdmin =
+    !isCashier &&
+    (isAdminEmail(effectiveEmail) ||
+      userId === '00000000-0000-0000-0000-000000000000' ||
+      userId === 'user-admin' ||
+      currentStaff?.role_level === 'LEVEL 1' ||
+      Boolean(currentStaff?.designation?.toLowerCase().includes('manager')) ||
+      Boolean(currentStaff?.designation?.toLowerCase().includes('admin')) ||
+      (!currentStaff && !effectiveEmail))
 
   const isSales =
-    currentStaff?.role_level?.toLowerCase().includes('sales') ||
-    currentStaff?.designation?.toLowerCase().includes('sales')
+    !isCashier &&
+    !isSuperAdmin &&
+    (Boolean(currentStaff?.role_level?.toLowerCase().includes('sales')) ||
+      Boolean(currentStaff?.designation?.toLowerCase().includes('sales')))
 
   allPermissions.forEach((p) => {
     if (isSuperAdmin) {
       roleAllowedMap[p.id] = true
       roleAllowedMap[p.permission_key] = true
     } else if (isCashier) {
-      const allowedCashierKeys = [
-        'sales.view',
-        'sales.create',
-        'sales.update_draft',
-        'sales.post',
-        'sales.cancel',
-        'sales.print',
-        'sales_returns.view',
-        'sales_returns.create',
-        'shifts.view',
-        'shifts.manage',
-        'shifts.close',
-        'inventory.view',
-        'transfers.receive',
-        'orders.view',
-        'orders.create',
-        'orders.dispatch',
-        'orders.deliver',
-        'receivables.view',
-        'receivables.receive',
-      ]
-      const allowed = allowedCashierKeys.includes(p.permission_key)
+      const allowed = CASHIER_PERMISSION_KEYS.includes(p.permission_key)
       roleAllowedMap[p.id] = allowed
       roleAllowedMap[p.permission_key] = allowed
     } else if (isSales) {
@@ -273,8 +307,8 @@ export async function fetchUserPrivilegeMatrix(userId: string): Promise<Privileg
     }
   })
 
-  // Also query DB role permissions if online and valid UUIDs
-  if (!isBackendOffline() && isUuid(userId) && isUuid(companyId)) {
+  // Also query DB role permissions if online and valid UUIDs (skip widening for explicit cashiers)
+  if (!isCashier && !isBackendOffline() && isUuid(userId) && isUuid(companyId)) {
     try {
       const { data: userRoles } = await getTable('user_roles')
         .select('role_id')
@@ -300,9 +334,10 @@ export async function fetchUserPrivilegeMatrix(userId: string): Promise<Privileg
     }
   }
 
-  // 3. User permission overrides (merge local overrides + DB overrides)
+  // 3. User permission overrides (merge email overrides + UUID overrides + DB overrides)
+  const emailOverrides = effectiveEmail && effectiveEmail !== userId ? getStoredUserPermissionOverrides(effectiveEmail) : {}
   const localOverrides = getStoredUserPermissionOverrides(userId)
-  const userOverrideMap: Record<string, boolean> = { ...localOverrides }
+  const userOverrideMap: Record<string, boolean> = { ...emailOverrides, ...localOverrides }
 
   if (!isBackendOffline() && isUuid(userId) && isUuid(companyId)) {
     try {
@@ -344,17 +379,29 @@ export async function fetchUserPrivilegeMatrix(userId: string): Promise<Privileg
   })
 }
 
-export async function getEffectivePermissionsForUser(userId: string): Promise<string[]> {
-  const matrix = await fetchUserPrivilegeMatrix(userId)
+export async function getEffectivePermissionsForUser(userId: string, userEmail?: string | null): Promise<string[]> {
+  const matrix = await fetchUserPrivilegeMatrix(userId, userEmail)
   return matrix.filter((row) => row.effective_allowed).map((row) => row.permission_key)
 }
 
-async function syncCurrentUserPermissionsIfMatching(userId: string): Promise<void> {
+async function syncCurrentUserPermissionsIfMatching(userId: string, userEmail?: string | null): Promise<void> {
   const authState = useAuthStore.getState()
   const currentUser = authState.user
   if (!currentUser) return
-  if (currentUser.id === userId || (currentUser.email && getStoredStaffList().some((s) => (s.user_id === userId || s.id === userId) && s.email?.toLowerCase() === currentUser.email?.toLowerCase()))) {
-    const effective = await getEffectivePermissionsForUser(userId)
+  const normalizedCurrentEmail = (currentUser.email || '').trim().toLowerCase()
+  const normalizedTargetEmail = (userEmail || '').trim().toLowerCase()
+  const normalizedUserId = userId.trim().toLowerCase()
+  const matches =
+    currentUser.id === userId ||
+    (normalizedCurrentEmail !== '' &&
+      (normalizedCurrentEmail === normalizedUserId ||
+        (normalizedTargetEmail !== '' && normalizedCurrentEmail === normalizedTargetEmail) ||
+        getStoredStaffList().some(
+          (s) => (s.user_id === userId || s.id === userId) && (s.email || '').trim().toLowerCase() === normalizedCurrentEmail
+        )))
+
+  if (matches) {
+    const effective = await getEffectivePermissionsForUser(currentUser.id, currentUser.email)
     authState.setUser({
       ...currentUser,
       permissions: effective,
@@ -365,10 +412,15 @@ async function syncCurrentUserPermissionsIfMatching(userId: string): Promise<voi
 export async function toggleUserPermissionOverride(
   userId: string,
   permissionId: string,
-  isAllowed: boolean | null
+  isAllowed: boolean | null,
+  userEmail?: string | null
 ): Promise<void> {
   // Always persist locally first so matrix updates immediately and works offline
   saveStoredUserPermissionOverride(userId, permissionId, isAllowed)
+  const normalizedEmail = (userEmail || '').trim().toLowerCase()
+  if (normalizedEmail && normalizedEmail !== userId) {
+    saveStoredUserPermissionOverride(normalizedEmail, permissionId, isAllowed)
+  }
 
   const companyId = await currentCompanyId()
 
@@ -397,7 +449,7 @@ export async function toggleUserPermissionOverride(
     }
   }
 
-  await syncCurrentUserPermissionsIfMatching(userId)
+  await syncCurrentUserPermissionsIfMatching(userId, userEmail)
 
   const permDef = STANDARD_PERMISSIONS_CATALOGUE.find((p) => p.id === permissionId || p.permission_key === permissionId)
   await logSystemAction({
@@ -419,10 +471,15 @@ export async function toggleUserPermissionOverride(
 export async function batchSetUserPermissionOverrides(
   userId: string,
   permissionIds: string[],
-  isAllowed: boolean | null
+  isAllowed: boolean | null,
+  userEmail?: string | null
 ): Promise<void> {
   // Always persist locally first so matrix updates immediately and works offline
   saveStoredBatchUserPermissionOverrides(userId, permissionIds, isAllowed)
+  const normalizedEmail = (userEmail || '').trim().toLowerCase()
+  if (normalizedEmail && normalizedEmail !== userId) {
+    saveStoredBatchUserPermissionOverrides(normalizedEmail, permissionIds, isAllowed)
+  }
 
   const companyId = await currentCompanyId()
   const client = requireSupabase()
@@ -452,7 +509,7 @@ export async function batchSetUserPermissionOverrides(
     }
   }
 
-  await syncCurrentUserPermissionsIfMatching(userId)
+  await syncCurrentUserPermissionsIfMatching(userId, userEmail)
 
   await logSystemAction({
     eventType: 'permission_change',
@@ -515,38 +572,76 @@ export async function fetchStaffUsersForPrivilegeMatrix(): Promise<
       value: currentAuthUser.id,
       label: `${currentAuthUser.displayName || currentAuthUser.email || 'Active User'} (Current Session - ${currentAuthUser.role || 'admin'})`,
       fullName: currentAuthUser.displayName || currentAuthUser.email || 'Active User',
-      code: 'ADMIN-01',
-      designation: currentAuthUser.role === 'admin' ? 'System Administrator' : 'Staff',
+      code: currentAuthUser.role === 'cashier' ? 'CSH-01' : 'ADMIN-01',
+      designation:
+        currentAuthUser.role === 'admin'
+          ? 'System Administrator'
+          : currentAuthUser.role === 'cashier'
+          ? 'Cashier'
+          : 'Staff',
       branchName: 'Main Store',
       email: currentAuthUser.email || undefined,
     })
   }
 
-  // 2. If online, authenticated, and companyId is a valid UUID, query remote staff_profiles
-  if (!isBackendOffline() && isUuid(companyId)) {
+  // 2. If online & authenticated, query remote staff_profiles & auth profiles
+  if (!isBackendOffline()) {
     try {
       const { data: { session } } = await client.auth.getSession()
       if (session) {
-        const { data: staffList } = await client
-          .from('staff_profiles')
-          .select('id, user_id, staff_code, first_name, last_name, designation, role_level, email, branches_ref:branches(name)')
-          .eq('company_id', companyId)
-          .eq('is_active', true)
-          .order('staff_code', { ascending: true })
+        if (isUuid(companyId)) {
+          const { data: staffList } = await client
+            .from('staff_profiles')
+            .select('id, user_id, staff_code, first_name, last_name, designation, role_level, email, branches_ref:branches(name)')
+            .eq('company_id', companyId)
+            .eq('is_active', true)
+            .order('staff_code', { ascending: true })
 
-        if (staffList && staffList.length > 0) {
-          staffList.forEach((s: any) => {
-            const val = s.user_id || s.id
-            if (!staffItems.some((item) => item.value === val)) {
-              const fullName = `${s.first_name}${s.last_name ? ' ' + s.last_name : ''}`.trim()
+          if (staffList && staffList.length > 0) {
+            staffList.forEach((s: any) => {
+              const val = s.user_id || s.id
+              if (!staffItems.some((item) => item.value === val)) {
+                const fullName = `${s.first_name}${s.last_name ? ' ' + s.last_name : ''}`.trim()
+                staffItems.push({
+                  value: val,
+                  label: `${fullName} (${s.staff_code} - ${s.designation || s.role_level || 'Staff'})`,
+                  fullName,
+                  code: s.staff_code,
+                  designation: s.designation || s.role_level || 'Staff',
+                  branchName: s.branches_ref?.name || undefined,
+                  email: s.email || undefined,
+                })
+              }
+            })
+          }
+        }
+
+        // Also query registered Supabase user profiles (e.g. cashier@gmail.com)
+        const { data: profileList } = await client
+          .from('profiles')
+          .select('id, full_name, email')
+
+        if (profileList && profileList.length > 0) {
+          profileList.forEach((p: { id: string; full_name?: string | null; email?: string | null }) => {
+            const pEmail = (p.email || '').trim().toLowerCase()
+            const alreadyPresent = staffItems.some(
+              (item) => item.value === p.id || (pEmail !== '' && (item.email || '').trim().toLowerCase() === pEmail)
+            )
+            if (!alreadyPresent) {
+              const roleLabel = isCashierEmail(pEmail)
+                ? 'Cashier'
+                : isAdminEmail(pEmail)
+                ? 'System Administrator'
+                : 'Staff'
+              const fullName = (p.full_name || '').trim() || (isCashierEmail(pEmail) ? 'Cashier' : pEmail.split('@')[0] || 'User')
               staffItems.push({
-                value: val,
-                label: `${fullName} (${s.staff_code} - ${s.designation || s.role_level || 'Staff'})`,
+                value: p.id,
+                label: `${fullName} (${pEmail || p.id.slice(0, 8)} - ${roleLabel})`,
                 fullName,
-                code: s.staff_code,
-                designation: s.designation || s.role_level || 'Staff',
-                branchName: s.branches_ref?.name || undefined,
-                email: s.email || undefined,
+                code: isCashierEmail(pEmail) ? 'CSH-01' : undefined,
+                designation: roleLabel,
+                branchName: 'Main Store',
+                email: p.email || undefined,
               })
             }
           })
@@ -555,6 +650,19 @@ export async function fetchStaffUsersForPrivilegeMatrix(): Promise<
     } catch {
       // fallback
     }
+  }
+
+  // Always ensure cashier@gmail.com is selectable in the Privilege Matrix
+  if (!staffItems.some((item) => (item.email || '').trim().toLowerCase() === 'cashier@gmail.com')) {
+    staffItems.push({
+      value: 'cashier@gmail.com',
+      label: 'Cashier (CSH-01 - Cashier)',
+      fullName: 'Cashier',
+      code: 'CSH-01',
+      designation: 'Cashier',
+      branchName: 'Main Store',
+      email: 'cashier@gmail.com',
+    })
   }
 
   if (staffItems.length > 0) {

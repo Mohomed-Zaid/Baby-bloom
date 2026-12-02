@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useEffect, useCallback } from 'react'
-import { Link, useSearchParams, useLocation } from 'react-router-dom'
+import { Link, useSearchParams, useLocation, useParams, useNavigate } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   Truck,
@@ -45,8 +45,20 @@ import {
   fetchUnpaidVendorPurchases,
   createAndPostSupplierPayment,
   fetchBankAccountsLookup,
+  fetchSupplierAccountDetail,
 } from '../services/financeService'
+import { createCheque, fetchCheques } from '../services/bankingService'
 import { fetchBranchesLookup } from '../services/orderService'
+import {
+  ChequePayablesEditor,
+  type ChequePayableLine,
+} from '../components/purchasing/ChequePayablesEditor'
+import { SupplierDetailView } from '../components/purchasing/SupplierDetailView'
+import {
+  findDuplicateChequeNumbers,
+  isChequeLineValid,
+  validateChequeLines,
+} from '../lib/sriLankaBanks'
 import { formatLkr } from '../lib/currency'
 import { colomboNow, formatBusinessDate } from '../lib/dates'
 import { getErrorMessage } from '../lib/errors'
@@ -65,9 +77,37 @@ type PrintModeType = 'statement' | 'register' | 'voucher'
 export function SupplierAccountsPage({ mode = 'balances' }: SupplierAccountsPageProps) {
   const queryClient = useQueryClient()
   const location = useLocation()
+  const navigate = useNavigate()
+  const { vendorId: routeVendorId } = useParams<{ vendorId?: string }>()
   const [searchParams] = useSearchParams()
   const activeBranchId = useBranchStore((s) => s.branchId)
   const userPermissions = useAuthStore((s) => s.user?.permissions)
+
+  // Detailed Single-Supplier View State
+  const [viewingVendorId, setViewingVendorId] = useState<string>(() => routeVendorId || '')
+  useEffect(() => {
+    setViewingVendorId(routeVendorId || '')
+  }, [routeVendorId])
+
+  const supplierDetailQuery = useQuery({
+    queryKey: ['supplier-account-detail', viewingVendorId],
+    queryFn: () => fetchSupplierAccountDetail(viewingVendorId),
+    enabled: !!viewingVendorId,
+  })
+
+  const supplierBalancesBasePath = location.pathname.includes('/finance/supplier-balances')
+    ? '/finance/supplier-balances'
+    : '/suppliers/balances'
+
+  const openSupplierDetailView = (vid: string) => {
+    setViewingVendorId(vid)
+    navigate(`${supplierBalancesBasePath}/${vid}`)
+  }
+
+  const closeSupplierDetailView = () => {
+    setViewingVendorId('')
+    navigate(supplierBalancesBasePath)
+  }
 
   const canCreatePayment = userPermissions?.includes(permissions.supplierPaymentsCreate) ?? true
   const canPostPayment = userPermissions?.includes(permissions.supplierPaymentsPost) ?? true
@@ -114,13 +154,15 @@ export function SupplierAccountsPage({ mode = 'balances' }: SupplierAccountsPage
   const [isPaymentModalOpen, setIsPaymentModalOpen] = useState(false)
   const [paymentVendor, setPaymentVendor] = useState<SupplierBalance | null>(null)
   const [paymentBranchId, setPaymentBranchId] = useState(activeBranchId || '')
-  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('cash')
+  const [paymentMethod, setPaymentMethod] = useState<'cash' | 'cheque' | 'bank' | 'other'>('cash')
+  const [otherSubMethod, setOtherSubMethod] = useState<'other' | 'card' | 'online'>('other')
   const [paymentDate, setPaymentDate] = useState(colomboNow().format('YYYY-MM-DD'))
   const [paymentAmount, setPaymentAmount] = useState<number>(0)
   const [paymentBankAccountId, setPaymentBankAccountId] = useState('')
   const [paymentReferenceNumber, setPaymentReferenceNumber] = useState('')
   const [paymentNotes, setPaymentNotes] = useState('')
   const [selectedPurchaseId, setSelectedPurchaseId] = useState<string>('')
+  const [chequeLines, setChequeLines] = useState<ChequePayableLine[]>([])
 
   // Printable Modes & Drawers
   const [printMode, setPrintMode] = useState<PrintModeType>('statement')
@@ -205,6 +247,35 @@ export function SupplierAccountsPage({ mode = 'balances' }: SupplierAccountsPage
     queryKey: ['supplier-payments-history-list'],
     queryFn: listSupplierPayments,
   })
+
+  // Existing Outbound Cheques (for duplicate cheque prevention matching Shayan Kids Care)
+  const outboundChequesQuery = useQuery({
+    queryKey: ['outbound-cheques-lookup'],
+    queryFn: () => fetchCheques({ direction: 'outbound' }),
+    enabled: isPaymentModalOpen,
+  })
+
+  const usedChequeNumbers = useMemo(() => {
+    const used = new Set<string>()
+    for (const c of outboundChequesQuery.data || []) {
+      if (c.cheque_number && c.status !== 'cancelled') {
+        used.add(String(c.cheque_number).trim())
+      }
+    }
+    for (const p of paymentsQuery.data || []) {
+      if (p.payment_method === 'cheque' && p.status !== 'reversed' && p.reference_number) {
+        used.add(String(p.reference_number).trim())
+      }
+    }
+    return used
+  }, [outboundChequesQuery.data, paymentsQuery.data])
+
+  const isAllChequesValid = useMemo(() => {
+    if (chequeLines.length === 0) return false
+    const dupes = findDuplicateChequeNumbers(chequeLines.map((c) => c.chequeNumber))
+    if (dupes.size > 0) return false
+    return chequeLines.every((c) => isChequeLineValid(c, usedChequeNumbers))
+  }, [chequeLines, usedChequeNumbers])
 
   // ── Filtered Balances ────────────────────────────────────────────────────────
   const filteredBalances = useMemo(() => {
@@ -323,20 +394,33 @@ export function SupplierAccountsPage({ mode = 'balances' }: SupplierAccountsPage
 
   // ── Open Payment Settlement Modal ────────────────────────────────────────────
   const handleOpenPaymentModal = (vendor?: SupplierBalance) => {
+    const today = colomboNow().format('YYYY-MM-DD')
+    const initialAmt = vendor ? Math.max(0, Number(vendor.total_outstanding)) : 0
     if (vendor) {
       setPaymentVendor(vendor)
-      setPaymentAmount(Math.max(0, Number(vendor.total_outstanding)))
+      setPaymentAmount(initialAmt)
     } else {
       setPaymentVendor(null)
       setPaymentAmount(0)
     }
     setPaymentBranchId(activeBranchId || (branchesQuery.data?.[0]?.id ?? 'branch-colombo'))
     setPaymentMethod('cash')
-    setPaymentDate(colomboNow().format('YYYY-MM-DD'))
+    setOtherSubMethod('other')
+    setPaymentDate(today)
     setPaymentBankAccountId('')
     setPaymentReferenceNumber('')
     setPaymentNotes('')
     setSelectedPurchaseId('')
+    setChequeLines([
+      {
+        id: `chq-init-${Date.now()}`,
+        chequeDate: today,
+        chequeNumber: '',
+        amount: initialAmt,
+        bankCode: '',
+        bankName: '',
+      },
+    ])
     setIsPaymentModalOpen(true)
   }
 
@@ -344,25 +428,77 @@ export function SupplierAccountsPage({ mode = 'balances' }: SupplierAccountsPage
   const postPaymentMutation = useMutation({
     mutationFn: async () => {
       if (!paymentVendor) throw new Error('Please select a supplier.')
-      if (paymentAmount <= 0) throw new Error('Payment amount must be greater than zero.')
       if (!paymentBranchId) throw new Error('Please select a branch.')
-      if (['bank', 'card', 'online'].includes(paymentMethod) && !paymentBankAccountId) {
-        throw new Error('Please select a bank account for electronic disbursement.')
+
+      if (paymentMethod === 'cheque') {
+        const validation = validateChequeLines(chequeLines, usedChequeNumbers)
+        if (!validation.valid) {
+          throw new Error(validation.error || 'Please check cheque details.')
+        }
+
+        let lastRes: Awaited<ReturnType<typeof createAndPostSupplierPayment>> | null = null
+        for (const line of chequeLines) {
+          // Register each issued cheque first as Outbound so Banking & Payable Cheques keep exact bank name & maturity date
+          const createdCheque = await createCheque({
+            branch_id: paymentBranchId,
+            direction: 'outbound',
+            bank_account_id: paymentBankAccountId || undefined,
+            cheque_number: line.chequeNumber.trim(),
+            payee_payor_name: paymentVendor.vendor_name,
+            bank_name: line.bankName.trim() || undefined,
+            amount: Number(line.amount),
+            issue_date: paymentDate,
+            due_date: line.chequeDate || paymentDate,
+            notes:
+              paymentNotes ||
+              `Supplier settlement (${line.bankCode ? `Bank ${line.bankCode}` : 'Cheque'})`,
+          }).catch(() => null)
+
+          lastRes = await createAndPostSupplierPayment({
+            branch_id: paymentBranchId,
+            vendor_id: paymentVendor.vendor_id,
+            purchase_id: selectedPurchaseId || undefined,
+            payment_date: line.chequeDate || paymentDate,
+            payment_method: 'cheque',
+            amount: Number(line.amount),
+            bank_account_id: paymentBankAccountId || undefined,
+            cheque_id: createdCheque?.id,
+            reference_number: line.chequeNumber.trim(),
+            notes:
+              paymentNotes ||
+              `Payable cheque ${line.chequeNumber.trim()}${line.bankName ? ` (${line.bankName})` : ''} for ${paymentVendor.vendor_name}`,
+          })
+        }
+
+        return lastRes
       }
-      if (paymentMethod === 'cheque' && !paymentReferenceNumber.trim()) {
-        throw new Error('Please enter the cheque reference number.')
+
+      if (paymentAmount <= 0) throw new Error('Payment amount must be greater than zero.')
+      if (paymentMethod === 'bank' && !paymentBankAccountId) {
+        throw new Error('Please select a bank account for bank transfer.')
       }
+
+      const resolvedMethod: PaymentMethod =
+        paymentMethod === 'other'
+          ? otherSubMethod === 'card'
+            ? 'card'
+            : 'online'
+          : paymentMethod
+      const methodLabel =
+        paymentMethod === 'other' && otherSubMethod === 'other' ? '[Other] ' : ''
 
       return await createAndPostSupplierPayment({
         branch_id: paymentBranchId,
         vendor_id: paymentVendor.vendor_id,
         purchase_id: selectedPurchaseId || undefined,
         payment_date: paymentDate,
-        payment_method: paymentMethod as 'cash' | 'bank' | 'card' | 'cheque' | 'online',
+        payment_method: resolvedMethod,
         amount: paymentAmount,
         bank_account_id: paymentBankAccountId || undefined,
         reference_number: paymentReferenceNumber || undefined,
-        notes: paymentNotes || `Supplier settlement for ${paymentVendor.vendor_name}`,
+        notes:
+          paymentNotes ||
+          `${methodLabel}Supplier settlement for ${paymentVendor.vendor_name}`,
       })
     },
     onSuccess: (res) => {
@@ -373,6 +509,10 @@ export function SupplierAccountsPage({ mode = 'balances' }: SupplierAccountsPage
       queryClient.invalidateQueries({ queryKey: ['supplier-aging-matrix'] })
       queryClient.invalidateQueries({ queryKey: ['supplier-statement-ledger'] })
       queryClient.invalidateQueries({ queryKey: ['supplier-payments-history-list'] })
+      queryClient.invalidateQueries({ queryKey: ['supplier-account-detail'] })
+      queryClient.invalidateQueries({ queryKey: ['outbound-cheques-lookup'] })
+      queryClient.invalidateQueries({ queryKey: ['cheques'] })
+      queryClient.invalidateQueries({ queryKey: ['executive-dashboard'] })
     },
     onError: (err) => showToast(getErrorMessage(err), 'error'),
   })
@@ -401,6 +541,7 @@ export function SupplierAccountsPage({ mode = 'balances' }: SupplierAccountsPage
       queryClient.invalidateQueries({ queryKey: ['supplier-balances-list'] })
       queryClient.invalidateQueries({ queryKey: ['supplier-aging-matrix'] })
       queryClient.invalidateQueries({ queryKey: ['supplier-statement-ledger'] })
+      queryClient.invalidateQueries({ queryKey: ['supplier-account-detail'] })
     },
     onError: (err) => showToast(getErrorMessage(err), 'error'),
   })
@@ -626,8 +767,49 @@ export function SupplierAccountsPage({ mode = 'balances' }: SupplierAccountsPage
         </div>
       </div>
 
-      {/* ── PAGE HEADER ────────────────────────────────────────────────────── */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-[#164e48] pb-6 no-print">
+      {viewingVendorId ? (
+        <SupplierDetailView
+          detail={supplierDetailQuery.data ?? null}
+          loading={supplierDetailQuery.isLoading}
+          onBack={closeSupplierDetailView}
+          onMakePayment={(vid) => {
+            const matchedVendor = balancesQuery.data?.find((b) => b.vendor_id === vid)
+            if (matchedVendor) {
+              handleOpenPaymentModal(matchedVendor)
+            } else if (supplierDetailQuery.data) {
+              handleOpenPaymentModal({
+                vendor_id: supplierDetailQuery.data.vendorId,
+                vendor_code: supplierDetailQuery.data.vendorCode,
+                vendor_name: supplierDetailQuery.data.vendorName,
+                phone: supplierDetailQuery.data.phone,
+                email: supplierDetailQuery.data.email,
+                opening_balance: supplierDetailQuery.data.openingBalance,
+                purchase_balance: supplierDetailQuery.data.totalPurchased,
+                purchase_return_balance: supplierDetailQuery.data.totalReturned,
+                payment_balance: supplierDetailQuery.data.totalPaid,
+                cheque_return_balance: 0,
+                supplier_advance: supplierDetailQuery.data.supplierAdvance,
+                total_outstanding: supplierDetailQuery.data.totalOutstanding,
+                overdue_amount: supplierDetailQuery.data.overdueAmount,
+                next_due_date: null,
+                last_transaction_date: null,
+              })
+            } else {
+              handleOpenPaymentModal()
+            }
+          }}
+          onOpenStatement={(vid) => {
+            setViewingVendorId('')
+            setSelectedVendorId(vid)
+            setActiveTab('statement')
+            navigate('/suppliers/balances')
+          }}
+          onInspectPayment={(pay) => setInspectingPayment(pay)}
+        />
+      ) : (
+        <>
+          {/* ── PAGE HEADER ────────────────────────────────────────────────────── */}
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-[#164e48] pb-6 no-print">
         <div className="flex items-center gap-3">
           <div className="p-3 bg-[#0a2f2b] border border-[#164e48] rounded-xl text-[#38d4c5] shadow-inner">
             {activeTab === 'statement' ? (
@@ -900,7 +1082,14 @@ export function SupplierAccountsPage({ mode = 'balances' }: SupplierAccountsPage
                               </div>
                               <div>
                                 <div className="font-bold text-white flex items-center gap-2">
-                                  {vendor.vendor_name}
+                                  <button
+                                    type="button"
+                                    onClick={() => openSupplierDetailView(vendor.vendor_id)}
+                                    className="hover:text-[#38d4c5] transition text-left cursor-pointer"
+                                    title="Open detailed supplier purchases & payment activity"
+                                  >
+                                    {vendor.vendor_name}
+                                  </button>
                                   <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-[#041917] text-[#38d4c5] border border-[#164e48]">
                                     {vendor.vendor_code}
                                   </span>
@@ -981,15 +1170,22 @@ export function SupplierAccountsPage({ mode = 'balances' }: SupplierAccountsPage
                               {canCreatePayment && outstanding > 0 && (
                                 <button
                                   onClick={() => handleOpenPaymentModal(vendor)}
-                                  className="px-2.5 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/30 text-xs font-bold flex items-center gap-1 transition"
+                                  className="px-2.5 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/30 text-xs font-bold flex items-center gap-1 transition cursor-pointer"
                                   title="Disburse Supplier Payment"
                                 >
                                   <DollarSign size={13} /> Pay
                                 </button>
                               )}
                               <button
+                                onClick={() => openSupplierDetailView(vendor.vendor_id)}
+                                className="px-2.5 py-1.5 rounded-lg bg-[#0b3530] hover:bg-[#124d45] text-white border border-[#38d4c5]/40 text-xs font-bold flex items-center gap-1 transition cursor-pointer"
+                                title="View Supplier Purchases, Payments & Activity"
+                              >
+                                <Eye size={13} /> View
+                              </button>
+                              <button
                                 onClick={() => handleViewVendorStatement(vendor)}
-                                className="px-2.5 py-1.5 rounded-lg bg-[#041917] hover:bg-[#0c3830] text-[#38d4c5] border border-[#164e48] text-xs font-semibold flex items-center gap-1 transition"
+                                className="px-2.5 py-1.5 rounded-lg bg-[#041917] hover:bg-[#0c3830] text-[#38d4c5] border border-[#164e48] text-xs font-semibold flex items-center gap-1 transition cursor-pointer"
                                 title="View Statement of Account"
                               >
                                 <FileText size={13} /> Statement
@@ -1640,6 +1836,8 @@ export function SupplierAccountsPage({ mode = 'balances' }: SupplierAccountsPage
           </div>
         </div>
       )}
+        </>
+      )}
 
       {/* ═══════════════════════════════════════════════════════════════════════
           MODAL: RECORD SUPPLIER PAYMENT
@@ -1677,10 +1875,19 @@ export function SupplierAccountsPage({ mode = 'balances' }: SupplierAccountsPage
                 onChange={(e) => {
                   const ven = balancesQuery.data?.find((v) => v.vendor_id === e.target.value) || null
                   setPaymentVendor(ven)
-                  if (ven) {
-                    setPaymentAmount(Math.max(0, Number(ven.total_outstanding)))
-                  }
+                  const nextAmt = ven ? Math.max(0, Number(ven.total_outstanding)) : 0
+                  setPaymentAmount(nextAmt)
                   setSelectedPurchaseId('')
+                  setChequeLines([
+                    {
+                      id: `chq-ven-${Date.now()}`,
+                      chequeDate: paymentDate,
+                      chequeNumber: '',
+                      amount: nextAmt,
+                      bankCode: '',
+                      bankName: '',
+                    },
+                  ])
                 }}
                 className="w-full px-3 py-2 bg-[#0c2e2a] border border-[#164e48] rounded-lg text-sm text-white focus:outline-none focus:border-[#38d4c5]"
               >
@@ -1711,7 +1918,7 @@ export function SupplierAccountsPage({ mode = 'balances' }: SupplierAccountsPage
               </div>
             )}
 
-            {/* Form Fields Grid */}
+            {/* Branch + Date */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
                 <label className="block text-xs font-semibold text-[#a0c4c0] mb-1">
@@ -1742,129 +1949,222 @@ export function SupplierAccountsPage({ mode = 'balances' }: SupplierAccountsPage
                   className="w-full px-3 py-2 bg-[#0c2e2a] border border-[#164e48] rounded-lg text-sm text-white focus:outline-none focus:border-[#38d4c5]"
                 />
               </div>
+            </div>
 
-              <div>
-                <label className="block text-xs font-semibold text-[#a0c4c0] mb-1">
-                  Payment Method <span className="text-rose-400">*</span>
-                </label>
-                <select
-                  value={paymentMethod}
-                  onChange={(e) => setPaymentMethod(e.target.value as PaymentMethod)}
-                  className="w-full px-3 py-2 bg-[#0c2e2a] border border-[#164e48] rounded-lg text-sm text-white focus:outline-none focus:border-[#38d4c5]"
-                >
-                  <option value="cash">Cash in Hand</option>
-                  <option value="bank">Bank Transfer</option>
-                  <option value="cheque">Cheque</option>
-                  <option value="card">Company Card</option>
-                  <option value="online">Online / Wire</option>
-                </select>
-              </div>
-
-              <div>
-                <div className="flex items-center justify-between mb-1">
-                  <label className="text-xs font-semibold text-[#a0c4c0]">
-                    Payment Amount (LKR) <span className="text-rose-400">*</span>
-                  </label>
-                  {paymentVendor && (
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => setPaymentAmount(Math.max(0, Number(paymentVendor.total_outstanding)))}
-                        className="text-[10px] text-[#38d4c5] hover:text-white underline"
-                      >
-                        Full Balance
-                      </button>
-                      {Number(paymentVendor.overdue_amount) > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => setPaymentAmount(Number(paymentVendor.overdue_amount))}
-                          className="text-[10px] text-rose-300 hover:text-white underline"
-                        >
-                          Overdue Only
-                        </button>
-                      )}
-                    </div>
-                  )}
-                </div>
-                <input
-                  type="number"
-                  min="0.01"
-                  step="0.01"
-                  value={paymentAmount || ''}
-                  onChange={(e) => setPaymentAmount(Number(e.target.value))}
-                  placeholder="0.00"
-                  className="w-full px-3 py-2 bg-[#0c2e2a] border border-[#164e48] rounded-lg text-sm text-white font-mono focus:outline-none focus:border-[#38d4c5]"
-                />
-              </div>
-
-              {['bank', 'card', 'online', 'cheque'].includes(paymentMethod) && (
-                <div>
-                  <label className="block text-xs font-semibold text-[#a0c4c0] mb-1">
-                    Bank Account <span className="text-rose-400">*</span>
-                  </label>
-                  <select
-                    value={paymentBankAccountId}
-                    onChange={(e) => setPaymentBankAccountId(e.target.value)}
-                    className="w-full px-3 py-2 bg-[#0c2e2a] border border-[#164e48] rounded-lg text-sm text-white focus:outline-none focus:border-[#38d4c5]"
-                  >
-                    <option value="">Select Bank Account</option>
-                    {bankAccountsQuery.data?.map((b) => (
-                      <option key={b.id} value={b.id}>
-                        {b.bank_name ? `${b.bank_name} - ` : ''}
-                        {b.account_name} ({b.account_number})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
-
-              <div>
-                <label className="block text-xs font-semibold text-[#a0c4c0] mb-1">
-                  Reference / Cheque No {paymentMethod === 'cheque' && <span className="text-rose-400">*</span>}
-                </label>
-                <input
-                  type="text"
-                  value={paymentReferenceNumber}
-                  onChange={(e) => setPaymentReferenceNumber(e.target.value)}
-                  placeholder={paymentMethod === 'cheque' ? 'Cheque # e.g. CHQ-98214' : 'Bank reference or memo'}
-                  className="w-full px-3 py-2 bg-[#0c2e2a] border border-[#164e48] rounded-lg text-sm text-white focus:outline-none focus:border-[#38d4c5]"
-                />
+            {/* Method Segmented Buttons */}
+            <div>
+              <label className="block text-xs font-semibold text-[#a0c4c0] mb-1.5">
+                Method <span className="text-rose-400">*</span>
+              </label>
+              <div className="grid grid-cols-4 gap-2">
+                {(
+                  [
+                    ['cash', 'CASH'],
+                    ['cheque', 'CHEQUE'],
+                    ['bank', 'BANK'],
+                    ['other', 'OTHER'],
+                  ] as const
+                ).map(([mKey, label]) => {
+                  const isActive = paymentMethod === mKey
+                  return (
+                    <button
+                      key={mKey}
+                      type="button"
+                      onClick={() => {
+                        setPaymentMethod(mKey)
+                        if (mKey === 'cheque' && chequeLines.length === 0) {
+                          setChequeLines([
+                            {
+                              id: `chq-init-${Date.now()}`,
+                              chequeDate: paymentDate,
+                              chequeNumber: '',
+                              amount: paymentAmount || Math.max(0, Number(paymentVendor?.total_outstanding || 0)),
+                              bankCode: '',
+                              bankName: '',
+                            },
+                          ])
+                        }
+                      }}
+                      className={`py-2 rounded-lg text-xs font-bold border transition cursor-pointer ${
+                        isActive
+                          ? 'bg-emerald-950/90 border-emerald-400 text-emerald-300 shadow-inner'
+                          : 'bg-[#041917] border-[#164e48] text-[#a0c4c0] hover:text-white hover:bg-[#0c2e2a]'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  )
+                })}
               </div>
             </div>
 
-            {/* Unpaid Purchases Bill Allocation (Optional) */}
-            {paymentVendor && (
-              <div className="space-y-2 border-t border-[#164e48] pt-3">
-                <div className="flex items-center justify-between">
-                  <label className="text-xs font-semibold text-[#a0c4c0]">
-                    Allocate to Specific Purchase Bill (Optional)
-                  </label>
-                  <span className="text-[11px] text-[#7aa5a0]">
-                    Leave unselected for on-account settlement
-                  </span>
-                </div>
+            {/* OTHER Type Sub-Method Selector (Matching Shayan Kids Care) */}
+            {paymentMethod === 'other' && (
+              <div>
+                <label className="block text-xs font-semibold text-[#a0c4c0] mb-1">
+                  Type
+                </label>
                 <select
-                  value={selectedPurchaseId}
-                  onChange={(e) => {
-                    setSelectedPurchaseId(e.target.value)
-                    if (e.target.value) {
-                      const pur = unpaidPurchasesQuery.data?.find((p) => p.id === e.target.value)
-                      if (pur) {
-                        setPaymentAmount(pur.balance_amount)
-                      }
-                    }
-                  }}
+                  value={otherSubMethod}
+                  onChange={(e) => setOtherSubMethod(e.target.value as 'other' | 'card' | 'online')}
                   className="w-full px-3 py-2 bg-[#0c2e2a] border border-[#164e48] rounded-lg text-sm text-white focus:outline-none focus:border-[#38d4c5]"
                 >
-                  <option value="">-- Apply to General Account (Oldest invoices settled first) --</option>
-                  {unpaidPurchasesQuery.data?.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.purchase_number} ({formatBusinessDate(p.purchase_date)}) — Due:{' '}
-                      {formatLkr(p.balance_amount)} (Total: {formatLkr(p.grand_total)})
+                  <option value="other">Other</option>
+                  <option value="card">Card</option>
+                  <option value="online">Online Transfer</option>
+                </select>
+              </div>
+            )}
+
+            {/* BANK Selector (Matching Shayan Kids Care) */}
+            {paymentMethod === 'bank' && (
+              <div>
+                <label className="block text-xs font-semibold text-[#a0c4c0] mb-1">
+                  Bank Account <span className="text-rose-400">*</span>
+                </label>
+                <select
+                  value={paymentBankAccountId}
+                  onChange={(e) => setPaymentBankAccountId(e.target.value)}
+                  className="w-full px-3 py-2 bg-[#0c2e2a] border border-[#164e48] rounded-lg text-sm text-white focus:outline-none focus:border-[#38d4c5]"
+                >
+                  <option value="">Select bank</option>
+                  {bankAccountsQuery.data?.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.bank_name ? `${b.bank_name} - ` : ''}
+                      {b.account_name} ({b.account_number})
                     </option>
                   ))}
                 </select>
               </div>
+            )}
+
+            {/* Multi-Cheque Payables Editor OR Non-Cheque Inputs */}
+            {paymentMethod === 'cheque' ? (
+              <ChequePayablesEditor
+                cheques={chequeLines}
+                onChange={setChequeLines}
+                defaultDate={paymentDate}
+                totalOutstandingTarget={Math.max(0, Number(paymentVendor?.total_outstanding || 0))}
+                outstandingPurchases={(unpaidPurchasesQuery.data || []).map((p) => ({
+                  id: p.id,
+                  purchase_number: p.purchase_number,
+                  purchase_date: p.purchase_date,
+                  grand_total: Number(p.grand_total || 0),
+                  paid_amount: Math.max(0, Number(p.grand_total || 0) - Number(p.balance_amount || 0)),
+                  balance_amount: Number(p.balance_amount || 0),
+                }))}
+                selectedPurchaseId={selectedPurchaseId}
+                onSelectPurchaseId={(pid) => {
+                  setSelectedPurchaseId(pid)
+                  if (pid) {
+                    const pur = unpaidPurchasesQuery.data?.find((p) => p.id === pid)
+                    if (pur && chequeLines.length === 1 && chequeLines[0]) {
+                      setChequeLines([{ ...chequeLines[0], amount: Number(pur.balance_amount) }])
+                    }
+                  }
+                }}
+                bankAccounts={bankAccountsQuery.data || []}
+                selectedBankAccountId={paymentBankAccountId}
+                onSelectBankAccountId={setPaymentBankAccountId}
+                usedChequeNumbers={usedChequeNumbers}
+              />
+            ) : (
+              <>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-xs font-semibold text-[#a0c4c0]">
+                        Amount (LKR) <span className="text-rose-400">*</span>
+                      </label>
+                      {paymentVendor && (
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setPaymentAmount(Math.max(0, Number(paymentVendor.total_outstanding)))}
+                            className="text-[10px] text-[#38d4c5] hover:text-white underline"
+                          >
+                            Full Balance
+                          </button>
+                          {Number(paymentVendor.overdue_amount) > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setPaymentAmount(Number(paymentVendor.overdue_amount))}
+                              className="text-[10px] text-rose-300 hover:text-white underline"
+                            >
+                              Overdue Only
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                    <input
+                      type="number"
+                      min="0.01"
+                      step="0.01"
+                      value={paymentAmount || ''}
+                      onChange={(e) => setPaymentAmount(Number(e.target.value))}
+                      placeholder="0.00"
+                      className="w-full px-3 py-2 bg-[#0c2e2a] border border-[#164e48] rounded-lg text-sm text-white font-mono focus:outline-none focus:border-[#38d4c5]"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-[#a0c4c0] mb-1">
+                      Reference
+                    </label>
+                    <input
+                      type="text"
+                      value={paymentReferenceNumber}
+                      onChange={(e) => setPaymentReferenceNumber(e.target.value)}
+                      placeholder={
+                        paymentMethod === 'bank'
+                          ? 'Transfer / deposit slip reference'
+                          : paymentMethod === 'other' && otherSubMethod === 'card'
+                            ? 'Card slip / auth code'
+                            : paymentMethod === 'other'
+                              ? 'Payment reference / ID'
+                              : 'Voucher or receipt memo'
+                      }
+                      className="w-full px-3 py-2 bg-[#0c2e2a] border border-[#164e48] rounded-lg text-sm text-white focus:outline-none focus:border-[#38d4c5]"
+                    />
+                  </div>
+                </div>
+
+                {/* Unpaid Purchases Bill Allocation (Optional) */}
+                {paymentVendor && (
+                  <div className="space-y-2 border-t border-[#164e48] pt-3">
+                    <div className="flex items-center justify-between">
+                      <label className="text-xs font-semibold text-[#a0c4c0]">
+                        Allocate to Specific Purchase Bill (Optional)
+                      </label>
+                      <span className="text-[11px] text-[#7aa5a0]">
+                        Leave unselected for on-account settlement
+                      </span>
+                    </div>
+                    <select
+                      value={selectedPurchaseId}
+                      onChange={(e) => {
+                        setSelectedPurchaseId(e.target.value)
+                        if (e.target.value) {
+                          const pur = unpaidPurchasesQuery.data?.find((p) => p.id === e.target.value)
+                          if (pur) {
+                            setPaymentAmount(pur.balance_amount)
+                          }
+                        }
+                      }}
+                      className="w-full px-3 py-2 bg-[#0c2e2a] border border-[#164e48] rounded-lg text-sm text-white focus:outline-none focus:border-[#38d4c5]"
+                    >
+                      <option value="">-- Apply to General Account (Oldest invoices settled first) --</option>
+                      {unpaidPurchasesQuery.data?.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.purchase_number} ({formatBusinessDate(p.purchase_date)}) — Due:{' '}
+                          {formatLkr(p.balance_amount)} (Total: {formatLkr(p.grand_total)})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </>
             )}
 
             <div>
@@ -1875,28 +2175,37 @@ export function SupplierAccountsPage({ mode = 'balances' }: SupplierAccountsPage
                 type="text"
                 value={paymentNotes}
                 onChange={(e) => setPaymentNotes(e.target.value)}
-                placeholder="e.g. Settlement for September consignment / Wire transfer ref"
+                placeholder="Optional note or settlement remarks"
                 className="w-full px-3 py-2 bg-[#0c2e2a] border border-[#164e48] rounded-lg text-sm text-white focus:outline-none focus:border-[#38d4c5]"
               />
             </div>
 
-            <div className="flex items-center justify-end gap-3 border-t border-[#164e48] pt-4">
-              <button
-                type="button"
-                onClick={() => setIsPaymentModalOpen(false)}
-                className="px-4 py-2 rounded-xl text-xs font-semibold text-[#a0c4c0] bg-[#041917] border border-[#164e48] hover:text-white transition"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={postPaymentMutation.isPending || paymentAmount <= 0 || !paymentVendor}
-                onClick={() => postPaymentMutation.mutate()}
-                className="px-5 py-2.5 rounded-xl text-xs font-bold text-white bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 disabled:opacity-40 disabled:cursor-not-allowed shadow-lg flex items-center gap-2 transition"
-              >
-                {postPaymentMutation.isPending && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
-                Post Supplier Payment
-              </button>
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#164e48] pt-4">
+              <div className="text-[11px]">
+                {paymentMethod === 'cheque' && !isAllChequesValid && (
+                  <span className="text-amber-300">
+                    Enter valid 13-digit cheque no (XXXXXX-XXXX-XXX) &amp; positive cheque amount.
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-3 ml-auto">
+                <button
+                  type="button"
+                  onClick={() => setIsPaymentModalOpen(false)}
+                  className="px-4 py-2 rounded-xl text-xs font-semibold text-[#a0c4c0] bg-[#041917] border border-[#164e48] hover:text-white transition cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={postPaymentMutation.isPending || !paymentVendor}
+                  onClick={() => postPaymentMutation.mutate()}
+                  className="px-5 py-2.5 rounded-xl text-xs font-bold text-white bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 disabled:opacity-40 disabled:cursor-not-allowed shadow-lg flex items-center gap-2 transition cursor-pointer"
+                >
+                  {postPaymentMutation.isPending && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
+                  {paymentMethod === 'cheque' ? 'Save Cheque Payment' : 'Post Supplier Payment'}
+                </button>
+              </div>
             </div>
           </div>
         </div>

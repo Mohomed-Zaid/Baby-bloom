@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Search, Trash2, X, ShoppingCart,
@@ -21,6 +22,12 @@ import { requireSupabase } from '../services/client'
 import { isBackendOffline } from '../lib/supabase'
 import { createMasterRecord, listLookup, nextMasterCode } from '../services/masterData'
 import { fetchActiveShiftSession, recordShiftCashTransaction } from '../services/shiftService'
+import {
+  fetchPosShortcuts,
+  formatKeyboardEventToCombo,
+  normalizeKeyCombo,
+  type PosShortcutKey,
+} from '../services/extrasService'
 import { MOCK_BRANCHES, MOCK_CUSTOMERS, MOCK_WAREHOUSES, MOCK_LOCATIONS } from '../services/mockData'
 import type { PosCartLine, PosProduct, SalesDiscountType, SalesInvoiceRow, CreateSalesDraftPayment, CustomerPaymentMethod } from '../types/sales'
 
@@ -67,6 +74,7 @@ interface SplitPaymentRow {
 }
 
 export function PosInvoicePage() {
+  const navigate = useNavigate()
   const user = useAuthStore(s => s.user)
   const allowed = user?.permissions ?? []
   const can = (k: string) => !user || allowed.length === 0 || allowed.includes(k) || user.email === 'admin@babybloom.lk'
@@ -175,6 +183,8 @@ export function PosInvoicePage() {
   const scannerTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const isModalOpenRef = useRef(false)
   const processBarcodeScanRef = useRef<(rawCode: string) => Promise<boolean>>(async () => false)
+  const posShortcutsRef = useRef<PosShortcutKey[]>([])
+  const executePosShortcutRef = useRef<(sc: PosShortcutKey) => Promise<void>>(async () => {})
 
   useEffect(() => {
     if (showProductNameDropdown && dropdownListRef.current) {
@@ -273,6 +283,15 @@ export function PosInvoicePage() {
 
   const effectiveLocationId = locationId || locationsQuery.data?.[0]?.value || allLocationsQuery.data?.[0]?.value || 'loc-floor-col'
   const currentEntryLocationId = entryLocationId || effectiveLocationId
+
+  const posShortcutsQuery = useQuery({
+    queryKey: ['pos-shortcuts', effectiveBranchId],
+    queryFn: () => fetchPosShortcuts(effectiveBranchId || undefined),
+    staleTime: 60_000,
+  })
+  useEffect(() => {
+    posShortcutsRef.current = posShortcutsQuery.data || []
+  }, [posShortcutsQuery.data])
 
 
   // Staff / Sales Reps
@@ -531,7 +550,43 @@ export function PosInvoicePage() {
   // ── Keyboard Shortcuts & Global Hardware Barcode Listener ───────────────────
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      // F4: Open Process End Modal
+      // Escape: Close active modals
+      if (e.key === 'Escape') {
+        setShowProcessEndModal(false)
+        setShowProductSearchModal(false)
+        setShowBarcodeScannerModal(false)
+        setShowHeldModal(false)
+        setShowNewCustomerModal(false)
+        setShowCustomerDropdown(false)
+        codeInputRef.current?.focus()
+        return
+      }
+
+      // Check configured POS Shortcut Keys first (branch-specific takes precedence over global)
+      if (!isModalOpenRef.current) {
+        const pressedCombo = formatKeyboardEventToCombo(e)
+        if (pressedCombo) {
+          const allSc = posShortcutsRef.current
+          const matchedShortcut =
+            allSc.find(
+              (s) =>
+                Boolean(s.branch_id) &&
+                s.branch_id === effectiveBranchId &&
+                normalizeKeyCombo(s.key_combination) === pressedCombo
+            ) ||
+            allSc.find(
+              (s) => !s.branch_id && normalizeKeyCombo(s.key_combination) === pressedCombo
+            )
+
+          if (matchedShortcut) {
+            e.preventDefault()
+            void executePosShortcutRef.current(matchedShortcut)
+            return
+          }
+        }
+      }
+
+      // F4: Open Process End Modal (built-in fallback)
       if (e.key === 'F4') {
         e.preventDefault()
         if (cart.length > 0) {
@@ -565,17 +620,6 @@ export function PosInvoicePage() {
       if (e.key === 'F9') {
         e.preventDefault()
         setShowHeldModal(true)
-        return
-      }
-      // Escape: Close active modals
-      if (e.key === 'Escape') {
-        setShowProcessEndModal(false)
-        setShowProductSearchModal(false)
-        setShowBarcodeScannerModal(false)
-        setShowHeldModal(false)
-        setShowNewCustomerModal(false)
-        setShowCustomerDropdown(false)
-        codeInputRef.current?.focus()
         return
       }
 
@@ -665,7 +709,7 @@ export function PosInvoicePage() {
         clearTimeout(scannerTimeoutRef.current)
       }
     }
-  }, [cart.length, grandTotalAmount, handleHoldBill, notify])
+  }, [cart.length, grandTotalAmount, handleHoldBill, notify, effectiveBranchId])
 
   // Autofocus scanner on mount
   useEffect(() => {
@@ -783,6 +827,74 @@ export function PosInvoicePage() {
       codeInputRef.current?.focus()
     }, 50)
   }
+
+  useEffect(() => {
+    executePosShortcutRef.current = async (sc: PosShortcutKey) => {
+      if (sc.target_type === 'product') {
+        try {
+          const products = await listPosProducts('', effectiveLocationId)
+          const targetLower = sc.function_or_product_id.trim().toLowerCase()
+          const matchedProd = products.find(
+            (p) =>
+              p.product_variant_id.toLowerCase() === targetLower ||
+              p.sku.toLowerCase() === targetLower ||
+              (p.barcode && p.barcode.toLowerCase() === targetLower)
+          )
+          if (matchedProd) {
+            playBarcodeBeep()
+            addCurrentEntryToCart(matchedProd)
+            notify(`Express hotkey added ${matchedProd.product_name}`, 'success')
+          } else {
+            notify(`Express shortcut item "${sc.description || sc.function_or_product_id}" not found in active catalog`, 'error')
+          }
+        } catch {
+          notify('Unable to load express shortcut item', 'error')
+        }
+        return
+      }
+
+      const cmd = sc.function_or_product_id
+      if (cmd === 'CMD_PRODUCT_SEARCH') {
+        setShowProductSearchModal(true)
+      } else if (cmd === 'CMD_CAMERA_SCANNER') {
+        setShowBarcodeScannerModal(prev => !prev)
+      } else if (cmd === 'CMD_CHECKOUT' || cmd === 'CMD_QUICK_CASH' || cmd === 'CMD_CASH_TENDER' || cmd === 'CMD_QUICK_CARD' || cmd === 'CMD_CARD_TENDER') {
+        if (cart.length > 0) {
+          setModalPaidAmount(grandTotalAmount)
+          setShowProcessEndModal(true)
+          setTimeout(() => paidInputRef.current?.focus(), 150)
+        } else {
+          notify('Please add items to cart before proceeding to checkout', 'error')
+        }
+      } else if (cmd === 'CMD_FOCUS_SEARCH') {
+        codeInputRef.current?.focus()
+        codeInputRef.current?.select()
+      } else if (cmd === 'CMD_NEW_BILL' || cmd === 'CMD_CANCEL_BILL') {
+        setCart([])
+        setBillDiscountRs(0)
+        setBillDiscountPercent(0)
+        setSplitPayments([])
+        setModalPaidAmount(0)
+        setShowProcessEndModal(false)
+        codeInputRef.current?.focus()
+        notify('Cleared cart for a new POS bill', 'info')
+      } else if (cmd === 'CMD_HOLD_BILL') {
+        if (cart.length > 0) void handleHoldBill()
+        else notify('Cart is empty. Add items to hold.', 'error')
+      } else if (cmd === 'CMD_RECALL_HELD') {
+        setShowHeldModal(true)
+      } else if (cmd === 'CMD_PRICE_CHECK') {
+        navigate('/extras/price-check')
+      } else if (cmd === 'CMD_DISCOUNT_MODAL') {
+        if (cart.length > 0) {
+          setModalPaidAmount(grandTotalAmount)
+          setShowProcessEndModal(true)
+        } else {
+          notify('Add items to cart before applying a bill discount', 'error')
+        }
+      }
+    }
+  })
 
   const handleProcessBarcodeScan = async (rawCode: string): Promise<boolean> => {
     const code = rawCode.trim()

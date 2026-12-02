@@ -86,7 +86,13 @@ export function Sidebar({ mobile = false, onNavigate }: SidebarProps) {
         )}
       </div>
       <nav className="sidebar-nav">
-        {navigation.filter((item) => hasPermission(item.permission) || item.children?.some((child) => hasPermission(child.permission))).map((item) => {
+        {navigation
+          .filter((item) =>
+            item.children && item.children.length > 0
+              ? item.children.some((child) => hasPermission(child.permission))
+              : hasPermission(item.permission)
+          )
+          .map((item) => {
           const Icon = item.icon
           if (item.children) {
             const isOpen = expanded.includes(item.title)

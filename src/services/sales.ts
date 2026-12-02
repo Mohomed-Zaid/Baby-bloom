@@ -2563,17 +2563,33 @@ export async function listCustomerBalances(search = ''): Promise<CustomerBalance
     const merged: CustomerBalance[] = remoteBalances.map((rb) => {
       const lb = localMap.get(rb.customer_id)
       if (!lb) return rb
-      // If local AR has newer credit invoices not reflected in remote view, prefer the updated balance
-      if (lb.total_outstanding > rb.total_outstanding && lb.invoice_balance > rb.invoice_balance) {
+
+      const extraLocalPaid = Math.max(0, Number(lb.payment_balance || 0) - Number(rb.payment_balance || 0))
+      const hasNewerInvoices =
+        lb.total_outstanding > rb.total_outstanding && lb.invoice_balance > rb.invoice_balance
+
+      if (hasNewerInvoices) {
         return {
           ...rb,
           invoice_balance: lb.invoice_balance,
+          payment_balance: Math.max(Number(rb.payment_balance || 0), Number(lb.payment_balance || 0)),
           total_outstanding: lb.total_outstanding,
           overdue_amount: lb.overdue_amount,
           next_due_date: lb.next_due_date || rb.next_due_date,
           last_transaction_date: lb.last_transaction_date || rb.last_transaction_date,
         }
       }
+
+      if (extraLocalPaid > 0.005) {
+        return {
+          ...rb,
+          payment_balance: Number(lb.payment_balance || 0),
+          total_outstanding: Math.max(0, Number(rb.total_outstanding || 0) - extraLocalPaid),
+          overdue_amount: Math.max(0, Number(rb.overdue_amount || 0) - extraLocalPaid),
+          last_transaction_date: lb.last_transaction_date || rb.last_transaction_date,
+        }
+      }
+
       return rb
     })
     const seen = new Set(remoteBalances.map((rb) => rb.customer_id))

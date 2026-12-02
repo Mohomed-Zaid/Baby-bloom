@@ -35,9 +35,16 @@ import {
   fetchBankAccountsLookup,
   fetchCustomerReceipts,
 } from '../services/financeService'
+import { createCheque, fetchCheques } from '../services/bankingService'
 import { fetchBranchesLookup } from '../services/orderService'
+import { ChequeLinesSection, type ChequeLineItem } from '../components/finance/ChequeLinesSection'
+import {
+  findDuplicateChequeNumbers,
+  isChequeLineValid,
+  validateChequeLines,
+} from '../lib/sriLankaBanks'
 import { formatLkr } from '../lib/currency'
-import { formatBusinessDate } from '../lib/dates'
+import { colomboNow, formatBusinessDate } from '../lib/dates'
 import { getErrorMessage } from '../lib/errors'
 import { useBranchStore } from '../stores/branchStore'
 import { useAuthStore } from '../stores/authStore'
@@ -93,12 +100,15 @@ export function CustomerReceivablesPage() {
   const [isReceiptModalOpen, setIsReceiptModalOpen] = useState(false)
   const [selectedCustomerId, setSelectedCustomerId] = useState(initialCustomer)
   const [branchId, setBranchId] = useState(activeBranchId || '')
-  const [paymentMethod, setPaymentMethod] = useState<'cash' | 'bank_transfer' | 'card' | 'cheque'>('cash')
+  const [paymentDate, setPaymentDate] = useState(() => colomboNow().format('YYYY-MM-DD'))
+  const [paymentMethod, setPaymentMethod] = useState<'cash' | 'cheque' | 'bank' | 'other'>('cash')
+  const [otherSubMethod, setOtherSubMethod] = useState<'other' | 'card'>('other')
   const [receiptAmount, setReceiptAmount] = useState<number>(0)
   const [bankAccountId, setBankAccountId] = useState('')
   const [cardReference, setCardReference] = useState('')
-  const [chequeNo, setChequeNo] = useState('')
+  const [chequeLines, setChequeLines] = useState<ChequeLineItem[]>([])
   const [receiptNotes, setReceiptNotes] = useState('')
+  const [isPostingCheques, setIsPostingCheques] = useState(false)
 
   // Allocation mapping: invoice_id -> allocated_amount
   const [allocations, setAllocations] = useState<Record<string, number>>({})
@@ -155,6 +165,35 @@ export function CustomerReceivablesPage() {
     refetchOnMount: 'always',
   })
 
+  // Inbound Cheques lookup (duplicate cheque prevention matching Shayan Kids Care)
+  const { data: inboundCheques } = useQuery({
+    queryKey: ['inbound-cheques-lookup'],
+    queryFn: () => fetchCheques({ direction: 'inbound' }),
+    enabled: isReceiptModalOpen,
+  })
+
+  const usedChequeNumbers = useMemo(() => {
+    const used = new Set<string>()
+    for (const chq of inboundCheques || []) {
+      if (chq.cheque_number && chq.status !== 'cancelled') {
+        used.add(String(chq.cheque_number).trim())
+      }
+    }
+    for (const rec of receipts || []) {
+      if (rec.payment_method === 'cheque' && rec.status !== 'reversed' && rec.card_reference) {
+        used.add(String(rec.card_reference).trim())
+      }
+    }
+    return used
+  }, [inboundCheques, receipts])
+
+  const isAllChequesValid = useMemo(() => {
+    if (chequeLines.length === 0) return false
+    const dupes = findDuplicateChequeNumbers(chequeLines.map((c) => c.chequeNumber))
+    if (dupes.size > 0) return false
+    return chequeLines.every((c) => isChequeLineValid(c, usedChequeNumbers))
+  }, [chequeLines, usedChequeNumbers])
+
   // Selected customer object in modal
   const selectedCustomerObj = useMemo(() => {
     return receivables?.find((c) => c.customer_id === selectedCustomerId) || null
@@ -194,6 +233,7 @@ export function CustomerReceivablesPage() {
       queryClient.invalidateQueries({ queryKey: ['report-trial-balance'] })
       queryClient.invalidateQueries({ queryKey: ['cash-bank-ledger'] })
       queryClient.invalidateQueries({ queryKey: ['day-book-balance-report'] })
+      queryClient.invalidateQueries({ queryKey: ['inbound-cheques-lookup'] })
       queryClient.invalidateQueries({ queryKey: ['cheques'] })
       queryClient.invalidateQueries({ queryKey: ['audit-trail'] })
       queryClient.invalidateQueries({ queryKey: ['dashboard-summary'] })
@@ -210,7 +250,7 @@ export function CustomerReceivablesPage() {
           customer_id: selectedCustomerId,
           amount: receiptAmount,
           payment_method: paymentMethod,
-          cheque_no: chequeNo || undefined,
+          cheque_numbers: chequeLines.map((c) => c.chequeNumber).filter(Boolean),
           card_reference: cardReference || undefined,
         },
       })
@@ -225,27 +265,38 @@ export function CustomerReceivablesPage() {
 
   const handleOpenReceivePayment = (customerId?: string) => {
     const custId = customerId || ''
+    const today = colomboNow().format('YYYY-MM-DD')
     setSelectedCustomerId(custId)
     setBranchId(activeBranchId || (branches?.[0]?.id ?? ''))
     setAllocations({})
     setReceiptNotes('')
     setCardReference('')
-    setChequeNo('')
+    setPaymentDate(today)
     setPaymentMethod('cash')
+    setOtherSubMethod('other')
 
-    if (custId && receivables) {
-      const cust = receivables.find((c) => c.customer_id === custId)
-      if (cust) {
-        const out = Math.max(0, Number(cust.total_outstanding))
-        setReceiptAmount(out)
-      } else {
-        setReceiptAmount(0)
-      }
-    } else {
-      setReceiptAmount(0)
-    }
+    const cust = custId && receivables ? receivables.find((c) => c.customer_id === custId) : undefined
+    const out = cust ? Math.max(0, Number(cust.total_outstanding)) : 0
+    setReceiptAmount(out)
+    setChequeLines([
+      {
+        id: `chq-cr-${Date.now()}`,
+        chequeDate: today,
+        chequeNumber: '',
+        amount: out,
+        bankCode: '',
+        bankName: '',
+      },
+    ])
 
     setIsReceiptModalOpen(true)
+  }
+
+  const handleChequeLinesChange = (nextLines: ChequeLineItem[]) => {
+    setChequeLines(nextLines)
+    const chequeTotal = nextLines.reduce((s, c) => s + Number(c.amount || 0), 0)
+    setReceiptAmount(Number(chequeTotal.toFixed(2)))
+    handleAutoAllocate(chequeTotal)
   }
 
   // Metrics
@@ -1209,11 +1260,18 @@ export function CustomerReceivablesPage() {
                     setSelectedCustomerId(e.target.value)
                     setAllocations({})
                     const cust = receivables?.find((c) => c.customer_id === e.target.value)
-                    if (cust) {
-                      setReceiptAmount(Math.max(0, Number(cust.total_outstanding)))
-                    } else {
-                      setReceiptAmount(0)
-                    }
+                    const nextOut = cust ? Math.max(0, Number(cust.total_outstanding)) : 0
+                    setReceiptAmount(nextOut)
+                    setChequeLines([
+                      {
+                        id: `chq-cr-${Date.now()}`,
+                        chequeDate: paymentDate,
+                        chequeNumber: '',
+                        amount: nextOut,
+                        bankCode: '',
+                        bankName: '',
+                      },
+                    ])
                   }}
                 >
                   <option value="">-- Choose Customer --</option>
@@ -1261,78 +1319,100 @@ export function CustomerReceivablesPage() {
               </div>
             )}
 
-            {/* Payment Tender & Amount */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            {/* Payment Date & Method (Matching Shayan Kids Care Receivables) */}
+            <div className="space-y-3">
               <div>
                 <label className="block text-xs font-semibold text-[#8fa89e] mb-1">
-                  Payment Tender <span className="text-[#fb7185]">*</span>
+                  Payment Date <span className="text-[#fb7185]">*</span>
                 </label>
-                <select
+                <input
+                  type="date"
+                  value={paymentDate}
+                  onChange={(e) => setPaymentDate(e.target.value)}
                   className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white focus:outline-none focus:border-[#38d4c5]"
-                  value={paymentMethod}
-                  onChange={(e) =>
-                    setPaymentMethod(e.target.value as 'cash' | 'bank_transfer' | 'card' | 'cheque')
-                  }
-                >
-                  <option value="cash">Cash in Hand</option>
-                  <option value="bank_transfer">Bank Transfer / Direct Deposit</option>
-                  <option value="card">Credit / Debit Card POS</option>
-                  <option value="cheque">Cheque Deposit</option>
-                </select>
+                  required
+                />
               </div>
 
               <div>
-                <div className="flex items-center justify-between mb-1">
-                  <label className="text-xs font-semibold text-[#8fa89e]">
-                    Total Amount Received (LKR) <span className="text-[#fb7185]">*</span>
-                  </label>
-                  {selectedCustomerObj && (
-                    <div className="flex items-center gap-1.5">
+                <label className="block text-xs font-semibold text-[#8fa89e] mb-1.5">
+                  Method <span className="text-[#fb7185]">*</span>
+                </label>
+                <div className="grid grid-cols-4 gap-2">
+                  {(
+                    [
+                      ['cash', 'CASH'],
+                      ['cheque', 'CHEQUE'],
+                      ['bank', 'BANK'],
+                      ['other', 'OTHER'],
+                    ] as const
+                  ).map(([mKey, label]) => {
+                    const isActive = paymentMethod === mKey
+                    return (
                       <button
+                        key={mKey}
                         type="button"
                         onClick={() => {
-                          const val = Math.max(0, Number(selectedCustomerObj.total_outstanding))
-                          setReceiptAmount(val)
-                          handleAutoAllocate(val)
+                          setPaymentMethod(mKey)
+                          if (mKey === 'cheque') {
+                            const targetAmt =
+                              receiptAmount ||
+                              Math.max(0, Number(selectedCustomerObj?.total_outstanding || 0))
+                            if (chequeLines.length === 0) {
+                              setChequeLines([
+                                {
+                                  id: `chq-cr-${Date.now()}`,
+                                  chequeDate: paymentDate,
+                                  chequeNumber: '',
+                                  amount: targetAmt,
+                                  bankCode: '',
+                                  bankName: '',
+                                },
+                              ])
+                            } else if (
+                              chequeLines.length === 1 &&
+                              chequeLines[0] &&
+                              !chequeLines[0].chequeNumber &&
+                              Number(chequeLines[0].amount || 0) <= 0 &&
+                              targetAmt > 0
+                            ) {
+                              setChequeLines([{ ...chequeLines[0], amount: targetAmt }])
+                            }
+                          }
                         }}
-                        className="text-[10px] text-[#38d4c5] hover:underline"
+                        className={`py-2 rounded-lg text-xs font-bold border transition cursor-pointer ${
+                          isActive
+                            ? 'bg-emerald-950/90 border-emerald-400 text-emerald-300 shadow-inner'
+                            : 'bg-[#041917] border-[#164e48] text-[#a0c4c0] hover:text-white hover:bg-[#0c2e2a]'
+                        }`}
                       >
-                        Full Balance
+                        {label}
                       </button>
-                      {Number(selectedCustomerObj.overdue_amount) > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const val = Number(selectedCustomerObj.overdue_amount)
-                            setReceiptAmount(val)
-                            handleAutoAllocate(val)
-                          }}
-                          className="text-[10px] text-[#fb7185] hover:underline"
-                        >
-                          Overdue
-                        </button>
-                      )}
-                    </div>
-                  )}
+                    )
+                  })}
                 </div>
-                <input
-                  type="number"
-                  min="0"
-                  step="0.01"
-                  className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white font-mono font-bold focus:outline-none focus:border-[#38d4c5]"
-                  value={receiptAmount || ''}
-                  onChange={(e) => {
-                    const val = parseFloat(e.target.value) || 0
-                    setReceiptAmount(val)
-                    handleAutoAllocate(val)
-                  }}
-                  placeholder="0.00"
-                />
               </div>
             </div>
 
-            {/* Bank Details */}
-            {paymentMethod === 'bank_transfer' && (
+            {/* OTHER Type Selector */}
+            {paymentMethod === 'other' && (
+              <div>
+                <label className="block text-xs font-semibold text-[#8fa89e] mb-1">
+                  Type
+                </label>
+                <select
+                  className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white focus:outline-none focus:border-[#38d4c5]"
+                  value={otherSubMethod}
+                  onChange={(e) => setOtherSubMethod(e.target.value as 'other' | 'card')}
+                >
+                  <option value="other">Other</option>
+                  <option value="card">Card</option>
+                </select>
+              </div>
+            )}
+
+            {/* BANK Account Selector */}
+            {paymentMethod === 'bank' && (
               <div>
                 <label className="block text-xs font-semibold text-[#8fa89e] mb-1">
                   Receiving Bank Account <span className="text-[#fb7185]">*</span>
@@ -1342,7 +1422,7 @@ export function CustomerReceivablesPage() {
                   value={bankAccountId}
                   onChange={(e) => setBankAccountId(e.target.value)}
                 >
-                  <option value="">-- Choose Company Bank Account --</option>
+                  <option value="">Select bank</option>
                   {bankAccounts?.map((ba) => (
                     <option key={ba.id} value={ba.id}>
                       {ba.bank_name ? `${ba.bank_name} - ` : ''}
@@ -1353,54 +1433,92 @@ export function CustomerReceivablesPage() {
               </div>
             )}
 
-            {/* Card Ref */}
-            {paymentMethod === 'card' && (
-              <div>
-                <label className="block text-xs font-semibold text-[#8fa89e] mb-1">
-                  Card POS Approval Code / Reference #
-                </label>
-                <input
-                  type="text"
-                  className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white focus:outline-none focus:border-[#38d4c5]"
-                  placeholder="e.g. AUTH-882941"
-                  value={cardReference}
-                  onChange={(e) => setCardReference(e.target.value)}
-                />
-              </div>
-            )}
+            {/* Multi-Cheque Input Block OR Standard Amount + Reference */}
+            {paymentMethod === 'cheque' ? (
+              <ChequeLinesSection
+                cheques={chequeLines}
+                onChange={handleChequeLinesChange}
+                defaultDate={paymentDate}
+                totalOutstandingTarget={Math.max(
+                  0,
+                  Number(selectedCustomerObj?.total_outstanding || 0)
+                )}
+                bankAccounts={bankAccounts || []}
+                selectedBankAccountId={bankAccountId}
+                onSelectBankAccountId={setBankAccountId}
+                usedChequeNumbers={usedChequeNumbers}
+                duplicateUsedLabel="Cheque number already recorded in customer payments"
+                bankSelectLabel="Deposit Bank Account (Optional)"
+                bankSelectPlaceholder="-- Select deposit bank account --"
+              />
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-xs font-semibold text-[#8fa89e]">
+                      Amount (LKR) <span className="text-[#fb7185]">*</span>
+                    </label>
+                    {selectedCustomerObj && (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const val = Math.max(0, Number(selectedCustomerObj.total_outstanding))
+                            setReceiptAmount(val)
+                            handleAutoAllocate(val)
+                          }}
+                          className="text-[10px] text-[#38d4c5] hover:underline"
+                        >
+                          Full Balance
+                        </button>
+                        {Number(selectedCustomerObj.overdue_amount) > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const val = Number(selectedCustomerObj.overdue_amount)
+                              setReceiptAmount(val)
+                              handleAutoAllocate(val)
+                            }}
+                            className="text-[10px] text-[#fb7185] hover:underline"
+                          >
+                            Overdue
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                  <input
+                    type="number"
+                    min="0"
+                    step="any"
+                    className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white font-mono font-bold focus:outline-none focus:border-[#38d4c5]"
+                    value={receiptAmount || ''}
+                    onChange={(e) => {
+                      const val = parseFloat(e.target.value) || 0
+                      setReceiptAmount(val)
+                      handleAutoAllocate(val)
+                    }}
+                    placeholder="0.00"
+                  />
+                </div>
 
-            {/* Cheque No */}
-            {paymentMethod === 'cheque' && (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-semibold text-[#8fa89e] mb-1">
-                    Cheque Number <span className="text-[#fb7185]">*</span>
+                    Reference
                   </label>
                   <input
                     type="text"
                     className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white focus:outline-none focus:border-[#38d4c5]"
-                    placeholder="e.g. CHQ-004921"
-                    value={chequeNo}
-                    onChange={(e) => setChequeNo(e.target.value)}
+                    placeholder={
+                      paymentMethod === 'bank'
+                        ? 'Bank slip / transfer ref'
+                        : paymentMethod === 'other' && otherSubMethod === 'card'
+                          ? 'Card approval code'
+                          : 'Reference'
+                    }
+                    value={cardReference}
+                    onChange={(e) => setCardReference(e.target.value)}
                   />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-[#8fa89e] mb-1">
-                    Deposit Bank Account
-                  </label>
-                  <select
-                    className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white focus:outline-none focus:border-[#38d4c5]"
-                    value={bankAccountId}
-                    onChange={(e) => setBankAccountId(e.target.value)}
-                  >
-                    <option value="">Select Deposit Bank Account</option>
-                    {bankAccounts?.map((ba) => (
-                      <option key={ba.id} value={ba.id}>
-                        {ba.bank_name ? `${ba.bank_name} - ` : ''}
-                        {ba.account_number}
-                      </option>
-                    ))}
-                  </select>
                 </div>
               </div>
             )}
@@ -1508,56 +1626,216 @@ export function CustomerReceivablesPage() {
             </div>
 
             {/* Modal Actions */}
-            <div className="flex justify-end gap-3 pt-4 border-t border-[#164e48]">
-              <button
-                type="button"
-                className="px-4 py-2 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-white bg-[#061e1c] border border-[#164e48] transition cursor-pointer"
-                onClick={() => setIsReceiptModalOpen(false)}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="px-5 py-2 rounded-xl text-xs font-bold text-[#021110] bg-gradient-to-r from-[#10b981] to-[#059669] hover:brightness-110 disabled:opacity-40 disabled:cursor-not-allowed shadow-md shadow-[#10b981]/20 flex items-center gap-2 transition cursor-pointer"
-                disabled={receiptMutation.isPending || !selectedCustomerId || receiptAmount <= 0}
-                onClick={() => {
-                  if (paymentMethod === 'bank_transfer' && !bankAccountId) {
-                    showToast('Please select a receiving bank account.', 'error')
-                    return
-                  }
-                  if (paymentMethod === 'cheque' && !chequeNo.trim()) {
-                    showToast('Please enter the cheque number.', 'error')
-                    return
-                  }
-
-                  const allocArray = Object.entries(allocations)
-                    .filter(([, amt]) => amt > 0)
-                    .map(([invId, amt]) => ({ invoice_id: invId, allocated_amount: amt }))
-
-                  receiptMutation.mutate({
-                    receipt: {
-                      branch_id: branchId || (branches?.[0]?.id ?? ''),
-                      customer_id: selectedCustomerId,
-                      payment_method: paymentMethod,
-                      amount: receiptAmount,
-                      bank_account_id: bankAccountId || undefined,
-                      card_reference: cardReference || undefined,
-                      cheque_id: chequeNo || undefined,
-                      notes: receiptNotes || undefined,
-                    },
-                    allocations: allocArray,
-                  })
-                }}
-              >
-                {receiptMutation.isPending ? (
-                  <>
-                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                    Posting Receipt...
-                  </>
-                ) : (
-                  'Confirm & Post Receipt'
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-[#164e48]">
+              <div className="text-[11px]">
+                {paymentMethod === 'cheque' && !isAllChequesValid && (
+                  <span className="text-amber-300">
+                    Enter valid 13-digit cheque no (XXXXXX-XXXX-XXX) &amp; positive cheque amount.
+                  </span>
                 )}
-              </button>
+              </div>
+              <div className="flex items-center gap-3 ml-auto">
+                <button
+                  type="button"
+                  className="px-4 py-2 rounded-xl text-xs font-semibold text-[#8fa89e] hover:text-white bg-[#061e1c] border border-[#164e48] transition cursor-pointer"
+                  onClick={() => setIsReceiptModalOpen(false)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="px-5 py-2 rounded-xl text-xs font-bold text-[#021110] bg-gradient-to-r from-[#10b981] to-[#059669] hover:brightness-110 disabled:opacity-40 disabled:cursor-not-allowed shadow-md shadow-[#10b981]/20 flex items-center gap-2 transition cursor-pointer"
+                  disabled={receiptMutation.isPending || isPostingCheques || !selectedCustomerId}
+                  onClick={async () => {
+                    const targetBranchId = branchId || activeBranchId || (branches?.[0]?.id ?? '')
+
+                    if (paymentMethod === 'cheque') {
+                      const validation = validateChequeLines(chequeLines, usedChequeNumbers)
+                      if (!validation.valid) {
+                        showToast(validation.error || 'Please check cheque details.', 'error')
+                        return
+                      }
+
+                      const manualAlloc = Object.entries(allocations)
+                        .filter(([, amt]) => amt > 0)
+                        .map(([invId, amt]) => ({ invoice_id: invId, remaining: Number(amt) }))
+
+                      const baseAlloc =
+                        manualAlloc.length > 0
+                          ? manualAlloc
+                          : (unpaidInvoices || []).map((inv) => ({
+                              invoice_id: inv.id,
+                              remaining: Number(inv.balance_amount || 0),
+                            }))
+
+                      setIsPostingCheques(true)
+                      try {
+                        let lastReceiptNo = ''
+                        let totalReceived = 0
+
+                        for (const line of chequeLines) {
+                          let chequeRemaining = Math.round(Number(line.amount) * 100) / 100
+                          const chequeAllocs: Array<{ invoice_id: string; allocated_amount: number }> = []
+
+                          for (const slot of baseAlloc) {
+                            if (chequeRemaining <= 0.0001) break
+                            if (slot.remaining <= 0.0001) continue
+                            const part = Math.round(Math.min(chequeRemaining, slot.remaining) * 100) / 100
+                            if (part > 0) {
+                              chequeAllocs.push({ invoice_id: slot.invoice_id, allocated_amount: part })
+                              slot.remaining = Math.round((slot.remaining - part) * 100) / 100
+                              chequeRemaining = Math.round((chequeRemaining - part) * 100) / 100
+                            }
+                          }
+
+                          const createdChq = await createCheque({
+                            branch_id: targetBranchId,
+                            direction: 'inbound',
+                            bank_account_id: bankAccountId || undefined,
+                            cheque_number: line.chequeNumber.trim(),
+                            payee_payor_name: selectedCustomerObj?.customer_name || 'Customer',
+                            bank_name: line.bankName.trim() || undefined,
+                            amount: Number(line.amount),
+                            issue_date: paymentDate,
+                            due_date: line.chequeDate || paymentDate,
+                            notes:
+                              receiptNotes ||
+                              `Customer cheque ${line.chequeNumber.trim()}${line.bankName ? ` (${line.bankName})` : ''}`,
+                          }).catch(() => null)
+
+                          const res = await createAndPostCustomerReceipt(
+                            {
+                              branch_id: targetBranchId,
+                              customer_id: selectedCustomerId,
+                              payment_method: 'cheque',
+                              amount: Number(line.amount),
+                              receipt_date: line.chequeDate || paymentDate,
+                              bank_account_id: bankAccountId || undefined,
+                              cheque_id: createdChq?.id,
+                              skip_cheque_auto_register: true,
+                              card_reference: line.chequeNumber.trim(),
+                              notes:
+                                receiptNotes ||
+                                `Customer Cheque ${line.chequeNumber.trim()}${line.bankName ? ` (${line.bankName})` : ''}`,
+                            },
+                            chequeAllocs
+                          )
+                          lastReceiptNo = res.receipt_number
+                          totalReceived += Number(line.amount)
+                        }
+
+                        queryClient.invalidateQueries({ queryKey: ['customer-receivables'] })
+                        queryClient.invalidateQueries({ queryKey: ['customer-receipts'] })
+                        queryClient.invalidateQueries({ queryKey: ['unpaid-invoices'] })
+                        queryClient.invalidateQueries({ queryKey: ['customer-balances-list'] })
+                        queryClient.invalidateQueries({ queryKey: ['customer-statement-ledger'] })
+                        queryClient.invalidateQueries({ queryKey: ['inbound-cheques-lookup'] })
+                        queryClient.invalidateQueries({ queryKey: ['cheques'] })
+                        queryClient.invalidateQueries({ queryKey: ['dashboard-summary'] })
+                        void logSystemAction({
+                          branchId: targetBranchId,
+                          eventType: 'other',
+                          severity: 'info',
+                          targetTable: 'customer_receipts',
+                          action: 'customer_receipt_posted',
+                          title: `Customer Cheque Receipt ${lastReceiptNo} Posted`,
+                          details: {
+                            receipt_number: lastReceiptNo,
+                            customer_id: selectedCustomerId,
+                            amount: totalReceived,
+                            payment_method: 'cheque',
+                            cheque_numbers: chequeLines.map((c) => c.chequeNumber).filter(Boolean),
+                          },
+                        })
+                        setIsReceiptModalOpen(false)
+                        setSelectedCustomerId('')
+                        setReceiptAmount(0)
+                        setAllocations({})
+                        showToast(
+                          `${chequeLines.length > 1 ? `${chequeLines.length} cheque receipts` : `Payment Receipt #${lastReceiptNo}`} posted and ledger updated!`,
+                          'success'
+                        )
+                      } catch (err) {
+                        showToast(getErrorMessage(err), 'error')
+                      } finally {
+                        setIsPostingCheques(false)
+                      }
+                      return
+                    }
+
+                    if (receiptAmount <= 0) {
+                      showToast('Please enter a valid payment amount greater than 0.', 'error')
+                      return
+                    }
+
+                    if (paymentMethod === 'bank' && !bankAccountId) {
+                      showToast('Please select a receiving bank account.', 'error')
+                      return
+                    }
+
+                    const resolvedMethod: 'cash' | 'bank_transfer' | 'card' =
+                      paymentMethod === 'bank'
+                        ? 'bank_transfer'
+                        : paymentMethod === 'other'
+                          ? otherSubMethod === 'card'
+                            ? 'card'
+                            : 'bank_transfer'
+                          : 'cash'
+                    const otherTag =
+                      paymentMethod === 'other' && otherSubMethod === 'other' ? '[Other] ' : ''
+
+                    const manualArray = Object.entries(allocations)
+                      .filter(([, amt]) => amt > 0)
+                      .map(([invId, amt]) => ({ invoice_id: invId, allocated_amount: amt }))
+
+                    let allocArray = manualArray
+                    if (allocArray.length === 0 && unpaidInvoices && unpaidInvoices.length > 0) {
+                      let rem = receiptAmount
+                      allocArray = []
+                      for (const inv of unpaidInvoices) {
+                        if (rem <= 0) break
+                        const slice = Math.min(rem, Number(inv.balance_amount || 0))
+                        if (slice > 0) {
+                          allocArray.push({ invoice_id: inv.id, allocated_amount: Number(slice.toFixed(2)) })
+                          rem -= slice
+                        }
+                      }
+                    }
+
+                    const resolvedBankForReceipt =
+                      paymentMethod === 'bank'
+                        ? bankAccountId || bankAccounts?.[0]?.id || undefined
+                        : paymentMethod === 'other'
+                          ? bankAccountId || bankAccounts?.[0]?.id || undefined
+                          : undefined
+
+                    receiptMutation.mutate({
+                      receipt: {
+                        branch_id: targetBranchId,
+                        customer_id: selectedCustomerId,
+                        payment_method: resolvedMethod,
+                        amount: receiptAmount,
+                        receipt_date: paymentDate,
+                        bank_account_id: resolvedBankForReceipt,
+                        card_reference: cardReference || undefined,
+                        notes: receiptNotes || (otherTag ? `${otherTag}Customer Receipt` : undefined),
+                      },
+                      allocations: allocArray,
+                    })
+                  }}
+                >
+                  {receiptMutation.isPending || isPostingCheques ? (
+                    <>
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                      Posting Receipt...
+                    </>
+                  ) : paymentMethod === 'cheque' ? (
+                    'Save Cheque Receipt'
+                  ) : (
+                    'Confirm & Post Receipt'
+                  )}
+                </button>
+              </div>
             </div>
           </div>
         </div>

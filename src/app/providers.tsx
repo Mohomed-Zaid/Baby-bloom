@@ -5,6 +5,12 @@ import { useBranchStore } from '../stores/branchStore'
 import { supabase } from '../lib/supabase'
 import { permissions } from '../config/permissions'
 import { MOCK_BRANCHES } from '../services/mockData'
+import {
+  CASHIER_PERMISSION_KEYS,
+  getEffectivePermissionsForUser,
+  isAdminEmail as checkAdminEmail,
+  isCashierEmail as checkCashierEmail,
+} from '../services/adminService'
 import type { AuthUser } from '../types/auth'
 
 interface AppProvidersProps {
@@ -51,14 +57,18 @@ function AuthBootstrap() {
     }
 
     const hydrate = async (userId: string, email: string) => {
-      try {
-        const normalizedEmail = email.toLowerCase().trim()
-        const isBabyBloom = normalizedEmail === 'babybloom@gmail.com'
-        const isAdminEmail =
-          normalizedEmail === 'zaidn2848@gmail.com' ||
-          isBabyBloom ||
-          normalizedEmail.startsWith('admin@')
+      const normalizedEmail = email.toLowerCase().trim()
+      const isBabyBloom = normalizedEmail === 'babybloom@gmail.com'
+      const isAdminEmail = checkAdminEmail(normalizedEmail)
+      const isCashierEmail = !isAdminEmail && checkCashierEmail(normalizedEmail)
+      const fallbackPerms = isCashierEmail
+        ? [...CASHIER_PERMISSION_KEYS]
+        : isAdminEmail
+        ? Object.values(permissions)
+        : []
+      const resolvedRole = isAdminEmail ? 'admin' : isCashierEmail ? 'cashier' : 'staff'
 
+      try {
         const { data: rawProfile } = await client
           .from('profiles')
           .select('id, full_name, email, default_branch_id, status')
@@ -76,7 +86,9 @@ function AuthBootstrap() {
           : (profile?.full_name ||
              (isAdminEmail
                ? 'Zaid (System Administrator)'
-               : normalizedEmail.split('@')[0] ?? normalizedEmail))
+               : isCashierEmail
+               ? 'Cashier'
+               : (normalizedEmail.split('@')[0] ?? normalizedEmail)))
 
         // If babybloom@gmail.com, ensure profile in database is also 'babybloom'
         if (isBabyBloom && profile && profile.full_name !== 'babybloom') {
@@ -86,15 +98,16 @@ function AuthBootstrap() {
             .eq('id', userId)
         }
 
-        const { getEffectivePermissionsForUser } = await import('../services/adminService')
-        const effectivePermissions = await getEffectivePermissionsForUser(userId).catch(() => Object.values(permissions))
+        const effectivePermissions = await getEffectivePermissionsForUser(userId, normalizedEmail).catch(
+          () => fallbackPerms
+        )
 
         const authUser: AuthUser = {
           id: userId,
           email,
           displayName,
           permissions: effectivePermissions,
-          role: isAdminEmail ? 'admin' : 'staff',
+          role: resolvedRole,
         }
 
         setUser(authUser)
@@ -128,8 +141,13 @@ function AuthBootstrap() {
         setUser({
           id: userId,
           email,
-          displayName: email.split('@')[0] || 'Authenticated User',
-          permissions: Object.values(permissions),
+          displayName: isBabyBloom
+            ? 'babybloom'
+            : isCashierEmail
+            ? 'Cashier'
+            : normalizedEmail.split('@')[0] || 'Authenticated User',
+          permissions: fallbackPerms,
+          role: resolvedRole,
         })
         setBranch(defaultBranch.id, defaultBranch.name)
       } finally {

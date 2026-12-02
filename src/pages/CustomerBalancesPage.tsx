@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useMemo, useCallback } from 'react'
-import { useLocation, Link } from 'react-router-dom'
+import { useLocation, Link, useParams, useNavigate } from 'react-router-dom'
 import {
   Users,
   FileSpreadsheet,
@@ -52,7 +52,17 @@ import {
   createAndPostCustomerReceipt,
   fetchBankAccountsLookup,
   fetchCustomerReceipts,
+  fetchCustomerAccountDetail,
+  type CustomerAccountDetailDataset,
 } from '../services/financeService'
+import { CustomerDetailView } from '../components/finance/CustomerDetailView'
+import { createCheque, fetchCheques } from '../services/bankingService'
+import { ChequeLinesSection, type ChequeLineItem } from '../components/finance/ChequeLinesSection'
+import {
+  findDuplicateChequeNumbers,
+  isChequeLineValid,
+  validateChequeLines,
+} from '../lib/sriLankaBanks'
 import { useBranchStore } from '../stores/branchStore'
 import type { CustomerBalance, CustomerStatement } from '../types/sales'
 import type { CustomerReceipt } from '../types/finance'
@@ -89,7 +99,14 @@ const fmtLkr = (n: number | null | undefined) =>
 
 export function CustomerBalancesPage({ mode = 'balances' }: CustomerBalancesPageProps) {
   const location = useLocation()
+  const navigate = useNavigate()
+  const { customerId: routeCustomerId } = useParams<{ customerId?: string }>()
   const selectedBranchId = useBranchStore((s) => s.branchId) || 'branch-colombo'
+
+  // Detailed Single-Customer View State
+  const [viewingCustomerId, setViewingCustomerId] = useState<string>(() => routeCustomerId || '')
+  const [customerDetailData, setCustomerDetailData] = useState<CustomerAccountDetailDataset | null>(null)
+  const [loadingDetail, setLoadingDetail] = useState(false)
 
   // Determine initial tab from route or mode prop
   const resolveTabFromRoute = useCallback((): ActiveTabType => {
@@ -145,12 +162,16 @@ export function CustomerBalancesPage({ mode = 'balances' }: CustomerBalancesPage
   const [receiptCustomerId, setReceiptCustomerId] = useState<string>('')
   const [unpaidInvoices, setUnpaidInvoices] = useState<UnpaidInvoiceRow[]>([])
   const [loadingInvoices, setLoadingInvoices] = useState(false)
-  const [paymentMethod, setPaymentMethod] = useState<'cash' | 'bank_transfer' | 'card' | 'cheque'>('cash')
+  const [paymentDate, setPaymentDate] = useState<string>(() => new Date().toISOString().split('T')[0] ?? '')
+  const [paymentMethod, setPaymentMethod] = useState<'cash' | 'cheque' | 'bank' | 'other'>('cash')
+  const [otherSubMethod, setOtherSubMethod] = useState<'other' | 'card'>('other')
   const [paymentAmount, setPaymentAmount] = useState<string>('')
   const [selectedBankId, setSelectedBankId] = useState<string>('')
   const [paymentReference, setPaymentReference] = useState<string>('')
   const [paymentNotes, setPaymentNotes] = useState<string>('')
   const [allocations, setAllocations] = useState<Record<string, number>>({})
+  const [chequeLines, setChequeLines] = useState<ChequeLineItem[]>([])
+  const [usedChequeNumbers, setUsedChequeNumbers] = useState<Set<string>>(() => new Set())
   const [submittingPayment, setSubmittingPayment] = useState(false)
 
   // Post Debit / Credit Adjustment Modal State
@@ -186,12 +207,26 @@ export function CustomerBalancesPage({ mode = 'balances' }: CustomerBalancesPage
   const loadBalancesData = useCallback(async () => {
     setLoading(true)
     try {
-      const [balData, agingData, recData, banksData] = await Promise.all([
+      const [balData, agingData, recData, banksData, inboundChequesData] = await Promise.all([
         listCustomerBalances(searchQuery),
         getCustomerAgingBreakdown(searchQuery),
         fetchCustomerReceipts(100),
         fetchBankAccountsLookup(),
+        fetchCheques({ direction: 'inbound' }).catch(() => []),
       ])
+
+      const used = new Set<string>()
+      for (const chq of inboundChequesData || []) {
+        if (chq.cheque_number && chq.status !== 'cancelled') {
+          used.add(String(chq.cheque_number).trim())
+        }
+      }
+      for (const rec of recData || []) {
+        if (rec.payment_method === 'cheque' && rec.status !== 'reversed' && rec.card_reference) {
+          used.add(String(rec.card_reference).trim())
+        }
+      }
+      setUsedChequeNumbers(used)
 
       const profiles = getCustomerCreditProfiles()
       setCreditProfiles(profiles)
@@ -223,6 +258,52 @@ export function CustomerBalancesPage({ mode = 'balances' }: CustomerBalancesPage
   useEffect(() => {
     void loadBalancesData()
   }, [loadBalancesData])
+
+  // Sync URL :customerId parameter & fetch Customer Detail View data
+  useEffect(() => {
+    setViewingCustomerId(routeCustomerId || '')
+  }, [routeCustomerId])
+
+  const loadCustomerDetailData = useCallback(
+    async (custId: string) => {
+      if (!custId) {
+        setCustomerDetailData(null)
+        return
+      }
+      setLoadingDetail(true)
+      try {
+        const detail = await fetchCustomerAccountDetail(custId)
+        setCustomerDetailData(detail)
+      } catch (err: any) {
+        triggerToast('error', err?.message || 'Failed to load customer detail view')
+      } finally {
+        setLoadingDetail(false)
+      }
+    },
+    [triggerToast]
+  )
+
+  useEffect(() => {
+    if (viewingCustomerId) {
+      void loadCustomerDetailData(viewingCustomerId)
+    } else {
+      setCustomerDetailData(null)
+    }
+  }, [viewingCustomerId, loadCustomerDetailData])
+
+  const balancesBasePath = location.pathname.includes('/finance/customer-balances')
+    ? '/finance/customer-balances'
+    : '/customers/balances'
+
+  const openCustomerDetailView = (custId: string) => {
+    setViewingCustomerId(custId)
+    navigate(`${balancesBasePath}/${custId}`)
+  }
+
+  const closeCustomerDetailView = () => {
+    setViewingCustomerId('')
+    navigate(balancesBasePath)
+  }
 
   // Load Customer Statement when selectedCustomerId or statement filters change
   const loadStatementData = useCallback(
@@ -373,22 +454,58 @@ export function CustomerBalancesPage({ mode = 'balances' }: CustomerBalancesPage
     return { totalDebit, totalCredit, closingBalance }
   }, [statementEntries, selectedCustomer])
 
+  const isAllChequesValid = useMemo(() => {
+    if (chequeLines.length === 0) return false
+    const dupes = findDuplicateChequeNumbers(chequeLines.map((c) => c.chequeNumber))
+    if (dupes.size > 0) return false
+    return chequeLines.every((c) => isChequeLineValid(c, usedChequeNumbers))
+  }, [chequeLines, usedChequeNumbers])
+
   // Open Receive Payment Modal for a Customer
   const openReceivePaymentModal = async (customerId: string) => {
+    const today = new Date().toISOString().split('T')[0] ?? ''
     setReceiptCustomerId(customerId)
     setShowReceiptModal(true)
     setLoadingInvoices(true)
     setAllocations({})
+    setPaymentDate(today)
+    setPaymentMethod('cash')
+    setOtherSubMethod('other')
     setPaymentReference('')
     setPaymentNotes('')
 
     const cust = balances.find((b) => b.customer_id === customerId)
     const defaultAmt = cust && Number(cust.total_outstanding) > 0 ? Number(cust.total_outstanding) : 0
     setPaymentAmount(defaultAmt > 0 ? String(defaultAmt) : '')
+    setChequeLines([
+      {
+        id: `chq-ar-${Date.now()}`,
+        chequeDate: today,
+        chequeNumber: '',
+        amount: defaultAmt,
+        bankCode: '',
+        bankName: '',
+      },
+    ])
 
     try {
-      const invs = await fetchUnpaidCustomerInvoices(customerId)
+      const [invs, inboundCheques] = await Promise.all([
+        fetchUnpaidCustomerInvoices(customerId),
+        fetchCheques({ direction: 'inbound' }).catch(() => []),
+      ])
       setUnpaidInvoices(invs)
+
+      if (inboundCheques && inboundCheques.length > 0) {
+        setUsedChequeNumbers((prev) => {
+          const next = new Set(prev)
+          for (const c of inboundCheques) {
+            if (c.cheque_number && c.status !== 'cancelled') {
+              next.add(String(c.cheque_number).trim())
+            }
+          }
+          return next
+        })
+      }
 
       let rem = defaultAmt
       const nextAlloc: Record<string, number> = {}
@@ -424,6 +541,12 @@ export function CustomerBalancesPage({ mode = 'balances' }: CustomerBalancesPage
     setAllocations(nextAlloc)
   }
 
+  const handleChequeLinesChange = (nextLines: ChequeLineItem[]) => {
+    setChequeLines(nextLines)
+    const chequeTotal = nextLines.reduce((sum, l) => sum + Number(l.amount || 0), 0)
+    handleAutoAllocateFifo(chequeTotal > 0 ? String(Number(chequeTotal.toFixed(2))) : '')
+  }
+
   const totalAllocatedAmount = useMemo(
     () => Object.values(allocations).reduce((s, v) => s + Number(v || 0), 0),
     [allocations]
@@ -431,34 +554,171 @@ export function CustomerBalancesPage({ mode = 'balances' }: CustomerBalancesPage
 
   const handlePostCustomerReceipt = async (e: React.FormEvent) => {
     e.preventDefault()
-    const amt = Number(paymentAmount)
     if (!receiptCustomerId) {
       triggerToast('error', 'Please select a customer account')
       return
     }
+
+    const cust = balances.find((b) => b.customer_id === receiptCustomerId)
+    const customerName = cust?.customer_name || 'Customer'
+
+    if (paymentMethod === 'cheque') {
+      const validation = validateChequeLines(chequeLines, usedChequeNumbers)
+      if (!validation.valid) {
+        triggerToast('error', validation.error || 'Please check cheque details.')
+        return
+      }
+
+      setSubmittingPayment(true)
+      try {
+        // Prepare remaining invoice allocation queue (honoring manual allocation edits or FIFO)
+        const manualAlloc = Object.entries(allocations)
+          .filter(([, val]) => Number(val) > 0)
+          .map(([invoice_id, allocated_amount]) => ({
+            invoice_id,
+            remaining: Number(allocated_amount),
+          }))
+
+        const baseAlloc =
+          manualAlloc.length > 0
+            ? manualAlloc
+            : unpaidInvoices.map((inv) => ({
+                invoice_id: inv.id,
+                remaining: Number(inv.balance_amount || 0),
+              }))
+
+        let lastReceiptNo = ''
+        let totalReceived = 0
+
+        for (const line of chequeLines) {
+          let chequeRemaining = Math.round(Number(line.amount) * 100) / 100
+          const chequeAllocs: Array<{ invoice_id: string; allocated_amount: number }> = []
+
+          for (const slot of baseAlloc) {
+            if (chequeRemaining <= 0.0001) break
+            if (slot.remaining <= 0.0001) continue
+            const part = Math.round(Math.min(chequeRemaining, slot.remaining) * 100) / 100
+            if (part > 0) {
+              chequeAllocs.push({ invoice_id: slot.invoice_id, allocated_amount: part })
+              slot.remaining = Math.round((slot.remaining - part) * 100) / 100
+              chequeRemaining = Math.round((chequeRemaining - part) * 100) / 100
+            }
+          }
+
+          const createdChq = await createCheque({
+            branch_id: selectedBranchId,
+            direction: 'inbound',
+            bank_account_id: selectedBankId || undefined,
+            cheque_number: line.chequeNumber.trim(),
+            payee_payor_name: customerName,
+            bank_name: line.bankName.trim() || undefined,
+            amount: Number(line.amount),
+            issue_date: paymentDate,
+            due_date: line.chequeDate || paymentDate,
+            notes:
+              paymentNotes ||
+              `Customer cheque ${line.chequeNumber.trim()}${line.bankName ? ` (${line.bankName})` : ''}`,
+          }).catch(() => null)
+
+          const res = await createAndPostCustomerReceipt(
+            {
+              branch_id: selectedBranchId,
+              customer_id: receiptCustomerId,
+              payment_method: 'cheque',
+              amount: Number(line.amount),
+              receipt_date: line.chequeDate || paymentDate,
+              bank_account_id: selectedBankId || undefined,
+              cheque_id: createdChq?.id,
+              skip_cheque_auto_register: true,
+              card_reference: line.chequeNumber.trim(),
+              notes:
+                paymentNotes ||
+                `Customer Cheque ${line.chequeNumber.trim()}${line.bankName ? ` (${line.bankName})` : ''}`,
+            },
+            chequeAllocs
+          )
+          lastReceiptNo = res.receipt_number
+          totalReceived += Number(line.amount)
+        }
+
+        triggerToast(
+          'success',
+          `${chequeLines.length > 1 ? `${chequeLines.length} cheque receipts` : `Official Receipt ${lastReceiptNo}`} posted (${fmtLkr(totalReceived)})`
+        )
+        setShowReceiptModal(false)
+        await loadBalancesData()
+        if (selectedCustomerId === receiptCustomerId) {
+          await loadStatementData(receiptCustomerId)
+        }
+        if (viewingCustomerId === receiptCustomerId) {
+          await loadCustomerDetailData(receiptCustomerId)
+        }
+      } catch (err: any) {
+        triggerToast('error', err?.message || 'Failed to post cheque receipt')
+      } finally {
+        setSubmittingPayment(false)
+      }
+      return
+    }
+
+    const amt = Number(paymentAmount)
     if (!amt || amt <= 0) {
       triggerToast('error', 'Enter a valid payment receipt amount greater than 0')
       return
     }
 
+    const resolvedMethod: 'cash' | 'bank_transfer' | 'card' =
+      paymentMethod === 'bank'
+        ? 'bank_transfer'
+        : paymentMethod === 'other'
+          ? otherSubMethod === 'card'
+            ? 'card'
+            : 'bank_transfer'
+          : 'cash'
+    const otherTag = paymentMethod === 'other' && otherSubMethod === 'other' ? '[Other] ' : ''
+
     setSubmittingPayment(true)
     try {
-      const allocPayload = Object.entries(allocations)
+      const manualAlloc = Object.entries(allocations)
         .filter(([, val]) => Number(val) > 0)
         .map(([invoice_id, allocated_amount]) => ({
           invoice_id,
           allocated_amount: Number(allocated_amount),
         }))
 
+      let allocPayload = manualAlloc
+      if (allocPayload.length === 0 && unpaidInvoices.length > 0) {
+        let rem = amt
+        allocPayload = []
+        for (const inv of unpaidInvoices) {
+          if (rem <= 0) break
+          const slice = Math.min(rem, Number(inv.balance_amount || 0))
+          if (slice > 0) {
+            allocPayload.push({ invoice_id: inv.id, allocated_amount: Number(slice.toFixed(2)) })
+            rem -= slice
+          }
+        }
+      }
+
+      const resolvedBankForReceipt =
+        paymentMethod === 'bank'
+          ? selectedBankId || bankAccounts[0]?.id || undefined
+          : paymentMethod === 'other'
+            ? selectedBankId || bankAccounts[0]?.id || undefined
+            : undefined
+
       const res = await createAndPostCustomerReceipt(
         {
           branch_id: selectedBranchId,
           customer_id: receiptCustomerId,
-          payment_method: paymentMethod,
+          payment_method: resolvedMethod,
           amount: amt,
-          bank_account_id: paymentMethod === 'bank_transfer' || paymentMethod === 'cheque' ? selectedBankId : undefined,
+          receipt_date: paymentDate,
+          bank_account_id: resolvedBankForReceipt,
           card_reference: paymentReference || undefined,
-          notes: paymentNotes || `Customer Receipt Allocation (${paymentMethod.toUpperCase()})`,
+          notes:
+            paymentNotes ||
+            `${otherTag}Customer Receipt Allocation (${paymentMethod.toUpperCase()})`,
         },
         allocPayload
       )
@@ -468,6 +728,9 @@ export function CustomerBalancesPage({ mode = 'balances' }: CustomerBalancesPage
       await loadBalancesData()
       if (selectedCustomerId === receiptCustomerId) {
         await loadStatementData(receiptCustomerId)
+      }
+      if (viewingCustomerId === receiptCustomerId) {
+        await loadCustomerDetailData(receiptCustomerId)
       }
     } catch (err: any) {
       triggerToast('error', err?.message || 'Failed to post customer receipt')
@@ -815,8 +1078,24 @@ export function CustomerBalancesPage({ mode = 'balances' }: CustomerBalancesPage
         </div>
       </div>
 
-      {/* ── PAGE HEADER ────────────────────────────────────────────────────── */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-[#164e48] pb-6 no-print">
+      {viewingCustomerId ? (
+        <CustomerDetailView
+          detail={customerDetailData}
+          loading={loadingDetail}
+          onBack={closeCustomerDetailView}
+          onAddPayment={(cid) => void openReceivePaymentModal(cid)}
+          onOpenStatement={(cid) => {
+            setViewingCustomerId('')
+            setSelectedCustomerId(cid)
+            setActiveTab('statement')
+            navigate('/customers/balances')
+          }}
+          onInspectReceipt={(rec) => setInspectingReceipt(rec)}
+        />
+      ) : (
+        <>
+          {/* ── PAGE HEADER ────────────────────────────────────────────────────── */}
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-[#164e48] pb-6 no-print">
         <div className="flex items-center gap-3">
           <div className="p-3 bg-[#0a2f2b] border border-[#164e48] rounded-xl text-[#38d4c5] shadow-inner">
             {activeTab === 'statement' ? <FileSpreadsheet className="w-8 h-8" /> : <Users className="w-8 h-8" />}
@@ -1116,7 +1395,14 @@ export function CustomerBalancesPage({ mode = 'balances' }: CustomerBalancesPage
                               </div>
                               <div>
                                 <div className="font-bold text-white flex items-center gap-2">
-                                  {c.customer_name}
+                                  <button
+                                    type="button"
+                                    onClick={() => openCustomerDetailView(c.customer_id)}
+                                    className="hover:text-[#38d4c5] transition text-left cursor-pointer"
+                                    title="Open detailed customer invoices & payment activity"
+                                  >
+                                    {c.customer_name}
+                                  </button>
                                   <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-[#041917] text-[#38d4c5] border border-[#164e48]">
                                     {c.customer_code}
                                   </span>
@@ -1242,18 +1528,25 @@ export function CustomerBalancesPage({ mode = 'balances' }: CustomerBalancesPage
                                 <button
                                   onClick={() => void openReceivePaymentModal(c.customer_id)}
                                   title="Receive & Allocate Customer Payment"
-                                  className="px-2.5 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/30 text-xs font-bold flex items-center gap-1 transition"
+                                  className="px-2.5 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/30 text-xs font-bold flex items-center gap-1 transition cursor-pointer"
                                 >
                                   <DollarSign size={13} /> Collect
                                 </button>
                               )}
+                              <button
+                                onClick={() => openCustomerDetailView(c.customer_id)}
+                                title="View Customer Invoices, Payments & Activity"
+                                className="px-2.5 py-1.5 rounded-lg bg-[#0b3530] hover:bg-[#124d45] text-white border border-[#38d4c5]/40 text-xs font-bold flex items-center gap-1 transition cursor-pointer"
+                              >
+                                <Eye size={13} /> View
+                              </button>
                               <button
                                 onClick={() => {
                                   setSelectedCustomerId(c.customer_id)
                                   setActiveTab('statement')
                                 }}
                                 title="Open Chronological Statement of Account"
-                                className="px-2.5 py-1.5 rounded-lg bg-[#041917] hover:bg-[#0c3830] text-[#38d4c5] border border-[#164e48] text-xs font-semibold flex items-center gap-1 transition"
+                                className="px-2.5 py-1.5 rounded-lg bg-[#041917] hover:bg-[#0c3830] text-[#38d4c5] border border-[#164e48] text-xs font-semibold flex items-center gap-1 transition cursor-pointer"
                               >
                                 <FileText size={13} /> Statement
                               </button>
@@ -1889,6 +2182,8 @@ export function CustomerBalancesPage({ mode = 'balances' }: CustomerBalancesPage
           </div>
         </div>
       )}
+        </>
+      )}
 
       {/* ═══════════════════════════════════════════════════════════════════════
           MODAL 1: RECEIVE CUSTOMER PAYMENT & FIFO INVOICE ALLOCATION
@@ -1914,7 +2209,7 @@ export function CustomerBalancesPage({ mode = 'balances' }: CustomerBalancesPage
               </button>
             </div>
 
-            <form onSubmit={handlePostCustomerReceipt} className="p-5 space-y-5">
+            <form noValidate onSubmit={handlePostCustomerReceipt} className="p-5 space-y-5">
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-bold uppercase text-[#a0c4c0] mb-1.5">
@@ -1938,89 +2233,201 @@ export function CustomerBalancesPage({ mode = 'balances' }: CustomerBalancesPage
 
                 <div>
                   <label className="block text-xs font-bold uppercase text-[#a0c4c0] mb-1.5">
-                    Receipt Amount (LKR) *
+                    Payment Date *
                   </label>
-                  <div className="flex gap-2">
-                    <input
-                      type="number"
-                      step="0.01"
-                      min="1"
-                      value={paymentAmount}
-                      onChange={(e) => handleAutoAllocateFifo(e.target.value)}
-                      placeholder="0.00"
-                      className="w-full px-3.5 py-2.5 rounded-lg bg-[#0c2e2a] border border-[#164e48] text-sm font-bold text-white"
-                      required
-                    />
-                    <button
-                      type="button"
-                      onClick={() => handleAutoAllocateFifo(paymentAmount)}
-                      className="px-3 py-2 rounded-xl bg-[#0b3530] border border-[#38d4c5]/40 text-xs font-bold text-[#38d4c5] whitespace-nowrap"
-                    >
-                      Auto-FIFO
-                    </button>
-                  </div>
+                  <input
+                    type="date"
+                    value={paymentDate}
+                    onChange={(e) => setPaymentDate(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-lg bg-[#0c2e2a] border border-[#164e48] text-sm text-white"
+                    required
+                  />
                 </div>
+              </div>
 
+              {/* Method Segmented Buttons (Matching Shayan Kids Care Receivables) */}
+              <div>
+                <label className="block text-xs font-bold uppercase text-[#a0c4c0] mb-1.5">
+                  Method *
+                </label>
+                <div className="grid grid-cols-4 gap-2">
+                  {(
+                    [
+                      ['cash', 'CASH'],
+                      ['cheque', 'CHEQUE'],
+                      ['bank', 'BANK'],
+                      ['other', 'OTHER'],
+                    ] as const
+                  ).map(([mKey, label]) => {
+                    const isActive = paymentMethod === mKey
+                    return (
+                      <button
+                        key={mKey}
+                        type="button"
+                        onClick={() => {
+                          setPaymentMethod(mKey)
+                          if (mKey === 'cheque') {
+                            const custAmt =
+                              Number(paymentAmount) ||
+                              Math.max(
+                                0,
+                                Number(
+                                  balances.find((b) => b.customer_id === receiptCustomerId)
+                                    ?.total_outstanding || 0
+                                )
+                              )
+                            if (chequeLines.length === 0) {
+                              setChequeLines([
+                                {
+                                  id: `chq-ar-${Date.now()}`,
+                                  chequeDate: paymentDate,
+                                  chequeNumber: '',
+                                  amount: custAmt,
+                                  bankCode: '',
+                                  bankName: '',
+                                },
+                              ])
+                            } else if (
+                              chequeLines.length === 1 &&
+                              chequeLines[0] &&
+                              !chequeLines[0].chequeNumber &&
+                              Number(chequeLines[0].amount || 0) <= 0 &&
+                              custAmt > 0
+                            ) {
+                              setChequeLines([{ ...chequeLines[0], amount: custAmt }])
+                            }
+                          }
+                        }}
+                        className={`py-2 rounded-lg text-xs font-bold border transition cursor-pointer ${
+                          isActive
+                            ? 'bg-emerald-950/90 border-emerald-400 text-emerald-300 shadow-inner'
+                            : 'bg-[#041917] border-[#164e48] text-[#a0c4c0] hover:text-white hover:bg-[#0c2e2a]'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+
+              {/* OTHER Type Sub-Method Selector (Matching Shayan Kids Care) */}
+              {paymentMethod === 'other' && (
                 <div>
                   <label className="block text-xs font-bold uppercase text-[#a0c4c0] mb-1.5">
-                    Payment Method *
+                    Type
                   </label>
                   <select
-                    value={paymentMethod}
-                    onChange={(e) => setPaymentMethod(e.target.value as any)}
+                    value={otherSubMethod}
+                    onChange={(e) => setOtherSubMethod(e.target.value as 'other' | 'card')}
                     className="w-full px-3.5 py-2.5 rounded-lg bg-[#0c2e2a] border border-[#164e48] text-sm text-white"
                   >
-                    <option value="cash">Cash (Records into Active POS Shift)</option>
-                    <option value="bank_transfer">Bank Transfer / CEFT / SLIPS</option>
-                    <option value="card">Card Terminal (Visa / Master)</option>
-                    <option value="cheque">Customer Cheque</option>
+                    <option value="other">Other</option>
+                    <option value="card">Card</option>
                   </select>
                 </div>
+              )}
 
-                {(paymentMethod === 'bank_transfer' || paymentMethod === 'cheque') && (
+              {/* BANK Account Selector */}
+              {paymentMethod === 'bank' && (
+                <div>
+                  <label className="block text-xs font-bold uppercase text-[#a0c4c0] mb-1.5">
+                    Bank Account *
+                  </label>
+                  <select
+                    value={selectedBankId}
+                    onChange={(e) => setSelectedBankId(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-lg bg-[#0c2e2a] border border-[#164e48] text-sm text-white"
+                  >
+                    <option value="">Select bank</option>
+                    {bankAccounts.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.bank_name} — {b.account_number}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {/* Multi-Cheque Input Block OR Standard Amount + Reference */}
+              {paymentMethod === 'cheque' ? (
+                <ChequeLinesSection
+                  cheques={chequeLines}
+                  onChange={handleChequeLinesChange}
+                  defaultDate={paymentDate}
+                  totalOutstandingTarget={Math.max(
+                    0,
+                    Number(
+                      balances.find((b) => b.customer_id === receiptCustomerId)
+                        ?.total_outstanding || 0
+                    )
+                  )}
+                  bankAccounts={bankAccounts}
+                  selectedBankAccountId={selectedBankId}
+                  onSelectBankAccountId={setSelectedBankId}
+                  usedChequeNumbers={usedChequeNumbers}
+                  duplicateUsedLabel="Cheque number already recorded in customer payments"
+                  bankSelectLabel="Deposit Bank Account (Optional)"
+                  bankSelectPlaceholder="-- Select deposit bank account --"
+                />
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   <div>
                     <label className="block text-xs font-bold uppercase text-[#a0c4c0] mb-1.5">
-                      Deposit Bank Account
+                      Amount (LKR) *
                     </label>
-                    <select
-                      value={selectedBankId}
-                      onChange={(e) => setSelectedBankId(e.target.value)}
-                      className="w-full px-3.5 py-2.5 rounded-lg bg-[#0c2e2a] border border-[#164e48] text-sm text-white"
-                    >
-                      {bankAccounts.map((b) => (
-                        <option key={b.id} value={b.id}>
-                          {b.bank_name} — {b.account_number}
-                        </option>
-                      ))}
-                    </select>
+                    <div className="flex gap-2">
+                      <input
+                        type="number"
+                        step="any"
+                        min="0.01"
+                        value={paymentAmount}
+                        onChange={(e) => handleAutoAllocateFifo(e.target.value)}
+                        placeholder="0.00"
+                        className="w-full px-3.5 py-2.5 rounded-lg bg-[#0c2e2a] border border-[#164e48] text-sm font-bold text-white"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleAutoAllocateFifo(paymentAmount)}
+                        className="px-3 py-2 rounded-xl bg-[#0b3530] border border-[#38d4c5]/40 text-xs font-bold text-[#38d4c5] whitespace-nowrap"
+                      >
+                        Auto-FIFO
+                      </button>
+                    </div>
                   </div>
-                )}
 
-                <div>
-                  <label className="block text-xs font-bold uppercase text-[#a0c4c0] mb-1.5">
-                    Reference / Cheque / Auth Code
-                  </label>
-                  <input
-                    type="text"
-                    value={paymentReference}
-                    onChange={(e) => setPaymentReference(e.target.value)}
-                    placeholder="e.g., CEFT-99201 or CHQ-441029"
-                    className="w-full px-3.5 py-2.5 rounded-lg bg-[#0c2e2a] border border-[#164e48] text-sm text-white"
-                  />
+                  <div>
+                    <label className="block text-xs font-bold uppercase text-[#a0c4c0] mb-1.5">
+                      Reference
+                    </label>
+                    <input
+                      type="text"
+                      value={paymentReference}
+                      onChange={(e) => setPaymentReference(e.target.value)}
+                      placeholder={
+                        paymentMethod === 'bank'
+                          ? 'Bank reference / transfer ID'
+                          : paymentMethod === 'other' && otherSubMethod === 'card'
+                            ? 'Card approval code'
+                            : 'Reference'
+                      }
+                      className="w-full px-3.5 py-2.5 rounded-lg bg-[#0c2e2a] border border-[#164e48] text-sm text-white"
+                    />
+                  </div>
                 </div>
+              )}
 
-                <div>
-                  <label className="block text-xs font-bold uppercase text-[#a0c4c0] mb-1.5">
-                    Receipt Narration / Notes
-                  </label>
-                  <input
-                    type="text"
-                    value={paymentNotes}
-                    onChange={(e) => setPaymentNotes(e.target.value)}
-                    placeholder="Optional settlement notes..."
-                    className="w-full px-3.5 py-2.5 rounded-lg bg-[#0c2e2a] border border-[#164e48] text-sm text-white"
-                  />
-                </div>
+              <div>
+                <label className="block text-xs font-bold uppercase text-[#a0c4c0] mb-1.5">
+                  Note
+                </label>
+                <input
+                  type="text"
+                  value={paymentNotes}
+                  onChange={(e) => setPaymentNotes(e.target.value)}
+                  placeholder="Optional settlement notes..."
+                  className="w-full px-3.5 py-2.5 rounded-lg bg-[#0c2e2a] border border-[#164e48] text-sm text-white"
+                />
               </div>
 
               {/* Open Invoices Allocation Table */}
@@ -2098,21 +2505,34 @@ export function CustomerBalancesPage({ mode = 'balances' }: CustomerBalancesPage
                 )}
               </div>
 
-              <div className="flex items-center justify-end gap-3 pt-2 border-t border-[#164e48]">
-                <button
-                  type="button"
-                  onClick={() => setShowReceiptModal(false)}
-                  className="px-4 py-2 rounded-lg bg-[#0c2e2a] border border-[#164e48] text-xs font-semibold text-[#a0c4c0]"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={submittingPayment}
-                  className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-[#10b981] to-[#0d9488] text-white text-xs font-bold shadow-lg"
-                >
-                  {submittingPayment ? 'Posting Receipt...' : 'Post Official Receipt & Allocate'}
-                </button>
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#164e48]">
+                <div className="text-[11px]">
+                  {paymentMethod === 'cheque' && !isAllChequesValid && (
+                    <span className="text-amber-300">
+                      Enter valid 13-digit cheque no (XXXXXX-XXXX-XXX) &amp; positive cheque amount.
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-3 ml-auto">
+                  <button
+                    type="button"
+                    onClick={() => setShowReceiptModal(false)}
+                    className="px-4 py-2 rounded-lg bg-[#0c2e2a] border border-[#164e48] text-xs font-semibold text-[#a0c4c0] cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={submittingPayment || !receiptCustomerId}
+                    className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-[#10b981] to-[#0d9488] text-white text-xs font-bold shadow-lg disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    {submittingPayment
+                      ? 'Posting Receipt...'
+                      : paymentMethod === 'cheque'
+                        ? 'Save Cheque Receipt'
+                        : 'Post Official Receipt & Allocate'}
+                  </button>
+                </div>
               </div>
             </form>
           </div>
