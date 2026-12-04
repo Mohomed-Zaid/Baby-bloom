@@ -2,6 +2,7 @@ import { ChevronDown, ChevronLeft, ChevronRight, PanelLeftClose, PanelLeftOpen }
 import { useMemo, useState, useEffect, useRef } from 'react'
 import { NavLink, useLocation } from 'react-router-dom'
 import { branding } from '../../config/branding'
+import { isNavigationItemAllowedForCashier } from '../../config/cashierAccess'
 import { navigation, type NavigationItem } from '../../config/navigation'
 import { useUiStore } from '../../stores/uiStore'
 import { useAuthStore } from '../../stores/authStore'
@@ -54,6 +55,11 @@ export function Sidebar({ mobile = false, onNavigate }: SidebarProps) {
     return user.permissions.includes(perm)
   }
 
+  const isCashier = user?.role === 'cashier'
+  const isChildVisible = (sectionTitle: string, child: NavigationItem) =>
+    hasPermission(child.permission) &&
+    (!isCashier || isNavigationItemAllowedForCashier(sectionTitle, child.title, child.path))
+
   return (
     <aside className={`sidebar ${collapsed ? 'sidebar-collapsed' : ''}`} aria-label="Primary navigation">
       <div className="brand-block">
@@ -89,14 +95,16 @@ export function Sidebar({ mobile = false, onNavigate }: SidebarProps) {
         {navigation
           .filter((item) =>
             item.children && item.children.length > 0
-              ? item.children.some((child) => hasPermission(child.permission))
-              : hasPermission(item.permission)
+              ? item.children.some((child) => isChildVisible(item.title, child))
+              : hasPermission(item.permission) &&
+                (!isCashier || isNavigationItemAllowedForCashier(item.title, item.title, item.path))
           )
           .map((item) => {
           const Icon = item.icon
           if (item.children) {
             const isOpen = expanded.includes(item.title)
-            const isActive = item.children.some((child) => location.pathname === child.path)
+            const visibleChildren = item.children.filter((child) => isChildVisible(item.title, child))
+            const isActive = visibleChildren.some((child) => location.pathname === child.path)
             return (
               <div className="nav-section" key={item.title}>
                 <button type="button" className={`nav-main ${isActive ? 'active' : ''}`} onClick={() => toggleSection(item)} aria-expanded={!collapsed && isOpen} title={collapsed ? item.title : undefined}>
@@ -105,7 +113,7 @@ export function Sidebar({ mobile = false, onNavigate }: SidebarProps) {
                 </button>
                 {!collapsed && isOpen && (
                   <div className="nav-children">
-                    {item.children.filter((child) => hasPermission(child.permission)).map((child) => <NavLink key={`${item.title}-${child.title}-${child.path}`} to={child.path ?? '/'} onClick={onNavigate} className={({ isActive: childActive }) => childActive ? 'active' : ''}>{child.title}</NavLink>)}
+                    {visibleChildren.map((child) => <NavLink key={`${item.title}-${child.title}-${child.path}`} to={child.path ?? '/'} onClick={onNavigate} className={({ isActive: childActive }) => childActive ? 'active' : ''}>{child.title}</NavLink>)}
                   </div>
                 )}
               </div>

@@ -504,6 +504,7 @@ export function PosInvoicePage() {
           invoice_date: invoiceDate,
           due_date: invoiceDate,
           invoice_type: 'cash',
+          cashier_id: user?.id || undefined,
           bill_discount_type: billDiscountRs > 0 ? 'fixed' : billDiscountPercent > 0 ? 'percentage' : 'none',
           bill_discount_value: billDiscountRs > 0 ? billDiscountRs : billDiscountPercent,
           rep_id: effectiveSalesRepId || undefined,
@@ -1412,6 +1413,7 @@ export function PosInvoicePage() {
           bill_discount_type: billDiscType,
           bill_discount_value: billDiscVal,
           rep_id: effectiveSalesRepId || undefined,
+          cashier_id: user?.id || undefined,
           notes: paymentNote || entryNote || undefined,
           internal_reference: refNo || poNo || undefined,
         } as any,
@@ -1510,6 +1512,8 @@ export function PosInvoicePage() {
       setShowProcessEndModal(false)
 
       qc.invalidateQueries({ queryKey: ['sales'] })
+      qc.invalidateQueries({ queryKey: ['executive-dashboard'] })
+      qc.invalidateQueries({ queryKey: ['cashier-commission'] })
       qc.invalidateQueries({ queryKey: ['day-book-balance-report'] })
       qc.invalidateQueries({ queryKey: ['cash-bank-ledger'] })
       qc.invalidateQueries({ queryKey: ['cash-bank-accounts'] })

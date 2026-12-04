@@ -1,6 +1,9 @@
 import { requireSupabase } from './client'
 import { currentCompanyId } from './masterData'
 import { isBackendOffline } from '../lib/supabase'
+import { useAuthStore } from '../stores/authStore'
+import { getStoredStaffList } from './staffService'
+import { getStoredPosShifts, saveStoredPosShifts } from './adminService'
 import type {
   PosRegisterSession,
   PosCashMovement,
@@ -27,37 +30,15 @@ export const STORAGE_KEY_MOVEMENTS = 'bb_pos_register_movements'
 export function getStoredSessions(): PosRegisterSession[] {
   try {
     const raw = localStorage.getItem(STORAGE_KEY_SESSIONS)
-    if (raw) return JSON.parse(raw)
+    if (raw) {
+      const parsed = JSON.parse(raw)
+      if (Array.isArray(parsed)) {
+        // Drop legacy fabricated mock session if still cached
+        return (parsed as PosRegisterSession[]).filter((s) => s.id !== 'shift-active-01')
+      }
+    }
   } catch {}
-
-  const initial: PosRegisterSession[] = [
-    {
-      id: 'shift-active-01',
-      company_id: 'comp-01',
-      branch_id: 'branch-colombo',
-      cashier_id: 'user-admin',
-      terminal_name: 'Main Register / POS 01',
-      opened_at: new Date(Date.now() - 3.5 * 3600 * 1000).toISOString(),
-      closed_at: null,
-      opening_cash_float: 15000,
-      closing_cash_counted: null,
-      expected_cash_balance: 63500,
-      cash_difference: null,
-      total_sales_cash: 48500,
-      total_sales_card: 32400,
-      total_sales_credit: 0,
-      total_sales_cheque: 0,
-      status: 'open',
-      closing_type: 'manual',
-      notes: 'Morning shift opening float verified',
-      created_at: new Date(Date.now() - 3.5 * 3600 * 1000).toISOString(),
-      updated_at: new Date(Date.now() - 3.5 * 3600 * 1000).toISOString(),
-      branch_name: 'Main Flagship Store - Colombo 03',
-      cashier_name: 'Zaid (System Administrator)',
-    },
-  ]
-  saveStoredSessions(initial)
-  return initial
+  return []
 }
 
 export function saveStoredSessions(sessions: PosRegisterSession[]) {
@@ -364,15 +345,130 @@ export async function fetchActiveShiftSession(branchId?: string): Promise<Active
             )
           }
         } catch {}
+        // 3. Query real public.pos_shifts table (primary Supabase shift ledger)
+        try {
+          const companyId = await currentCompanyId().catch(() => '')
+          if (companyId) {
+            const currentUserId = authSession.user?.id
+            let shiftsQuery = getTable('pos_shifts')
+              .select('*, pos_registers(name), branches(name)')
+              .eq('company_id', companyId)
+              .eq('status', 'open')
+              .order('opened_at', { ascending: false })
+              .limit(10)
+
+            if (branchId && /^[0-9a-f-]{36}$/i.test(branchId)) {
+              shiftsQuery = shiftsQuery.eq('branch_id', branchId)
+            }
+
+            const { data: dbShifts, error: shErr } = await shiftsQuery
+            if (!shErr && dbShifts && dbShifts.length > 0) {
+              const typed = dbShifts as unknown as Array<{
+                id: string
+                company_id: string
+                branch_id: string
+                register_id: string
+                cashier_id: string
+                opened_at: string
+                closed_at: string | null
+                opening_balance: number
+                cash_sales: number
+                card_sales: number
+                cheque_sales: number
+                status: string
+                notes: string | null
+                created_at: string
+                updated_at: string
+                pos_registers?: { name?: string } | null
+                branches?: { name?: string } | null
+              }>
+              const preferred = typed.find((s) => currentUserId && s.cashier_id === currentUserId) || typed[0]
+              if (preferred && !isShiftExpiredAtMidnight(preferred.opened_at)) {
+                const activeUser = useAuthStore.getState().user
+                const staffMatch = getStoredStaffList().find(
+                  (st) => st.user_id === preferred.cashier_id || st.id === preferred.cashier_id
+                )
+                const resolvedCashierName =
+                  (staffMatch ? `${staffMatch.first_name} ${staffMatch.last_name || ''}`.trim() : '') ||
+                  (activeUser?.id === preferred.cashier_id ? activeUser.displayName : '') ||
+                  'Authorized Cashier'
+
+                const syntheticSession: PosRegisterSession = {
+                  id: preferred.id,
+                  company_id: preferred.company_id,
+                  branch_id: preferred.branch_id,
+                  cashier_id: preferred.cashier_id,
+                  terminal_name: preferred.pos_registers?.name || 'Counter Terminal',
+                  opened_at: preferred.opened_at,
+                  closed_at: preferred.closed_at,
+                  opening_cash_float: Number(preferred.opening_balance || 0),
+                  closing_cash_counted: null,
+                  expected_cash_balance: Number(preferred.opening_balance || 0),
+                  cash_difference: null,
+                  total_sales_cash: Number(preferred.cash_sales || 0),
+                  total_sales_card: Number(preferred.card_sales || 0),
+                  total_sales_cheque: Number(preferred.cheque_sales || 0),
+                  total_sales_credit: 0,
+                  status: 'open',
+                  closing_type: 'manual',
+                  notes: preferred.notes,
+                  created_at: preferred.created_at,
+                  updated_at: preferred.updated_at,
+                  branch_name: preferred.branches?.name,
+                  cashier_name: resolvedCashierName,
+                }
+                return computeMetricsFromSessionAndMovements(syntheticSession)
+              }
+            }
+          }
+        } catch {}
       }
     } catch {}
   }
 
-  // 3. Fallback to local storage (works offline, in demo mode, or when Supabase is unreachable)
+  // 4. Fallback to local storage (real opened drawer sessions or pos_shifts cache)
   const storedSessions = getStoredSessions()
+  const activeUser = useAuthStore.getState().user
+  const localPosOpen = getStoredPosShifts().find(
+    (s) =>
+      s.status === 'open' &&
+      (!branchId || s.branch_id === branchId) &&
+      (!activeUser?.id || s.cashier_id === activeUser.id)
+  )
   const openSession =
+    storedSessions.find(
+      (s) =>
+        s.status === 'open' &&
+        (!branchId || s.branch_id === branchId) &&
+        (!activeUser?.id || s.cashier_id === activeUser.id)
+    ) ||
     storedSessions.find((s) => s.status === 'open' && (!branchId || s.branch_id === branchId)) ||
-    storedSessions.find((s) => s.status === 'open')
+    (localPosOpen
+      ? {
+          id: localPosOpen.id,
+          company_id: localPosOpen.company_id,
+          branch_id: localPosOpen.branch_id,
+          cashier_id: localPosOpen.cashier_id,
+          terminal_name: localPosOpen.register_name || 'Counter Terminal',
+          opened_at: localPosOpen.opened_at,
+          closed_at: null,
+          opening_cash_float: Number(localPosOpen.opening_balance || 0),
+          closing_cash_counted: null,
+          expected_cash_balance: Number(localPosOpen.opening_balance || 0),
+          cash_difference: null,
+          total_sales_cash: Number(localPosOpen.cash_sales || 0),
+          total_sales_card: Number(localPosOpen.card_sales || 0),
+          total_sales_cheque: Number(localPosOpen.cheque_sales || 0),
+          total_sales_credit: 0,
+          status: 'open' as const,
+          closing_type: 'manual' as const,
+          notes: localPosOpen.notes,
+          created_at: localPosOpen.created_at,
+          updated_at: localPosOpen.updated_at,
+          branch_name: undefined,
+          cashier_name: localPosOpen.cashier_name || activeUser?.displayName || 'Authorized Cashier',
+        }
+      : undefined)
 
   if (!openSession) return null
 
@@ -843,17 +939,193 @@ export async function closePosShiftSession(
         return { success: true, z_report: zReport }
       }
     } catch {}
+
+    // Close real public.pos_shifts row in Supabase when closing from Cash Drawer
+    try {
+      const { data: shiftRow } = await (getTable('pos_shifts') as any)
+        .select('*, pos_registers(name), branches(name)')
+        .eq('id', payload.session_id)
+        .maybeSingle()
+
+      if (shiftRow) {
+        const s = shiftRow as {
+          id: string
+          branch_id: string
+          register_id: string
+          cashier_id: string
+          opened_at: string
+          opening_balance: number
+          cash_sales: number
+          card_sales: number
+          cheque_sales: number
+          notes: string | null
+          pos_registers?: { name?: string } | null
+          branches?: { name?: string } | null
+        }
+        const allMovements = getStoredMovements()
+        const sessionObj: PosRegisterSession = {
+          id: s.id,
+          company_id: '',
+          branch_id: s.branch_id,
+          cashier_id: s.cashier_id,
+          terminal_name: s.pos_registers?.name || 'Counter Terminal',
+          opened_at: s.opened_at,
+          closed_at: null,
+          opening_cash_float: Number(s.opening_balance || 0),
+          closing_cash_counted: null,
+          expected_cash_balance: Number(s.opening_balance || 0),
+          cash_difference: null,
+          total_sales_cash: Number(s.cash_sales || 0),
+          total_sales_card: Number(s.card_sales || 0),
+          total_sales_cheque: Number(s.cheque_sales || 0),
+          total_sales_credit: 0,
+          status: 'open',
+          closing_type: 'manual',
+          notes: s.notes,
+          created_at: s.opened_at,
+          updated_at: s.opened_at,
+          branch_name: s.branches?.name,
+        }
+        const metrics = computeMetricsFromSessionAndMovements(sessionObj, allMovements)
+        const countedCash = Number(payload.closing_cash_counted) || 0
+        const variance = Math.round((countedCash - metrics.expected_cash) * 100) / 100
+        const closedAt = new Date().toISOString()
+
+        await (getTable('pos_shifts') as any)
+          .update({
+            status: 'closed',
+            closed_at: closedAt,
+            closing_balance_actual: countedCash,
+            closing_balance_expected: metrics.expected_cash,
+            cash_sales: metrics.cash_sales,
+            notes: payload.notes || s.notes || null,
+            updated_at: closedAt,
+          })
+          .eq('id', s.id)
+
+        if (s.register_id) {
+          await (getTable('pos_registers') as any)
+            .update({ current_cashier_id: null, updated_at: closedAt })
+            .eq('id', s.register_id)
+        }
+
+        const localSessions = getStoredSessions()
+        const ls = localSessions.find((x) => x.id === s.id)
+        if (ls) {
+          ls.status = 'closed'
+          ls.closed_at = closedAt
+          ls.closing_cash_counted = countedCash
+          ls.expected_cash_balance = metrics.expected_cash
+          ls.cash_difference = variance
+          saveStoredSessions(localSessions)
+        }
+        const localPos = getStoredPosShifts()
+        const lp = localPos.find((x) => x.id === s.id)
+        if (lp) {
+          lp.status = 'closed'
+          lp.closed_at = closedAt
+          lp.closing_balance_actual = countedCash
+          lp.closing_balance_expected = metrics.expected_cash
+          saveStoredPosShifts(localPos)
+        }
+
+        const activeUser = useAuthStore.getState().user
+        return {
+          success: true,
+          z_report: {
+            session_id: s.id,
+            company_name: 'Baby Bloom Business Suite',
+            branch_name: s.branches?.name || 'Main Flagship Store - Colombo 03',
+            terminal_name: s.pos_registers?.name || 'Counter Terminal',
+            cashier_name: activeUser?.displayName || 'Cashier',
+            opened_at: s.opened_at,
+            closed_at: closedAt,
+            opening_float: metrics.opening_cash,
+            cash_sales: metrics.cash_sales,
+            customer_payments: metrics.customer_payments,
+            other_cash_in: metrics.other_cash_in,
+            refunds: metrics.refunds,
+            expenses: metrics.expenses,
+            cash_deposits: metrics.cash_deposits,
+            other_cash_out: metrics.other_cash_out,
+            total_sales_cash: metrics.cash_sales,
+            total_sales_card: Number(s.card_sales || 0),
+            total_sales_cheque: Number(s.cheque_sales || 0),
+            total_sales_credit: 0,
+            gross_sales:
+              metrics.cash_sales + Number(s.card_sales || 0) + Number(s.cheque_sales || 0),
+            cash_in: metrics.other_cash_in,
+            cash_out: metrics.other_cash_out,
+            safe_drops: metrics.cash_deposits,
+            expected_cash: metrics.expected_cash,
+            counted_cash: countedCash,
+            variance,
+            invoice_count: allMovements.filter(
+              (m) => m.session_id === s.id && (m.transaction_type === 'sale' || m.reference_type === 'invoice')
+            ).length,
+            notes: payload.notes || null,
+            closing_type: 'manual',
+            denominations,
+          },
+        }
+      }
+    } catch {}
   }
 
   // Fallback to local storage (offline/demo mode)
   const storedSessions = getStoredSessions()
+  const localPos = getStoredPosShifts()
   const session =
     storedSessions.find((s) => s.id === payload.session_id) ||
     storedSessions.find((s) => s.status === 'open') ||
     storedSessions[0]
 
   if (!session) {
-    throw new Error('Shift session not found to close.')
+    const posFallback = localPos.find((s) => s.id === payload.session_id) || localPos.find((s) => s.status === 'open')
+    if (!posFallback) {
+      throw new Error('Shift session not found to close.')
+    }
+    const closedAt = new Date().toISOString()
+    posFallback.status = 'closed'
+    posFallback.closed_at = closedAt
+    posFallback.closing_balance_actual = Number(payload.closing_cash_counted) || 0
+    posFallback.closing_balance_expected = Number(posFallback.opening_balance || 0)
+    saveStoredPosShifts(localPos)
+    return {
+      success: true,
+      z_report: {
+        session_id: posFallback.id,
+        company_name: 'Baby Bloom Business Suite',
+        branch_name: 'Main Flagship Store - Colombo 03',
+        terminal_name: posFallback.register_name || 'Counter Terminal',
+        cashier_name: posFallback.cashier_name || 'Cashier',
+        opened_at: posFallback.opened_at,
+        closed_at: closedAt,
+        opening_float: Number(posFallback.opening_balance || 0),
+        cash_sales: Number(posFallback.cash_sales || 0),
+        customer_payments: 0,
+        other_cash_in: 0,
+        refunds: 0,
+        expenses: 0,
+        cash_deposits: 0,
+        other_cash_out: 0,
+        total_sales_cash: Number(posFallback.cash_sales || 0),
+        total_sales_card: Number(posFallback.card_sales || 0),
+        total_sales_cheque: Number(posFallback.cheque_sales || 0),
+        total_sales_credit: 0,
+        gross_sales: Number(posFallback.cash_sales || 0),
+        cash_in: 0,
+        cash_out: 0,
+        safe_drops: 0,
+        expected_cash: Number(posFallback.opening_balance || 0),
+        counted_cash: Number(payload.closing_cash_counted) || 0,
+        variance: (Number(payload.closing_cash_counted) || 0) - Number(posFallback.opening_balance || 0),
+        invoice_count: 0,
+        notes: payload.notes || null,
+        closing_type: 'manual',
+        denominations,
+      },
+    }
   }
 
   const allMovements = getStoredMovements()
@@ -878,6 +1150,20 @@ export async function closePosShiftSession(
   session.updated_at = new Date().toISOString()
 
   saveStoredSessions(storedSessions)
+
+  const localPosList = getStoredPosShifts()
+  const posIdx = localPosList.findIndex((p) => p.id === session.id)
+  if (posIdx !== -1 && localPosList[posIdx]) {
+    localPosList[posIdx] = {
+      ...localPosList[posIdx]!,
+      status: 'closed',
+      closed_at: session.closed_at,
+      closing_balance_actual: countedCash,
+      closing_balance_expected: metrics.expected_cash,
+      updated_at: session.updated_at,
+    }
+    saveStoredPosShifts(localPosList)
+  }
 
   const zReport: ZReportData = {
     session_id: session.id,
@@ -948,11 +1234,112 @@ export async function fetchShiftHistory(branchId?: string, limit = 50): Promise<
         }))
       }
     } catch {}
+
+    // Query real public.pos_shifts table
+    try {
+      const companyId = await currentCompanyId().catch(() => '')
+      if (companyId) {
+        let shiftsQuery = getTable('pos_shifts')
+          .select('*, pos_registers(name), branches(name)')
+          .eq('company_id', companyId)
+          .order('opened_at', { ascending: false })
+          .limit(limit)
+
+        if (branchId && /^[0-9a-f-]{36}$/i.test(branchId)) {
+          shiftsQuery = shiftsQuery.eq('branch_id', branchId)
+        }
+
+        const { data: dbShifts, error: shErr } = await shiftsQuery
+        if (!shErr && dbShifts && dbShifts.length > 0) {
+          const staff = getStoredStaffList()
+          return (dbShifts as unknown as Array<{
+            id: string
+            company_id: string
+            branch_id: string
+            cashier_id: string
+            opened_at: string
+            closed_at: string | null
+            opening_balance: number
+            closing_balance_actual: number
+            closing_balance_expected: number
+            cash_sales: number
+            card_sales: number
+            cheque_sales: number
+            status: 'open' | 'closed' | 'reconciled'
+            notes: string | null
+            created_at: string
+            updated_at: string
+            pos_registers?: { name?: string } | null
+            branches?: { name?: string } | null
+          }>).map((r) => {
+            const st = staff.find((s) => s.user_id === r.cashier_id || s.id === r.cashier_id)
+            return {
+              id: r.id,
+              company_id: r.company_id,
+              branch_id: r.branch_id,
+              cashier_id: r.cashier_id,
+              terminal_name: r.pos_registers?.name || 'Counter Terminal',
+              opened_at: r.opened_at,
+              closed_at: r.closed_at,
+              opening_cash_float: Number(r.opening_balance || 0),
+              closing_cash_counted: r.status === 'open' ? null : Number(r.closing_balance_actual || 0),
+              expected_cash_balance: Number(r.closing_balance_expected ?? r.opening_balance ?? 0),
+              cash_difference:
+                r.status === 'open'
+                  ? null
+                  : Number(r.closing_balance_actual || 0) - Number(r.closing_balance_expected || 0),
+              total_sales_cash: Number(r.cash_sales || 0),
+              total_sales_card: Number(r.card_sales || 0),
+              total_sales_credit: 0,
+              total_sales_cheque: Number(r.cheque_sales || 0),
+              status: r.status === 'reconciled' ? 'closed' : r.status,
+              closing_type: 'manual',
+              notes: r.notes,
+              created_at: r.created_at,
+              updated_at: r.updated_at,
+              branch_name: r.branches?.name,
+              cashier_name: st ? `${st.first_name} ${st.last_name || ''}`.trim() : undefined,
+            }
+          })
+        }
+      }
+    } catch {}
   }
 
-  // Local storage fallback
+  // Local storage fallback (merge drawer sessions + pos_shifts cache)
   const stored = getStoredSessions()
-  const filtered = branchId ? stored.filter((s) => s.branch_id === branchId) : stored
+  const posShiftsAsSessions: PosRegisterSession[] = getStoredPosShifts().map((s) => ({
+    id: s.id,
+    company_id: s.company_id,
+    branch_id: s.branch_id,
+    cashier_id: s.cashier_id,
+    terminal_name: s.register_name || 'Counter Terminal',
+    opened_at: s.opened_at,
+    closed_at: s.closed_at,
+    opening_cash_float: Number(s.opening_balance || 0),
+    closing_cash_counted: s.status === 'open' ? null : Number(s.closing_balance_actual || 0),
+    expected_cash_balance: Number(s.closing_balance_expected || s.opening_balance || 0),
+    cash_difference:
+      s.status === 'open'
+        ? null
+        : Number(s.closing_balance_actual || 0) - Number(s.closing_balance_expected || 0),
+    total_sales_cash: Number(s.cash_sales || 0),
+    total_sales_card: Number(s.card_sales || 0),
+    total_sales_credit: 0,
+    total_sales_cheque: Number(s.cheque_sales || 0),
+    status: s.status === 'reconciled' ? 'closed' : s.status,
+    closing_type: 'manual',
+    notes: s.notes,
+    created_at: s.created_at,
+    updated_at: s.updated_at,
+    cashier_name: s.cashier_name,
+  }))
+  const mergedMap = new Map<string, PosRegisterSession>()
+  for (const s of [...stored, ...posShiftsAsSessions]) {
+    if (!mergedMap.has(s.id)) mergedMap.set(s.id, s)
+  }
+  const combined = Array.from(mergedMap.values())
+  const filtered = branchId ? combined.filter((s) => s.branch_id === branchId) : combined
   return filtered
     .slice()
     .sort((a, b) => new Date(b.opened_at).getTime() - new Date(a.opened_at).getTime())

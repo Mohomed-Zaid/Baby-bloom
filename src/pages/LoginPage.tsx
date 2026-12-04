@@ -50,6 +50,7 @@ import {
   getEffectivePermissionsForUser,
   isAdminEmail as checkAdminEmail,
   isCashierEmail as checkCashierEmail,
+  resolveUserRoleForAuth,
 } from '../services/adminService'
 import { listBranches, DEFAULT_INITIAL_BRANCHES } from '../services/branches'
 import { colomboNow } from '../lib/dates'
@@ -250,7 +251,6 @@ export const LoginPage: React.FC = () => {
           : isCashierEmail
           ? 'Cashier'
           : (cleanEmail.split('@')[0] ?? cleanEmail)
-        const role = isAdminEmail ? 'admin' : isCashierEmail ? 'cashier' : 'staff'
 
         try {
           const { data: rawProfile } = await supabase
@@ -280,8 +280,17 @@ export const LoginPage: React.FC = () => {
           // Continue with fallback
         }
 
+        const role = await resolveUserRoleForAuth(authUser.id, cleanEmail).catch(() =>
+          isAdminEmail ? ('admin' as const) : isCashierEmail ? ('cashier' as const) : ('staff' as const)
+        )
+        const roleFallbackPerms =
+          role === 'cashier'
+            ? [...CASHIER_PERMISSION_KEYS]
+            : role === 'admin'
+            ? Object.values(permissions)
+            : fallbackPerms
         const effectivePermissions = await getEffectivePermissionsForUser(authUser.id, cleanEmail).catch(
-          () => fallbackPerms
+          () => roleFallbackPerms
         )
 
         const realUser: AuthUser = {
@@ -399,10 +408,19 @@ export const LoginPage: React.FC = () => {
           : isAdmin
           ? Object.values(permissions)
           : []
-        const effectivePermissions = await getEffectivePermissionsForUser(data.user.id, cleanEmail).catch(
-          () => fallbackPerms
+        const resolvedRole = await resolveUserRoleForAuth(data.user.id, cleanEmail).catch(() =>
+          isAdmin ? ('admin' as const) : isCashier ? ('cashier' as const) : ('staff' as const)
         )
-        const role = isAdmin ? 'admin' : isCashier ? 'cashier' : 'staff'
+        const roleFallbackPerms =
+          resolvedRole === 'cashier'
+            ? [...CASHIER_PERMISSION_KEYS]
+            : resolvedRole === 'admin'
+            ? Object.values(permissions)
+            : fallbackPerms
+        const effectivePermissions = await getEffectivePermissionsForUser(data.user.id, cleanEmail).catch(
+          () => roleFallbackPerms
+        )
+        const role = resolvedRole
         const resolvedDisplayName = finalFullName || (isCashier ? 'Cashier' : cleanEmail.split('@')[0] || 'User')
         const realUser: AuthUser = {
           id: data.user.id,

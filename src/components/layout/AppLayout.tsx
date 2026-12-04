@@ -1,6 +1,7 @@
 import { useEffect } from 'react'
 import { Outlet } from 'react-router-dom'
 import { useUiStore } from '../../stores/uiStore'
+import { CashierShiftGate } from '../common/CashierShiftGate'
 import { Header } from './Header'
 import { MobileSidebar } from './MobileSidebar'
 import { Sidebar } from './Sidebar'
@@ -22,14 +23,16 @@ export function AppLayout() {
   }, [toggleSidebar])
 
   return (
-    <div className={`app-shell ${collapsed ? 'shell-collapsed' : ''}`}>
-      <div className="desktop-sidebar"><Sidebar /></div>
-      <div className="app-column">
-        <Header />
-        <main className="app-content"><Outlet /></main>
-        <footer className="app-footer">Baby Bloom Business Suite</footer>
+    <CashierShiftGate>
+      <div className={`app-shell ${collapsed ? 'shell-collapsed' : ''}`}>
+        <div className="desktop-sidebar"><Sidebar /></div>
+        <div className="app-column">
+          <Header />
+          <main className="app-content"><Outlet /></main>
+          <footer className="app-footer">Baby Bloom Business Suite</footer>
+        </div>
+        <MobileSidebar />
       </div>
-      <MobileSidebar />
-    </div>
+    </CashierShiftGate>
   )
 }

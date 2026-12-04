@@ -28,6 +28,8 @@ import {
 } from 'lucide-react'
 import { useAuthStore } from '../stores/authStore'
 import { useBranchStore } from '../stores/branchStore'
+import { useUiStore } from '../stores/uiStore'
+import { syncCloseCashierOpenShifts } from '../services/adminService'
 import { listLookup } from '../services/masterData'
 import { MOCK_BRANCHES } from '../services/mockData'
 import {
@@ -62,6 +64,13 @@ export function PosShiftPage() {
   const branchId = useBranchStore((s) => s.branchId)
   const staffName = useAuthStore((s) => s.user?.displayName)
   const currentUser = useAuthStore((s) => s.user)
+  const setPostCloseShiftReportOpen = useUiStore((s) => s.setPostCloseShiftReportOpen)
+
+  useEffect(() => {
+    return () => {
+      setPostCloseShiftReportOpen(false)
+    }
+  }, [setPostCloseShiftReportOpen])
 
   // ── Tab State ─────────────────────────────────────────────────────────────
   const [activeTab, setActiveTab] = useState<'current' | 'history'>('current')
@@ -204,6 +213,8 @@ export function PosShiftPage() {
       setShowOpenModal(false)
       setOpenNote('')
       qc.invalidateQueries({ queryKey: ['active-pos-shift'] })
+      qc.invalidateQueries({ queryKey: ['cashier-open-shift'] })
+      qc.invalidateQueries({ queryKey: ['pos-shifts'] })
       qc.invalidateQueries({ queryKey: ['shift-history'] })
     },
     onError: (err) => notify(getErrorMessage(err), 'error'),
@@ -261,7 +272,9 @@ export function PosShiftPage() {
         denominations
       )
     },
-    onSuccess: (res) => {
+    onSuccess: async (res) => {
+      await syncCloseCashierOpenShifts(currentUser?.id, activeShift?.branch_id || branchId)
+      setPostCloseShiftReportOpen(true)
       notify('Shift closed & reconciled successfully. Shift Closing Report generated.', 'success')
       setShowCloseModal(false)
       setShiftToClose(null)
@@ -269,6 +282,9 @@ export function PosShiftPage() {
       setReportToPrint(res.z_report)
       setShowA4ReportView(true)
       qc.invalidateQueries({ queryKey: ['active-pos-shift'] })
+      qc.invalidateQueries({ queryKey: ['cashier-open-shift'] })
+      qc.invalidateQueries({ queryKey: ['pos-shifts'] })
+      qc.invalidateQueries({ queryKey: ['pos-registers'] })
       qc.invalidateQueries({ queryKey: ['shift-history'] })
     },
     onError: (err) => notify(getErrorMessage(err), 'error'),
@@ -1929,6 +1945,7 @@ export function PosShiftPage() {
                 onClick={() => {
                   setShowA4ReportView(false)
                   setReportToPrint(null)
+                  setPostCloseShiftReportOpen(false)
                 }}
               >
                 <X className="w-5 h-5" />
@@ -2197,6 +2214,7 @@ export function PosShiftPage() {
                 onClick={() => {
                   setShowA4ReportView(false)
                   setReportToPrint(null)
+                  setPostCloseShiftReportOpen(false)
                 }}
               >
                 Close

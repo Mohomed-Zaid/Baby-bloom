@@ -30,16 +30,9 @@ import {
   Barcode as BarcodeIcon,
   Printer,
   Sparkles,
-  Filter,
-  Calendar,
-  Building,
-  Layers,
-  FileText,
-  DollarSign,
-  ArrowRight,
   Database,
 } from 'lucide-react'
-import { fetchAuditTrail, fetchStaffLookup } from '../services/auditService'
+import { fetchAuditTrail, fetchStaffLookup, getAuditSyncDiagnostics } from '../services/auditService'
 import { formatBusinessDate, colomboNow } from '../lib/dates'
 import type { SystemAuditLogEntry, AuditSeverity, AuditFilterState } from '../types/audit'
 
@@ -516,6 +509,32 @@ export const AuditTrailPage: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {/* ── CENTRAL SUPABASE SYNC DIAGNOSTIC BANNER ───────────────────────────── */}
+      {(() => {
+        const syncDiag = getAuditSyncDiagnostics()
+        if (syncDiag.mode === 'synced') return null
+        return (
+          <div className="no-print rounded-xl border border-amber-500/40 bg-amber-950/30 px-4 py-3 text-xs text-amber-200 flex items-start gap-3">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <div>
+              <span className="font-bold text-amber-300">
+                {syncDiag.mode === 'rpc_missing'
+                  ? 'Cross-User Login/Logout RPC Migration Required:'
+                  : syncDiag.mode === 'rls_denied'
+                    ? 'Audit Read Permission Notice:'
+                    : syncDiag.mode === 'offline'
+                      ? 'Offline Local Audit Mode:'
+                      : 'Supabase Audit Sync Notice:'}
+              </span>{' '}
+              {syncDiag.detail ||
+                (syncDiag.mode === 'offline'
+                  ? 'Backend is offline; displaying local browser activity only.'
+                  : 'Apply supabase/49_security_audit_log_rpc.sql in Supabase SQL Editor to enable full cross-device staff login/logout & activity visibility.')}
+            </div>
+          </div>
+        )
+      })()}
 
       {/* ── KPI METRICS CARDS (5 EXECUTIVE TILES) ───────────────────────────── */}
       <div className="no-print grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">

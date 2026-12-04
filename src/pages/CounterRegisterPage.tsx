@@ -383,6 +383,8 @@ export const CounterRegisterPage: React.FC = () => {
       queryClient.invalidateQueries({ queryKey: ['audit-trail'] })
       queryClient.invalidateQueries({ queryKey: ['dashboard-summary'] })
       setOpenShiftNotes('')
+      queryClient.invalidateQueries({ queryKey: ['cashier-open-shift'] })
+      queryClient.invalidateQueries({ queryKey: ['active-pos-shift'] })
       notify('Register shift session opened successfully!')
     },
     onError: (err: Error) => notify(err.message || 'Failed to open shift', true),
@@ -408,6 +410,8 @@ export const CounterRegisterPage: React.FC = () => {
       queryClient.invalidateQueries({ queryKey: ['audit-trail'] })
       queryClient.invalidateQueries({ queryKey: ['dashboard-summary'] })
       setCloseShiftNotes('')
+      queryClient.invalidateQueries({ queryKey: ['cashier-open-shift'] })
+      queryClient.invalidateQueries({ queryKey: ['active-pos-shift'] })
       setClosingActual('')
       if (res) {
         notify(

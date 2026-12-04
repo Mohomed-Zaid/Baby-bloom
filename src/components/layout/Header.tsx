@@ -7,6 +7,7 @@ import { useAuthStore } from '../../stores/authStore'
 import { useBranchStore } from '../../stores/branchStore'
 import { useUiStore } from '../../stores/uiStore'
 import { fetchActiveShiftSession } from '../../services/shiftService'
+import { fetchCashierOpenShift } from '../../services/adminService'
 import { logLogoutEvent } from '../../services/auditService'
 
 function useShiftTimer(openedAt?: string | null) {
@@ -34,6 +35,10 @@ export function Header() {
   const branchId = useBranchStore((state) => state.branchId)
   const branchName = useBranchStore((state) => state.branchName)
   const staffName = useAuthStore((state) => state.user?.displayName)
+  const userId = useAuthStore((state) => state.user?.id)
+  const userRole = useAuthStore((state) => state.user?.role)
+  const isCashier = userRole === 'cashier'
+  const shiftRoute = '/pos/shift'
   const clearUser = useAuthStore((state) => state.clearUser)
   const clearBranch = useBranchStore((state) => state.clearBranch)
   const openMobileSidebar = useUiStore((state) => state.setMobileSidebarOpen)
@@ -54,6 +59,7 @@ export function Header() {
         branchId,
         userId: useAuthStore.getState().user?.id,
         staffName,
+        email: useAuthStore.getState().user?.email,
         reason: 'Manual header sign-out',
       })
     } catch (e) {
@@ -72,10 +78,22 @@ export function Header() {
     navigate('/login', { replace: true })
   }
 
-  // Query active POS shift session
+  // Query active POS shift session (Cashiers inspect their real pos_shifts session)
   const { data: activeShift } = useQuery({
-    queryKey: ['active-pos-shift', branchId],
-    queryFn: () => fetchActiveShiftSession(branchId || undefined),
+    queryKey: ['active-pos-shift', branchId, isCashier ? userId : 'all'],
+    queryFn: async () => {
+      if (isCashier && userId) {
+        const cashierShift = await fetchCashierOpenShift(userId, branchId)
+        if (!cashierShift) return null
+        return {
+          terminal_name: cashierShift.register_name || 'Counter Terminal',
+          opened_at: cashierShift.opened_at,
+          current_drawer_cash:
+            Number(cashierShift.opening_balance || 0) + Number(cashierShift.cash_sales || 0),
+        }
+      }
+      return fetchActiveShiftSession(branchId || undefined)
+    },
     refetchInterval: 15000,
   })
 
@@ -109,7 +127,7 @@ export function Header() {
           <button
             type="button"
             className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-semibold bg-emerald-50 border border-emerald-300 text-emerald-800 hover:bg-emerald-100 transition-all cursor-pointer shadow-xs"
-            onClick={() => navigate('/pos/shift')}
+            onClick={() => navigate(shiftRoute)}
             title="Click to manage shift and cash drawer"
           >
             <span className="shift-pulse-dot" />
@@ -129,7 +147,7 @@ export function Header() {
           <button
             type="button"
             className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-medium bg-gray-100 hover:bg-emerald-50 border border-gray-200 hover:border-emerald-300 text-gray-700 hover:text-emerald-800 transition-all cursor-pointer"
-            onClick={() => navigate('/pos/shift')}
+            onClick={() => navigate(shiftRoute)}
             title="No active shift. Click to open shift before checkout."
           >
             <span className="w-2 h-2 rounded-full bg-gray-400" />
@@ -167,7 +185,7 @@ export function Header() {
           <div className="user-menu-popover">
             <span>Signed in as</span>
             <strong>{staffName || 'Staff Member'}</strong>
-            <button type="button" onClick={() => navigate('/pos/shift')}>Cashier Shifts</button>
+            <button type="button" onClick={() => navigate(shiftRoute)}>Cashier Shifts</button>
             <button type="button" onClick={() => navigate('/finance/petty-cash')}>Petty Cash</button>
             <button type="button" onClick={() => navigate('/admin/audit-trail')}>Audit Trail</button>
             <button

@@ -10,6 +10,7 @@ import {
   getEffectivePermissionsForUser,
   isAdminEmail as checkAdminEmail,
   isCashierEmail as checkCashierEmail,
+  resolveUserRoleForAuth,
 } from '../services/adminService'
 import type { AuthUser } from '../types/auth'
 
@@ -66,7 +67,15 @@ function AuthBootstrap() {
         : isAdminEmail
         ? Object.values(permissions)
         : []
-      const resolvedRole = isAdminEmail ? 'admin' : isCashierEmail ? 'cashier' : 'staff'
+      const resolvedRole = await resolveUserRoleForAuth(userId, normalizedEmail).catch(() =>
+        isAdminEmail ? ('admin' as const) : isCashierEmail ? ('cashier' as const) : ('staff' as const)
+      )
+      const effectiveFallbackPerms =
+        resolvedRole === 'cashier'
+          ? [...CASHIER_PERMISSION_KEYS]
+          : resolvedRole === 'admin'
+          ? Object.values(permissions)
+          : fallbackPerms
 
       try {
         const { data: rawProfile } = await client
@@ -99,7 +108,7 @@ function AuthBootstrap() {
         }
 
         const effectivePermissions = await getEffectivePermissionsForUser(userId, normalizedEmail).catch(
-          () => fallbackPerms
+          () => effectiveFallbackPerms
         )
 
         const authUser: AuthUser = {
@@ -146,7 +155,7 @@ function AuthBootstrap() {
             : isCashierEmail
             ? 'Cashier'
             : normalizedEmail.split('@')[0] || 'Authenticated User',
-          permissions: fallbackPerms,
+          permissions: effectiveFallbackPerms,
           role: resolvedRole,
         })
         setBranch(defaultBranch.id, defaultBranch.name)

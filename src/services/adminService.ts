@@ -1,5 +1,6 @@
 import { requireSupabase } from './client'
 import { isBackendOffline } from '../lib/supabase'
+import { formatBusinessDate, colomboNow } from '../lib/dates'
 import { currentCompanyId } from './masterData'
 import { getStoredStaffList } from './staffService'
 import { logSystemAction } from './auditService'
@@ -31,34 +32,128 @@ export function isAdminEmail(email?: string | null): boolean {
 
 export function isCashierEmail(email?: string | null): boolean {
   const normalized = (email || '').trim().toLowerCase()
-  return normalized === 'cashier@gmail.com' || normalized.startsWith('cashier@')
+  return (
+    normalized === 'cashier@gmail.com' ||
+    normalized === 'casher@gmail.com' ||
+    normalized.startsWith('cashier@') ||
+    normalized.startsWith('casher@')
+  )
 }
 
 export const CASHIER_PERMISSION_KEYS: string[] = [
+  // Dashboard
+  'dashboard.view',
+  // Master Data kept (Customers, Vendors, Products, Product Barcodes, Categories, Brands)
+  'customers.view',
+  'customers.create',
+  'customers.update',
+  'vendors.view',
+  'vendors.create',
+  'vendors.update',
+  'products.view',
+  // Read access for POS stock checks and Inventory / P&L Reports (Inventory pages stay restricted for Cashier)
+  'inventory.view',
+  'inventory.view_cost',
+  'purchases.view',
+  // Invoice kept (New Invoice, New Customer Order, Customer Orders)
   'sales.view',
   'sales.create',
   'sales.update_draft',
   'sales.post',
   'sales.cancel',
   'sales.print',
-  'sales_returns.view',
-  'sales_returns.create',
-  'sales_returns.post',
-  'shifts.view',
-  'shifts.manage',
-  'shifts.close',
-  'customers.view',
-  'customers.create',
-  'customer_statements.view',
-  'receivables.view',
-  'receivables.receive',
   'orders.view',
   'orders.create',
   'orders.dispatch',
   'orders.deliver',
-  'products.view',
-  'inventory.view',
+  // Finance (19 modules from PDF)
+  'customer_statements.view',
+  'vendor_statements.view',
+  'supplier_payments.create',
+  'supplier_payments.post',
+  'petty_cash.view',
+  'petty_cash.create',
+  'petty_cash.approve',
+  'petty_cash.post',
+  'accounting.view',
+  'accounting.update',
+  'banking.view',
+  'banking.update',
+  'receivables.view',
+  'receivables.receive',
+  'customer_payments.create',
+  'customer_payments.post',
+  'payables.view',
+  'payables.settle',
+  'income_expense.view',
+  'income_expense.create',
+  'cash_bank_book.view',
+  'bank_recon.view',
+  'bank_recon.reconcile',
+  'shifts.view',
+  'shifts.manage',
+  'shifts.close',
+  'settings.view',
+  'settings.update',
+  'audit.view',
+  // Reports (5 PDF reports) & Communication (SMS)
+  'reports.view',
+  'sms.update',
 ]
+
+export async function resolveUserRoleForAuth(
+  userId: string,
+  userEmail?: string | null
+): Promise<'admin' | 'cashier' | 'staff'> {
+  const cleanEmail = (userEmail || '').trim().toLowerCase()
+  if (isAdminEmail(cleanEmail)) return 'admin'
+  if (isCashierEmail(cleanEmail)) return 'cashier'
+
+  const storedStaff = getStoredStaffList()
+  const localStaff = storedStaff.find(
+    (s) => s.user_id === userId || s.id === userId || (cleanEmail !== '' && (s.email || '').trim().toLowerCase() === cleanEmail)
+  )
+  if (
+    localStaff?.role_level?.toLowerCase().includes('cashier') ||
+    localStaff?.designation?.toLowerCase().includes('cashier')
+  ) {
+    return 'cashier'
+  }
+
+  if (!isBackendOffline() && isUuid(userId)) {
+    try {
+      const companyId = await currentCompanyId().catch(() => null)
+      if (companyId && isUuid(companyId)) {
+        const { data: assignedRoles } = await getTable('user_roles')
+          .select('role_id, roles(code)')
+          .eq('user_id', userId)
+          .eq('company_id', companyId)
+        const roleCodes = ((assignedRoles || []) as Array<{ roles?: { code?: string } | null }>)
+          .map((r) => String(r.roles?.code || '').toUpperCase())
+          .filter(Boolean)
+        if (roleCodes.includes('OWNER') || roleCodes.includes('ADMIN')) return 'admin'
+        if (roleCodes.includes('CASHIER')) return 'cashier'
+
+        const { data: staffRow } = await getTable('staff_profiles')
+          .select('role_level, designation')
+          .eq('company_id', companyId)
+          .eq('user_id', userId)
+          .maybeSingle()
+        const sr = staffRow as { role_level?: string; designation?: string } | null
+        if (
+          sr?.role_level?.toLowerCase().includes('cashier') ||
+          sr?.designation?.toLowerCase().includes('cashier')
+        ) {
+          return 'cashier'
+        }
+      }
+    } catch {
+      // fall through cleanly
+    }
+  }
+
+  return 'staff'
+}
 
 // --- User Privilege Matrix ---
 
@@ -255,14 +350,51 @@ export async function fetchUserPrivilegeMatrix(userId: string, userEmail?: strin
   )
   const effectiveEmail = (normalizedInputEmail || currentStaff?.email || (userId.includes('@') ? userId : '')).trim().toLowerCase()
 
-  const isCashier =
+  let isCashier =
     isCashierEmail(effectiveEmail) ||
     Boolean(currentStaff?.role_level?.toLowerCase().includes('cashier')) ||
     Boolean(currentStaff?.designation?.toLowerCase().includes('cashier'))
 
+  // Check Supabase DB role assignment (OWNER / ADMIN / CASHIER) so DB-provisioned cashiers match
+  let dbRoleIds: string[] = []
+  let dbRoleCodes: string[] = []
+  if (!isBackendOffline() && isUuid(userId) && isUuid(companyId)) {
+    try {
+      const { data: userRoles } = await getTable('user_roles')
+        .select('role_id, roles(code)')
+        .eq('user_id', userId)
+        .eq('company_id', companyId)
+
+      const roleRows = (userRoles || []) as Array<{ role_id: string; roles?: { code?: string } | null }>
+      dbRoleIds = roleRows.map((r) => r.role_id)
+      dbRoleCodes = roleRows.map((r) => String(r.roles?.code || '').toUpperCase()).filter(Boolean)
+
+      if (!dbRoleCodes.includes('OWNER') && !dbRoleCodes.includes('ADMIN') && dbRoleCodes.includes('CASHIER')) {
+        isCashier = true
+      } else if (!isCashier && !isAdminEmail(effectiveEmail)) {
+        const { data: dbStaff } = await getTable('staff_profiles')
+          .select('role_level, designation')
+          .eq('company_id', companyId)
+          .eq('user_id', userId)
+          .maybeSingle()
+        const sr = dbStaff as { role_level?: string; designation?: string } | null
+        if (
+          sr?.role_level?.toLowerCase().includes('cashier') ||
+          sr?.designation?.toLowerCase().includes('cashier')
+        ) {
+          isCashier = true
+        }
+      }
+    } catch {
+      // ignore role lookup errors on demo environments
+    }
+  }
+
   const isSuperAdmin =
     !isCashier &&
     (isAdminEmail(effectiveEmail) ||
+      dbRoleCodes.includes('OWNER') ||
+      dbRoleCodes.includes('ADMIN') ||
       userId === '00000000-0000-0000-0000-000000000000' ||
       userId === 'user-admin' ||
       currentStaff?.role_level === 'LEVEL 1' ||
@@ -308,27 +440,18 @@ export async function fetchUserPrivilegeMatrix(userId: string, userEmail?: strin
   })
 
   // Also query DB role permissions if online and valid UUIDs (skip widening for explicit cashiers)
-  if (!isCashier && !isBackendOffline() && isUuid(userId) && isUuid(companyId)) {
+  if (!isCashier && !isBackendOffline() && isUuid(userId) && isUuid(companyId) && dbRoleIds.length > 0) {
     try {
-      const { data: userRoles } = await getTable('user_roles')
-        .select('role_id')
-        .eq('user_id', userId)
+      const { data: rolePerms } = await getTable('role_permissions')
+        .select('permission_id, is_allowed')
+        .in('role_id', dbRoleIds)
         .eq('company_id', companyId)
 
-      const roleIds = ((userRoles || []) as Array<{ role_id: string }>).map((r) => r.role_id)
-
-      if (roleIds.length > 0) {
-        const { data: rolePerms } = await getTable('role_permissions')
-          .select('permission_id, is_allowed')
-          .in('role_id', roleIds)
-          .eq('company_id', companyId)
-
-        ;((rolePerms || []) as Array<{ permission_id: string; is_allowed: boolean }>).forEach((rp) => {
-          if (rp.is_allowed) {
-            roleAllowedMap[rp.permission_id] = true
-          }
-        })
-      }
+      ;((rolePerms || []) as Array<{ permission_id: string; is_allowed: boolean }>).forEach((rp) => {
+        if (rp.is_allowed) {
+          roleAllowedMap[rp.permission_id] = true
+        }
+      })
     } catch {
       // Ignore role lookup errors on demo environments
     }
@@ -1021,6 +1144,85 @@ export async function deletePosRegister(registerId: string): Promise<void> {
   }
 }
 
+function isShiftFromPriorBusinessDay(openedAtIso?: string | null): boolean {
+  if (!openedAtIso) return false
+  try {
+    return formatBusinessDate(openedAtIso, 'YYYY-MM-DD') < colomboNow().format('YYYY-MM-DD')
+  } catch {
+    return false
+  }
+}
+
+export async function fetchCashierOpenShift(
+  cashierId: string,
+  branchId?: string | null
+): Promise<PosShift | null> {
+  if (!cashierId) return null
+  const staff = getStoredStaffList()
+  const registers = getStoredPosRegisters()
+
+  if (!isBackendOffline() && isUuid(cashierId)) {
+    try {
+      const companyId = await currentCompanyId().catch(() => null)
+      if (companyId && isUuid(companyId)) {
+        let query = getTable('pos_shifts')
+          .select('*, pos_registers(name, register_code)')
+          .eq('company_id', companyId)
+          .eq('cashier_id', cashierId)
+          .eq('status', 'open')
+          .order('opened_at', { ascending: false })
+          .limit(1)
+
+        if (branchId && isUuid(branchId)) {
+          query = query.eq('branch_id', branchId)
+        }
+
+        const { data, error } = await query
+        const rows = (data || []) as unknown as Array<
+          PosShift & { pos_registers?: { name?: string; register_code?: string } | null }
+        >
+        if (!error && rows.length > 0 && rows[0]) {
+          const shift = rows[0]
+          if (isShiftFromPriorBusinessDay(shift.opened_at)) {
+            await syncCloseCashierOpenShifts(cashierId, shift.branch_id)
+            return null
+          }
+          const cashier = staff.find((s) => s.user_id === shift.cashier_id || s.id === shift.cashier_id)
+          return {
+            ...shift,
+            register_name: shift.pos_registers?.name || shift.register_name || 'Counter Terminal',
+            cashier_name: cashier
+              ? `${cashier.first_name} ${cashier.last_name || ''}`.trim()
+              : shift.cashier_name,
+          }
+        }
+      }
+    } catch {
+      // fall through to local shift cache
+    }
+  }
+
+  const localShifts = getStoredPosShifts()
+  const localOpen = localShifts.find(
+    (s) =>
+      s.status === 'open' &&
+      s.cashier_id === cashierId &&
+      (!branchId || s.branch_id === branchId) &&
+      !isShiftFromPriorBusinessDay(s.opened_at)
+  )
+  if (!localOpen) return null
+
+  const reg = registers.find((r) => r.id === localOpen.register_id)
+  const cashier = staff.find((s) => s.user_id === localOpen.cashier_id || s.id === localOpen.cashier_id)
+  return {
+    ...localOpen,
+    register_name: localOpen.register_name || reg?.name || 'Counter Terminal',
+    cashier_name:
+      localOpen.cashier_name ||
+      (cashier ? `${cashier.first_name} ${cashier.last_name || ''}`.trim() : 'Authorized Cashier'),
+  }
+}
+
 export async function fetchActiveShift(registerId: string): Promise<PosShift | null> {
   const staff = getStoredStaffList()
   const registers = getStoredPosRegisters()
@@ -1099,7 +1301,9 @@ export async function openPosShift(
     created_at: new Date().toISOString(),
     updated_at: new Date().toISOString(),
     register_name: reg?.name || 'Counter Terminal',
-    cashier_name: cashier ? `${cashier.first_name} ${cashier.last_name || ''}`.trim() : 'Authorized Cashier',
+    cashier_name: cashier
+      ? `${cashier.first_name} ${cashier.last_name || ''}`.trim()
+      : useAuthStore.getState().user?.displayName || 'Authorized Cashier',
   }
 
   // Update shifts in local storage
@@ -1148,6 +1352,8 @@ export async function openPosShift(
     }
   }
 
+  mirrorShiftToDrawerSessions(newShift)
+
   await logSystemAction({
     branchId,
     eventType: 'shift_open',
@@ -1160,6 +1366,81 @@ export async function openPosShift(
   })
 
   return newShift
+}
+
+function mirrorShiftToDrawerSessions(shift: PosShift): void {
+  try {
+    const raw = localStorage.getItem('bb_pos_register_sessions')
+    const parsed: Array<Record<string, unknown>> = raw ? (JSON.parse(raw) as Array<Record<string, unknown>>) : []
+    const cleaned = Array.isArray(parsed)
+      ? parsed.filter((s) => s.id !== shift.id && s.id !== 'shift-active-01')
+      : []
+    cleaned.unshift({
+      id: shift.id,
+      company_id: shift.company_id,
+      branch_id: shift.branch_id,
+      cashier_id: shift.cashier_id,
+      terminal_name: shift.register_name || 'Counter Terminal',
+      opened_at: shift.opened_at,
+      closed_at: null,
+      opening_cash_float: Number(shift.opening_balance || 0),
+      closing_cash_counted: null,
+      expected_cash_balance: Number(shift.opening_balance || 0),
+      cash_difference: null,
+      total_sales_cash: 0,
+      total_sales_card: 0,
+      total_sales_credit: 0,
+      total_sales_cheque: 0,
+      status: 'open',
+      closing_type: 'manual',
+      notes: shift.notes || null,
+      created_at: shift.created_at,
+      updated_at: shift.updated_at,
+      cashier_name: shift.cashier_name || 'Cashier',
+    })
+    localStorage.setItem('bb_pos_register_sessions', JSON.stringify(cleaned))
+  } catch {
+    /* ignore localStorage quota errors */
+  }
+}
+
+export async function syncCloseCashierOpenShifts(
+  cashierId?: string | null,
+  branchId?: string | null
+): Promise<void> {
+  const localShifts = getStoredPosShifts()
+  let changed = false
+  const closedAt = new Date().toISOString()
+  for (const s of localShifts) {
+    if (
+      s.status === 'open' &&
+      (!cashierId || s.cashier_id === cashierId) &&
+      (!branchId || s.branch_id === branchId)
+    ) {
+      s.status = 'closed'
+      s.closed_at = closedAt
+      s.updated_at = closedAt
+      changed = true
+    }
+  }
+  if (changed) saveStoredPosShifts(localShifts)
+
+  if (!isBackendOffline() && cashierId && isUuid(cashierId)) {
+    try {
+      const companyId = await currentCompanyId().catch(() => null)
+      if (companyId && isUuid(companyId)) {
+        let query = getTable('pos_shifts')
+          .update({ status: 'closed', closed_at: closedAt } as unknown as never)
+          .eq('company_id', companyId)
+          .eq('cashier_id', cashierId)
+          .eq('status', 'open')
+        if (branchId && isUuid(branchId)) query = query.eq('branch_id', branchId)
+        await query
+      }
+    } catch {
+      /* ignore remote sync error */
+    }
+  }
 }
 
 export async function closePosShiftService(
@@ -1188,6 +1469,23 @@ export async function closePosShiftService(
       updated_at: new Date().toISOString(),
     }
     saveStoredPosShifts(shifts)
+
+    try {
+      const rawSessions = localStorage.getItem('bb_pos_register_sessions')
+      if (rawSessions) {
+        const list = JSON.parse(rawSessions) as Array<Record<string, unknown>>
+        if (Array.isArray(list)) {
+          const updated = list.map((sess) =>
+            sess.id === shift.id
+              ? { ...sess, status: 'closed', closed_at: new Date().toISOString() }
+              : sess
+          )
+          localStorage.setItem('bb_pos_register_sessions', JSON.stringify(updated))
+        }
+      }
+    } catch {
+      /* ignore */
+    }
 
     // Unassign cashier from register
     const registers = getStoredPosRegisters()

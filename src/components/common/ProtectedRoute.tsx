@@ -2,6 +2,7 @@ import { type ReactNode } from 'react'
 import { Navigate, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { ShieldAlert } from 'lucide-react'
 import { branding } from '../../config/branding'
+import { isRouteAllowedForCashier } from '../../config/cashierAccess'
 import { moduleRoutes, navigation } from '../../config/navigation'
 import { permissions } from '../../config/permissions'
 import { useAuthStore } from '../../stores/authStore'
@@ -234,9 +235,14 @@ export function ProtectedRoute({ children }: ProtectedRouteProps) {
       return <Navigate to="/sales/pos" replace />
     }
 
+    const isBlockedByCashierRole =
+      user.role === 'cashier' && !isRouteAllowedForCashier(location.pathname)
     const requiredPermission = getRequiredPermissionForPath(location.pathname)
-    if (requiredPermission && !userPerms.includes(requiredPermission)) {
+    if (isBlockedByCashierRole || (requiredPermission && !userPerms.includes(requiredPermission))) {
       const landingRoute = userPerms.includes(permissions.dashboardView) ? '/dashboard' : '/sales/pos'
+      const restrictionDetail = isBlockedByCashierRole
+        ? 'cashier role restriction'
+        : requiredPermission || 'restricted module'
       return (
         <div
           style={{
@@ -281,7 +287,7 @@ export function ProtectedRoute({ children }: ProtectedRouteProps) {
               Your account does not have permission to access <code>{location.pathname}</code>.
             </p>
             <p style={{ margin: '0 0 20px', fontSize: '12px', color: '#7fa893' }}>
-              Required privilege: <code>{requiredPermission}</code>
+              Required privilege: <code>{restrictionDetail}</code>
             </p>
             <button
               type="button"

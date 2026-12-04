@@ -1,4 +1,5 @@
 import { requireSupabase, throwOnError } from './client'
+import { useAuthStore } from '../stores/authStore'
 import { recordActiveShiftTransactionIfCash } from './shiftService'
 import { isBackendOffline } from '../lib/supabase'
 import { getStoredProductsList } from './products'
@@ -444,6 +445,9 @@ export async function createSalesDraft(
   const branchName = branch?.name || 'Main Flagship Store - Colombo 03'
 
   const allProducts = getStoredProductsList()
+  const activeUser = useAuthStore.getState().user
+  const actorId = header.cashier_id || activeUser?.id || 'user-admin'
+  const actorName = activeUser?.displayName || activeUser?.email || 'Admin'
 
   const invoiceRow: SalesInvoiceRow = {
     id: docId,
@@ -470,12 +474,12 @@ export async function createSalesDraft(
     returned_amount: 0,
     payment_status: balance === 0 ? 'paid' : paid > 0 ? 'partial' : 'unpaid',
     rep_id: header.rep_id || null,
-    cashier_id: 'user-admin',
+    cashier_id: actorId,
     notes: header.notes || null,
     internal_reference: header.internal_reference || null,
     reversal_of_id: null,
     created_at: new Date().toISOString(),
-    created_by: 'user-admin',
+    created_by: actorId,
     posted_at: null,
     held_at: null,
     cancelled_at: null,
@@ -487,7 +491,7 @@ export async function createSalesDraft(
     branch_name: branchName,
     warehouse_name: 'Colombo Central Warehouse',
     location_name: 'Ground Floor Racks A & B',
-    created_user: 'Zaid Mohomed (Admin)',
+    created_user: actorName,
   }
 
   const invoiceItems: SalesInvoiceItemRow[] = items.map((it, idx) => {
@@ -565,7 +569,7 @@ export async function createSalesDraft(
     status: 'posted',
     clearing_status: 'cleared',
     created_at: new Date().toISOString(),
-    created_by: 'user-admin',
+    created_by: actorId,
     posted_at: new Date().toISOString(),
     reversed_at: null,
     reversal_reason: null,
@@ -574,7 +578,7 @@ export async function createSalesDraft(
     branch_name: branchName,
     invoice_number: docNum,
     bank_account_name: null,
-    created_user: 'Admin',
+    created_user: actorName,
   }))
 
   const storedInvoices = getStoredInvoices()

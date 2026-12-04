@@ -22,14 +22,22 @@ import {
   ShieldCheck,
 } from 'lucide-react'
 import { PageHeader } from '../components/common/PageHeader'
+import { useAuthStore } from '../stores/authStore'
 import { useBranchStore } from '../stores/branchStore'
-import { fetchDashboardSummary, type UpcomingPayableCheque } from '../services/dashboardService'
+import {
+  fetchCashierCommissionSummary,
+  fetchDashboardSummary,
+  type UpcomingPayableCheque,
+} from '../services/dashboardService'
 import { transitionCheque } from '../services/bankingService'
 import { listLookup } from '../services/masterData'
 
 export const DashboardPage: React.FC = () => {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
+  const currentUser = useAuthStore((state) => state.user)
+  const userRole = currentUser?.role
+  const isCashier = userRole === 'cashier'
   const branchId = useBranchStore((state) => state.branchId)
   const branchName = useBranchStore((state) => state.branchName)
   const setBranch = useBranchStore((state) => state.setBranch)
@@ -53,6 +61,22 @@ export const DashboardPage: React.FC = () => {
     queryKey: ['executive-dashboard', branchId],
     queryFn: () => fetchDashboardSummary(branchId || undefined),
     refetchInterval: 30000,
+  })
+
+  // Cashier Commission Metrics query (2.5% of personal net posted sales)
+  const { data: cashierCommission, isLoading: isCommissionLoading, refetch: refetchCommission } = useQuery({
+    queryKey: ['cashier-commission', currentUser?.id, currentUser?.email, branchId],
+    queryFn: () =>
+      fetchCashierCommissionSummary({
+        userId: currentUser?.id,
+        userEmail: currentUser?.email,
+        displayName: currentUser?.displayName,
+        branchId: branchId || undefined,
+      }),
+    enabled: isCashier && !!currentUser?.id,
+    staleTime: 0,
+    refetchOnMount: 'always',
+    refetchInterval: 15000,
   })
 
   // Clear payable cheque mutation
@@ -108,7 +132,10 @@ export const DashboardPage: React.FC = () => {
 
             <button
               className="button secondary flex items-center gap-1.5 min-h-[34px] px-3 text-xs font-semibold rounded-xl cursor-pointer"
-              onClick={() => void refetch()}
+              onClick={() => {
+                void refetch()
+                if (isCashier) void refetchCommission()
+              }}
               disabled={isLoading || isRefetching}
               title="Refresh real-time data"
             >
@@ -121,6 +148,122 @@ export const DashboardPage: React.FC = () => {
           </div>
         }
       />
+
+      {/* CASHIER PERSONAL COMMISSION TRACKER (2.5%) */}
+      {isCashier && (
+        <section className="bg-[#061e1c]/90 border border-emerald-500/40 rounded-2xl shadow-xl backdrop-blur-md overflow-hidden">
+          <div className="px-5 py-4 border-b border-[#164e48] bg-[#041917]/90 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <span className="text-[10px] font-bold text-emerald-400 uppercase tracking-widest block">
+                Cashier Performance &amp; Earnings
+              </span>
+              <h2 className="text-base font-bold text-white mt-0.5 flex items-center gap-2">
+                My Sales &amp; Profit — {currentUser?.displayName} ({currentUser?.email})
+              </h2>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => navigate('/sales/pos')}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-[#031413] text-xs font-bold shadow-md transition-colors cursor-pointer"
+            >
+              <PlusCircle size={14} />
+              Make POS Sale
+            </button>
+          </div>
+
+          <div className="p-4 space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="bg-[#041917] border border-[#164e48] rounded-xl p-3.5">
+                <div className="flex items-center justify-between text-[11px] font-semibold text-[#8fa89e] uppercase">
+                  <span>Today&apos;s My Sales</span>
+                  <ReceiptText size={14} className="text-teal-400" />
+                </div>
+                <div className="text-xl font-bold text-white mt-1.5 font-mono">
+                  {isCommissionLoading ? '...' : formatCurrency(cashierCommission?.today_sales || 0)}
+                </div>
+                <div className="text-[11px] text-[#7aa5a0] mt-1">
+                  {cashierCommission?.today_bills_count || 0} posted invoice(s) today
+                </div>
+              </div>
+
+              <div className="bg-emerald-950/35 border border-emerald-500/40 rounded-xl p-3.5">
+                <div className="flex items-center justify-between text-[11px] font-semibold text-emerald-300 uppercase">
+                  <span>Today&apos;s Profit</span>
+                  <BadgeDollarSign size={14} className="text-emerald-400" />
+                </div>
+                <div className="text-xl font-bold text-emerald-300 mt-1.5 font-mono">
+                  {isCommissionLoading ? '...' : formatCurrency(cashierCommission?.today_commission || 0)}
+                </div>
+                <div className="text-[11px] text-emerald-400/80 mt-1">
+                  Earned on today&apos;s net sales
+                </div>
+              </div>
+
+              <div className="bg-teal-950/35 border border-teal-500/40 rounded-xl p-3.5">
+                <div className="flex items-center justify-between text-[11px] font-semibold text-teal-300 uppercase">
+                  <span>Monthly Profit</span>
+                  <ShieldCheck size={14} className="text-teal-400" />
+                </div>
+                <div className="text-xl font-bold text-teal-300 mt-1.5 font-mono">
+                  {isCommissionLoading ? '...' : formatCurrency(cashierCommission?.month_commission || 0)}
+                </div>
+                <div className="text-[11px] text-teal-400/80 mt-1">
+                  All-time: {formatCurrency(cashierCommission?.total_commission || 0)}
+                </div>
+              </div>
+
+              <div className="bg-[#041917] border border-[#164e48] rounded-xl p-3.5">
+                <div className="flex items-center justify-between text-[11px] font-semibold text-[#8fa89e] uppercase">
+                  <span>This Month&apos;s Sales</span>
+                  <TrendingUp size={14} className="text-cyan-400" />
+                </div>
+                <div className="text-xl font-bold text-white mt-1.5 font-mono">
+                  {isCommissionLoading ? '...' : formatCurrency(cashierCommission?.month_sales || 0)}
+                </div>
+                <div className="text-[11px] text-[#7aa5a0] mt-1">
+                  {cashierCommission?.month_bills_count || 0} posted invoice(s) this month
+                </div>
+              </div>
+            </div>
+
+            {cashierCommission && cashierCommission.recent_sales.length > 0 ? (
+              <div className="overflow-x-auto rounded-xl border border-[#164e48]">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-[#041917] text-[11px] font-bold text-[#8fa89e] uppercase tracking-wider border-b border-[#164e48]">
+                      <th className="py-2.5 px-3">Invoice #</th>
+                      <th className="py-2.5 px-3">Date</th>
+                      <th className="py-2.5 px-3">Customer</th>
+                      <th className="py-2.5 px-3 text-right">Net Sale</th>
+                      <th className="py-2.5 px-3 text-right">Profit</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#164e48]/50">
+                    {cashierCommission.recent_sales.map((sale) => (
+                      <tr key={sale.id} className="hover:bg-[#0a2b28]/60">
+                        <td className="py-2 px-3 font-mono font-bold text-white">{sale.invoice_number}</td>
+                        <td className="py-2 px-3 text-[#9ebfb9]">{sale.invoice_date}</td>
+                        <td className="py-2 px-3 text-[#e2f1ef]">{sale.customer_name}</td>
+                        <td className="py-2 px-3 text-right font-mono text-white">
+                          {formatCurrency(sale.net_sale)}
+                        </td>
+                        <td className="py-2 px-3 text-right font-mono font-bold text-emerald-300">
+                          {formatCurrency(sale.commission_amount)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div className="rounded-xl border border-dashed border-[#164e48] bg-[#041917]/60 p-4 text-center text-xs text-[#8fa89e]">
+                No posted POS sales recorded under <strong>{currentUser?.email}</strong> yet. Process a sale in POS Billing to start accruing your daily profit.
+              </div>
+            )}
+          </div>
+        </section>
+      )}
 
       {/* TOP 5 KPI SUMMARY CARDS (5-COLUMN GRID) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
@@ -160,7 +303,7 @@ export const DashboardPage: React.FC = () => {
 
         {/* Card 2: Day Book Balance */}
         <div
-          onClick={() => navigate('/finance/journals')}
+          onClick={() => navigate(isCashier ? '/finance/general-ledger' : '/finance/journals')}
           className="bg-[#061e1c]/80 border border-[#164e48] rounded-2xl p-4 shadow-lg backdrop-blur-md relative overflow-hidden group hover:border-emerald-400/50 cursor-pointer flex flex-col justify-between min-h-[142px] transition-all"
         >
           <div className="absolute top-0 right-0 w-24 h-24 bg-emerald-500/10 rounded-full blur-2xl -mr-6 -mt-6 pointer-events-none" />
@@ -194,7 +337,7 @@ export const DashboardPage: React.FC = () => {
 
         {/* Card 3: Day Sales */}
         <div
-          onClick={() => navigate('/sales/invoices')}
+          onClick={() => navigate(isCashier ? '/sales/pos' : '/sales/invoices')}
           className="bg-[#061e1c]/80 border border-[#164e48] rounded-2xl p-4 shadow-lg backdrop-blur-md relative overflow-hidden group hover:border-teal-400/50 cursor-pointer flex flex-col justify-between min-h-[142px] transition-all"
         >
           <div className="absolute top-0 right-0 w-24 h-24 bg-teal-500/10 rounded-full blur-2xl -mr-6 -mt-6 pointer-events-none" />
@@ -228,7 +371,7 @@ export const DashboardPage: React.FC = () => {
 
         {/* Card 4: Petty Cash Balance */}
         <div
-          onClick={() => navigate('/banking/petty-cash')}
+          onClick={() => navigate('/finance/petty-cash')}
           className="bg-[#061e1c]/80 border border-[#164e48] rounded-2xl p-4 shadow-lg backdrop-blur-md relative overflow-hidden group hover:border-amber-400/50 cursor-pointer flex flex-col justify-between min-h-[142px] transition-all"
         >
           <div className="absolute top-0 right-0 w-24 h-24 bg-amber-500/10 rounded-full blur-2xl -mr-6 -mt-6 pointer-events-none" />
@@ -262,7 +405,7 @@ export const DashboardPage: React.FC = () => {
 
         {/* Card 5: Expiry Counter */}
         <div
-          onClick={() => navigate('/inventory/current-stock')}
+          onClick={() => navigate(isCashier ? '/reports/inventory-reports' : '/inventory/current-stock')}
           className="bg-[#061e1c]/80 border border-[#164e48] rounded-2xl p-4 shadow-lg backdrop-blur-md relative overflow-hidden group hover:border-rose-400/50 cursor-pointer flex flex-col justify-between min-h-[142px] transition-all"
         >
           <div className="absolute top-0 right-0 w-24 h-24 bg-rose-500/10 rounded-full blur-2xl -mr-6 -mt-6 pointer-events-none" />
@@ -450,7 +593,7 @@ export const DashboardPage: React.FC = () => {
 
             {/* Action 2: Barcode Generator */}
             <div
-              onClick={() => navigate('/inventory/generate-barcode')}
+              onClick={() => navigate(isCashier ? '/extras/barcode-labels' : '/inventory/generate-barcode')}
               className="flex items-center gap-3 p-3 bg-[#041917] hover:bg-[#0c312e] border border-[#164e48] hover:border-teal-400/50 rounded-xl cursor-pointer transition-all group"
             >
               <div className="w-10 h-10 rounded-xl bg-teal-950/80 border border-teal-500/30 text-teal-400 flex items-center justify-center flex-shrink-0 group-hover:scale-105 transition-transform">
@@ -480,18 +623,20 @@ export const DashboardPage: React.FC = () => {
               </div>
             </div>
 
-            {/* Action 4: Journal & Day Book */}
+            {/* Action 4: Journal / General Ledger */}
             <div
-              onClick={() => navigate('/finance/journals')}
+              onClick={() => navigate(isCashier ? '/finance/general-ledger' : '/finance/journals')}
               className="flex items-center gap-3 p-3 bg-[#041917] hover:bg-[#0c312e] border border-[#164e48] hover:border-teal-400/50 rounded-xl cursor-pointer transition-all group"
             >
               <div className="w-10 h-10 rounded-xl bg-emerald-950/80 border border-emerald-500/30 text-emerald-400 flex items-center justify-center flex-shrink-0 group-hover:scale-105 transition-transform">
                 <BookOpen size={18} />
               </div>
               <div>
-                <strong className="block text-xs font-bold text-white">Journal & Day Book</strong>
+                <strong className="block text-xs font-bold text-white">
+                  {isCashier ? 'General Ledger' : 'Journal & Day Book'}
+                </strong>
                 <small className="block text-[10px] text-[#8fa89e] mt-0.5">
-                  Debit/Credit entries
+                  {isCashier ? 'Ledger postings & balances' : 'Debit/Credit entries'}
                 </small>
               </div>
             </div>
