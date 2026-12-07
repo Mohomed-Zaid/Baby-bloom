@@ -367,7 +367,7 @@ async function fetchCompanyIdentityMaps(companyId: string): Promise<{
   }
 
   const [profilesRes, staffRes, branchesRes] = await Promise.allSettled([
-    getTable('profiles').select('id, full_name, email').eq('company_id', companyId).limit(500),
+    getTable('profiles').select('id, full_name, username').eq('company_id', companyId).limit(500),
     getTable('staff_profiles')
       .select('id, user_id, first_name, last_name, email, staff_code')
       .eq('company_id', companyId)
@@ -379,9 +379,9 @@ async function fetchCompanyIdentityMaps(companyId: string): Promise<{
     for (const row of profilesRes.value.data) {
       const id = String(row.id || '')
       if (!id) continue
-      const email = String(row.email || '')
-      const fullName = String(row.full_name || '').trim() || email || `User (${id.slice(0, 8)})`
-      profileMap.set(id, { id, full_name: fullName, email })
+      const username = String(row.username || '').trim()
+      const fullName = String(row.full_name || '').trim() || username || `User (${id.slice(0, 8)})`
+      profileMap.set(id, { id, full_name: fullName, email: username.includes('@') ? username : '' })
     }
   }
 

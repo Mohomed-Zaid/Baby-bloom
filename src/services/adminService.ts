@@ -739,32 +739,39 @@ export async function fetchStaffUsersForPrivilegeMatrix(): Promise<
           }
         }
 
-        // Also query registered Supabase user profiles (e.g. cashier@gmail.com)
+        // Also query registered Supabase user profiles (e.g. cashier@gmail.com / casher@gmail.com)
         const { data: profileList } = await client
           .from('profiles')
-          .select('id, full_name, email')
+          .select('id, full_name, username')
 
         if (profileList && profileList.length > 0) {
-          profileList.forEach((p: { id: string; full_name?: string | null; email?: string | null }) => {
-            const pEmail = (p.email || '').trim().toLowerCase()
+          profileList.forEach((p: { id: string; full_name?: string | null; username?: string | null }) => {
+            const pUsername = (p.username || '').trim().toLowerCase()
             const alreadyPresent = staffItems.some(
-              (item) => item.value === p.id || (pEmail !== '' && (item.email || '').trim().toLowerCase() === pEmail)
+              (item) =>
+                item.value === p.id ||
+                (pUsername !== '' && (item.email || '').trim().toLowerCase().startsWith(`${pUsername}@`))
             )
             if (!alreadyPresent) {
-              const roleLabel = isCashierEmail(pEmail)
+              const looksCashier =
+                pUsername.startsWith('casher') ||
+                pUsername.startsWith('cashier') ||
+                (p.full_name || '').toLowerCase().includes('cashier') ||
+                (p.full_name || '').toLowerCase().includes('casher')
+              const roleLabel = looksCashier
                 ? 'Cashier'
-                : isAdminEmail(pEmail)
+                : pUsername.startsWith('admin') || pUsername === 'babybloom'
                 ? 'System Administrator'
                 : 'Staff'
-              const fullName = (p.full_name || '').trim() || (isCashierEmail(pEmail) ? 'Cashier' : pEmail.split('@')[0] || 'User')
+              const fullName = (p.full_name || '').trim() || (looksCashier ? 'Cashier' : pUsername || 'User')
               staffItems.push({
                 value: p.id,
-                label: `${fullName} (${pEmail || p.id.slice(0, 8)} - ${roleLabel})`,
+                label: `${fullName} (${pUsername || p.id.slice(0, 8)} - ${roleLabel})`,
                 fullName,
-                code: isCashierEmail(pEmail) ? 'CSH-01' : undefined,
+                code: looksCashier ? 'CSH-01' : undefined,
                 designation: roleLabel,
                 branchName: 'Main Store',
-                email: p.email || undefined,
+                email: pUsername.includes('@') ? pUsername : undefined,
               })
             }
           })

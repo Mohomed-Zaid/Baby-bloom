@@ -53,6 +53,7 @@ import {
   resolveUserRoleForAuth,
 } from '../services/adminService'
 import { listBranches, DEFAULT_INITIAL_BRANCHES } from '../services/branches'
+import { resetCompanyIdCache } from '../services/masterData'
 import { colomboNow } from '../lib/dates'
 import type { AuthUser } from '../types/auth'
 import type { Branch } from '../types/domain'
@@ -245,6 +246,16 @@ export const LoginPage: React.FC = () => {
           ? Object.values(permissions)
           : []
 
+        // Reset cached company ID across account switches & self-provision Cashier accounts
+        resetCompanyIdCache()
+        if (isCashierEmail) {
+          try {
+            await supabase.rpc('ensure_current_cashier_provisioned' as never)
+          } catch {
+            // ignore if migration 51 is not yet deployed
+          }
+        }
+
         // Fetch user's profile from Supabase profiles table
         let displayName = isBabyBloom
           ? 'babybloom'
@@ -255,7 +266,7 @@ export const LoginPage: React.FC = () => {
         try {
           const { data: rawProfile } = await supabase
             .from('profiles')
-            .select('id, full_name, email, default_branch_id, status')
+            .select('id, full_name, username, default_branch_id, status')
             .eq('id', authUser.id)
             .maybeSingle()
 
@@ -403,6 +414,14 @@ export const LoginPage: React.FC = () => {
         // Immediate sign in if auto-confirm is enabled in Supabase
         const isAdmin = checkAdminEmail(cleanEmail)
         const isCashier = !isAdmin && checkCashierEmail(cleanEmail)
+        resetCompanyIdCache()
+        if (isCashier) {
+          try {
+            await supabase.rpc('ensure_current_cashier_provisioned' as never)
+          } catch {
+            // ignore if migration 51 is not yet deployed
+          }
+        }
         const fallbackPerms = isCashier
           ? [...CASHIER_PERMISSION_KEYS]
           : isAdmin

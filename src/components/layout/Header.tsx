@@ -1,13 +1,14 @@
 import { useEffect, useState } from 'react'
 import { Bell, Clock, Expand, Home, LogOut, Menu, RefreshCw, ShieldCheck, UserRound, Wallet } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { supabase } from '../../lib/supabase'
 import { useAuthStore } from '../../stores/authStore'
 import { useBranchStore } from '../../stores/branchStore'
 import { useUiStore } from '../../stores/uiStore'
 import { fetchActiveShiftSession } from '../../services/shiftService'
 import { fetchCashierOpenShift } from '../../services/adminService'
+import { resetCompanyIdCache } from '../../services/masterData'
 import { logLogoutEvent } from '../../services/auditService'
 
 function useShiftTimer(openedAt?: string | null) {
@@ -32,6 +33,7 @@ function useShiftTimer(openedAt?: string | null) {
 
 export function Header() {
   const navigate = useNavigate()
+  const queryClient = useQueryClient()
   const branchId = useBranchStore((state) => state.branchId)
   const branchName = useBranchStore((state) => state.branchName)
   const staffName = useAuthStore((state) => state.user?.displayName)
@@ -73,6 +75,8 @@ export function Header() {
       }
     }
     sessionStorage.setItem('bb_logged_out', 'true')
+    resetCompanyIdCache()
+    queryClient.clear()
     clearUser()
     clearBranch()
     navigate('/login', { replace: true })

@@ -68,6 +68,43 @@ const DEFAULT_AREAS = [
   'Hambantota', 'Ratnapura', 'Mount Lavinia', 'Dickwella'
 ]
 
+interface CustomerNotesMeta {
+  nick_name?: string
+  nic?: string
+  area?: string
+  join_date?: string
+  payment_plan?: string
+  discount_level?: string
+  dealer_code?: string
+  sales_rep_id?: string
+  sales_rep_name?: string
+  vat_no?: string
+  vat_percentage?: number
+}
+
+const STORAGE_KEY_LOCAL_CUSTOMERS = 'bb_local_customers_v1'
+
+function getStoredLocalCustomers(): Customer[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_LOCAL_CUSTOMERS)
+    if (raw) {
+      const parsed = JSON.parse(raw)
+      if (Array.isArray(parsed)) return parsed as Customer[]
+    }
+  } catch {
+    /* ignore malformed cache */
+  }
+  return []
+}
+
+function saveStoredLocalCustomers(items: Customer[]) {
+  try {
+    localStorage.setItem(STORAGE_KEY_LOCAL_CUSTOMERS, JSON.stringify(items))
+  } catch {
+    /* ignore storage quota errors */
+  }
+}
+
 export function CustomersPage() {
   const queryClient = useQueryClient()
   const branchId = useBranchStore((s) => s.branchId)
@@ -103,7 +140,13 @@ export function CustomersPage() {
   })
 
   function getMockCustomersPage(search: string, p: number, ps: number) {
-    let list = [...MOCK_CUSTOMERS] as unknown as Customer[]
+    const localSaved = getStoredLocalCustomers()
+    const seenIds = new Set(localSaved.map((c) => c.id))
+    const mergedMock = [
+      ...localSaved,
+      ...(MOCK_CUSTOMERS as unknown as Customer[]).filter((c) => !seenIds.has(c.id)),
+    ].filter((c) => c.is_active !== false)
+    let list = mergedMock
     if (search.trim()) {
       const s = search.trim().toLowerCase()
       list = list.filter(c =>
@@ -148,17 +191,21 @@ export function CustomersPage() {
 
         const { data, error, count } = await query
         if (!error && data) {
-          const rows = data.map((c: any) => {
-            let meta: Record<string, any> = {}
+          const rows = data.map((c: Record<string, unknown>) => {
+            let meta: CustomerNotesMeta = {}
             try {
-              if (c.notes && c.notes.startsWith('{')) meta = JSON.parse(c.notes)
-            } catch { }
+              const notesStr = typeof c.notes === 'string' ? c.notes : ''
+              if (notesStr.startsWith('{')) meta = JSON.parse(notesStr) as CustomerNotesMeta
+            } catch {
+              /* ignore malformed customer notes JSON */
+            }
+            const createdAtStr = typeof c.created_at === 'string' ? c.created_at : ''
             return {
               ...c,
               nick_name: meta.nick_name || c.contact_person || '',
               nic: meta.nic || '',
               area: c.city || meta.area || '',
-              join_date: meta.join_date || (c.created_at ? c.created_at.split('T')[0] : ''),
+              join_date: meta.join_date || (createdAtStr ? createdAtStr.split('T')[0] : ''),
               payment_plan: meta.payment_plan || 'None',
               discount_level: meta.discount_level || 'none',
               dealer_code: meta.dealer_code || '',
@@ -168,9 +215,22 @@ export function CustomersPage() {
               vat_percentage: meta.vat_percentage ?? 0,
             }
           })
+          const remoteRows = rows as unknown as Customer[]
+          const remoteIds = new Set(remoteRows.map((r) => r.id))
+          const extraLocal = getStoredLocalCustomers().filter((c) => {
+            if (remoteIds.has(c.id) || c.is_active === false) return false
+            if (!appliedSearch.trim()) return true
+            const s = appliedSearch.trim().toLowerCase()
+            return (
+              c.name.toLowerCase().includes(s) ||
+              c.customer_code.toLowerCase().includes(s) ||
+              (c.phone && c.phone.toLowerCase().includes(s)) ||
+              (c.address && c.address.toLowerCase().includes(s))
+            )
+          })
           return {
-            rows: rows as unknown as Customer[],
-            count: count ?? rows.length,
+            rows: [...extraLocal, ...remoteRows],
+            count: (count ?? remoteRows.length) + extraLocal.length,
           }
         }
       } catch {
@@ -205,10 +265,12 @@ export function CustomersPage() {
   const handleOpenEdit = (customer: Customer) => {
     setIsEditing(true)
     setModalError(null)
-    let meta: Record<string, any> = {}
+    let meta: CustomerNotesMeta = {}
     try {
-      if (customer.notes && customer.notes.startsWith('{')) meta = JSON.parse(customer.notes)
-    } catch { }
+      if (customer.notes && customer.notes.startsWith('{')) meta = JSON.parse(customer.notes) as CustomerNotesMeta
+    } catch {
+      /* ignore malformed customer notes JSON */
+    }
 
     setFormData({
       id: customer.id,
@@ -278,13 +340,15 @@ export function CustomersPage() {
       const supabase = requireSupabase()
       const session = (await supabase.auth.getSession()).data.session
 
-      // In offline or demo/unauthenticated mode, update mock data directly
-      if (isBackendOffline() || !session) {
-        if (isEditing && formData.id) {
-          const idx = MOCK_CUSTOMERS.findIndex(c => c.id === formData.id)
-          if (idx >= 0 && MOCK_CUSTOMERS[idx]) {
-            MOCK_CUSTOMERS[idx] = {
-              ...MOCK_CUSTOMERS[idx],
+      const saveLocalCustomer = (customerId?: string) => {
+        const custCode =
+          formData.customer_code.trim() || `CUST-${Math.floor(1000 + Math.random() * 9000)}`
+        const existingLocal = getStoredLocalCustomers()
+        if (isEditing && customerId) {
+          const mockIdx = MOCK_CUSTOMERS.findIndex((c) => c.id === customerId)
+          if (mockIdx >= 0 && MOCK_CUSTOMERS[mockIdx]) {
+            MOCK_CUSTOMERS[mockIdx] = {
+              ...MOCK_CUSTOMERS[mockIdx],
               name: formData.name.trim(),
               phone: formData.phone.trim() || '',
               email: formData.email.trim() || '',
@@ -293,39 +357,116 @@ export function CustomersPage() {
               is_active: formData.is_active,
             }
           }
-        } else {
-          MOCK_CUSTOMERS.unshift({
-            id: `cust-${Date.now()}`,
-            customer_code: formData.customer_code.trim() || `CUST-${Math.floor(1000 + Math.random() * 9000)}`,
-            name: formData.name.trim(),
-            phone: formData.phone.trim() || '',
-            email: formData.email.trim() || '',
-            address: formData.address.trim() || '',
-            credit_limit: Number(formData.credit_limit || 0),
-            current_balance: 0,
-            is_active: formData.is_active,
-          })
+          const localIdx = existingLocal.findIndex((c) => c.id === customerId)
+          if (localIdx >= 0 && existingLocal[localIdx]) {
+            existingLocal[localIdx] = {
+              ...existingLocal[localIdx]!,
+              ...(payload as Partial<Customer>),
+              customer_code: custCode,
+              updated_at: new Date().toISOString(),
+            }
+            saveStoredLocalCustomers(existingLocal)
+          }
+          return
         }
+
+        const newId = customerId || `cust-${Date.now()}`
+        const localCustomer = {
+          id: newId,
+          company_id: 'company-babybloom',
+          branch_id: branchId || 'branch-colombo',
+          customer_code: custCode,
+          name: formData.name.trim(),
+          contact_person: formData.nick_name.trim() || null,
+          phone: formData.phone.trim() || null,
+          alternate_phone: formData.alternate_phone.trim() || null,
+          address: formData.address.trim() || null,
+          city: formData.area.trim() || null,
+          email: formData.email.trim() || null,
+          customer_type:
+            formData.customer_type === 'wholesale'
+              ? 'wholesale'
+              : formData.customer_type === 'dealer'
+                ? 'dealer'
+                : 'retail',
+          tax_number: formData.vat_no.trim() || null,
+          credit_limit: Number(formData.credit_limit || 0),
+          credit_days: Number(formData.credit_days || 0),
+          opening_balance: 0,
+          opening_balance_type: 'debit',
+          price_level: 'retail',
+          sms_enabled: false,
+          notes: JSON.stringify(extraMeta),
+          is_active: formData.is_active,
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+          nick_name: formData.nick_name.trim(),
+          nic: formData.nic.trim(),
+          area: formData.area.trim(),
+          join_date: formData.join_date,
+          payment_plan: formData.payment_plan,
+          discount_level: formData.discount_level,
+          dealer_code: formData.dealer_code.trim(),
+          sales_rep_id: formData.sales_rep_id,
+          sales_rep_name: formData.sales_rep_name,
+          vat_no: formData.vat_no.trim(),
+          vat_percentage: Number(formData.vat_percentage || 0),
+        } as unknown as Customer
+        saveStoredLocalCustomers([localCustomer, ...existingLocal])
+
+        MOCK_CUSTOMERS.unshift({
+          id: newId,
+          customer_code: custCode,
+          name: formData.name.trim(),
+          phone: formData.phone.trim() || '',
+          email: formData.email.trim() || '',
+          address: formData.address.trim() || '',
+          credit_limit: Number(formData.credit_limit || 0),
+          current_balance: 0,
+          is_active: formData.is_active,
+        })
+      }
+
+      // In offline or demo/unauthenticated mode, save locally directly
+      if (isBackendOffline() || !session) {
+        saveLocalCustomer(formData.id)
         return
       }
 
+      const isUuid = (v?: string | null) =>
+        !!v && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v)
+
       // Live Supabase update/insert
       if (isEditing && formData.id) {
+        if (!isUuid(formData.id)) {
+          saveLocalCustomer(formData.id)
+          return
+        }
         const { error } = await supabase
           .from('customers')
           .update(payload as never)
           .eq('id', formData.id)
         throwOnError(error)
       } else {
-        const companyId = await currentCompanyId()
-        const isUuid = (v?: string | null) =>
-          !!v && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v)
+        let companyId = await currentCompanyId().catch(() => '')
+        if (!isUuid(companyId)) {
+          const { data: profileRow } = await supabase
+            .from('profiles')
+            .select('company_id, default_branch_id')
+            .eq('id', session.user.id)
+            .maybeSingle()
+          const pr = profileRow as unknown as { company_id?: string; default_branch_id?: string } | null
+          if (pr?.company_id && isUuid(pr.company_id)) {
+            companyId = pr.company_id
+          }
+        }
+
         let effectiveBranchId = isUuid(branchId) ? branchId! : ''
-        if (!effectiveBranchId) {
+        if (!effectiveBranchId && isUuid(companyId)) {
           const { data: firstBranch } = await supabase
             .from('branches')
             .select('id')
-            .eq('is_active', true)
+            .eq('company_id', companyId)
             .order('name')
             .limit(1)
             .maybeSingle()
@@ -334,9 +475,25 @@ export function CustomersPage() {
             effectiveBranchId = fb.id
           }
         }
-        if (!companyId || !effectiveBranchId) {
-          throw new Error('Active Company and Branch required to register customer')
+        if (!effectiveBranchId) {
+          const { data: ubaRow } = await supabase
+            .from('user_branch_access')
+            .select('branch_id')
+            .eq('user_id', session.user.id)
+            .limit(1)
+            .maybeSingle()
+          const uba = ubaRow as unknown as { branch_id?: string } | null
+          if (uba?.branch_id && isUuid(uba.branch_id)) {
+            effectiveBranchId = uba.branch_id
+          }
         }
+
+        // If account is not yet linked to a DB company/branch UUID, register cleanly in local customer storage
+        if (!isUuid(companyId) || !isUuid(effectiveBranchId)) {
+          saveLocalCustomer()
+          return
+        }
+
         const insertPayload = {
           ...payload,
           company_id: companyId,
@@ -350,7 +507,14 @@ export function CustomersPage() {
         const { error } = await supabase
           .from('customers')
           .insert(insertPayload as never)
-        throwOnError(error)
+        if (error) {
+          const msg = error.message?.toLowerCase() || ''
+          if (msg.includes('row-level security') || msg.includes('foreign key')) {
+            saveLocalCustomer()
+            return
+          }
+          throwOnError(error)
+        }
       }
     },
     onSuccess: () => {
@@ -369,11 +533,13 @@ export function CustomersPage() {
     mutationFn: async (customerId: string) => {
       const supabase = requireSupabase()
       const session = (await supabase.auth.getSession()).data.session
-      if (isBackendOffline() || !session) {
+      if (isBackendOffline() || !session || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(customerId)) {
         const idx = MOCK_CUSTOMERS.findIndex(c => c.id === customerId)
         if (idx >= 0 && MOCK_CUSTOMERS[idx]) {
           MOCK_CUSTOMERS[idx].is_active = false
         }
+        const existingLocal = getStoredLocalCustomers().filter((c) => c.id !== customerId)
+        saveStoredLocalCustomers(existingLocal)
         return
       }
       const { error } = await supabase

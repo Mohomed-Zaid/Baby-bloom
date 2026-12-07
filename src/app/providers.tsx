@@ -5,6 +5,7 @@ import { useBranchStore } from '../stores/branchStore'
 import { supabase } from '../lib/supabase'
 import { permissions } from '../config/permissions'
 import { MOCK_BRANCHES } from '../services/mockData'
+import { resetCompanyIdCache } from '../services/masterData'
 import {
   CASHIER_PERMISSION_KEYS,
   getEffectivePermissionsForUser,
@@ -58,10 +59,18 @@ function AuthBootstrap() {
     }
 
     const hydrate = async (userId: string, email: string) => {
+      resetCompanyIdCache()
       const normalizedEmail = email.toLowerCase().trim()
       const isBabyBloom = normalizedEmail === 'babybloom@gmail.com'
       const isAdminEmail = checkAdminEmail(normalizedEmail)
       const isCashierEmail = !isAdminEmail && checkCashierEmail(normalizedEmail)
+      if (isCashierEmail) {
+        try {
+          await client.rpc('ensure_current_cashier_provisioned' as never)
+        } catch {
+          // ignore if migration 51 is not yet deployed
+        }
+      }
       const fallbackPerms = isCashierEmail
         ? [...CASHIER_PERMISSION_KEYS]
         : isAdminEmail
@@ -80,7 +89,7 @@ function AuthBootstrap() {
       try {
         const { data: rawProfile } = await client
           .from('profiles')
-          .select('id, full_name, email, default_branch_id, status')
+          .select('id, full_name, username, default_branch_id, status')
           .eq('id', userId)
           .maybeSingle()
 

@@ -2,14 +2,18 @@ import type { Vendor, VendorMember } from '../types/domain'
 import { requireSupabase } from './client'
 import { currentCompanyId } from './masterData'
 import { isBackendOffline } from '../lib/supabase'
+import { useBranchStore } from '../stores/branchStore'
 import { MOCK_VENDORS, MOCK_BRANCHES } from './mockData'
 
 const safe = (v: string) => v.replaceAll(',', ' ').replaceAll('%', '\\%')
+const isUuid = (v?: string | null): boolean =>
+  typeof v === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v)
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const db = () => requireSupabase() as any
 
 const STORAGE_KEY = 'bb_vendors_list'
+const LOCAL_CUSTOM_VENDORS_KEY = 'bb_custom_vendors_v1'
 
 export interface CreateVendorInput {
   vendor_code?: string
@@ -35,7 +39,9 @@ function getStoredVendorsList(): Vendor[] {
       const parsed = JSON.parse(raw)
       if (Array.isArray(parsed) && parsed.length > 0) return parsed as Vendor[]
     }
-  } catch { }
+  } catch {
+    /* ignore malformed stored vendors */
+  }
 
   const defaultBranchId = MOCK_BRANCHES[0]?.id ?? 'colombo-main'
   return MOCK_VENDORS.map((v, i) => ({
@@ -73,15 +79,41 @@ function getStoredVendorsList(): Vendor[] {
 function saveStoredVendorsList(list: Vendor[]) {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(list))
-  } catch { }
+  } catch {
+    /* ignore localStorage quota errors */
+  }
 }
 
-const mapVendorRow = (v: Record<string, unknown>): Vendor => {
+function getCustomLocalVendors(): Vendor[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_CUSTOM_VENDORS_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw)
+      if (Array.isArray(parsed)) return (parsed as Vendor[]).filter((v) => !v.deleted_at)
+    }
+  } catch {
+    /* ignore malformed custom vendor cache */
+  }
+  return []
+}
+
+function saveCustomLocalVendor(vendor: Vendor): void {
+  const existing = getCustomLocalVendors().filter((v) => v.id !== vendor.id)
+  try {
+    localStorage.setItem(LOCAL_CUSTOM_VENDORS_KEY, JSON.stringify([vendor, ...existing]))
+  } catch {
+    /* ignore quota errors */
+  }
+}
+
+export const mapVendorRow = (v: Record<string, unknown>): Vendor => {
   let meta: Record<string, unknown> = {}
   if (typeof v.notes === 'string' && v.notes.startsWith('{')) {
     try {
       meta = JSON.parse(v.notes) as Record<string, unknown>
-    } catch { }
+    } catch {
+      /* ignore malformed vendor notes JSON */
+    }
   }
 
   return {
@@ -89,6 +121,12 @@ const mapVendorRow = (v: Record<string, unknown>): Vendor => {
     cheque_draw_name: (meta.cheque_draw_name as string) || (v.cheque_draw_name as string) || null,
     become_customer: meta.become_customer !== undefined ? Boolean(meta.become_customer) : (v.become_customer !== undefined ? Boolean(v.become_customer) : false),
     due_days: Number(meta.due_days ?? v.credit_days ?? 0),
+    business_type: (meta.business_type as string) || (v.business_type as string) || undefined,
+    members: Array.isArray(meta.members)
+      ? (meta.members as VendorMember[])
+      : Array.isArray(v.members)
+        ? (v.members as VendorMember[])
+        : undefined,
   }
 }
 
@@ -117,7 +155,12 @@ export async function listVendors(branchId?: string): Promise<Vendor[]> {
     if (branchId && branchId !== 'all') query = query.eq('branch_id', branchId)
     const { data, error } = await query
     if (!error && data && Array.isArray(data)) {
-      return (data as Array<Record<string, unknown>>).map(mapVendorRow)
+      const remoteVendors = (data as Array<Record<string, unknown>>).map(mapVendorRow)
+      const remoteIds = new Set(remoteVendors.map((v) => v.id))
+      const extraLocal = getCustomLocalVendors().filter(
+        (v) => !remoteIds.has(v.id) && (!branchId || branchId === 'all' || !v.branch_id || v.branch_id === branchId)
+      )
+      return [...extraLocal, ...remoteVendors]
     }
   } catch {
     // fallback
@@ -189,9 +232,28 @@ export async function listVendorsPaginated(params: {
 
     const { data, error, count } = await query
     if (!error && data && Array.isArray(data)) {
+      const remoteRows = (data as Array<Record<string, unknown>>).map(mapVendorRow)
+      const remoteIds = new Set(remoteRows.map((r) => r.id))
+      const extraLocal = getCustomLocalVendors().filter((v) => {
+        if (remoteIds.has(v.id)) return false
+        if (params.status === 'active' && v.status !== 'active') return false
+        if (params.status === 'inactive' && v.status !== 'inactive') return false
+        if (params.search?.trim()) {
+          const q = params.search.trim().toLowerCase()
+          return (
+            v.vendor_code.toLowerCase().includes(q) ||
+            v.name.toLowerCase().includes(q) ||
+            (v.phone && v.phone.toLowerCase().includes(q)) ||
+            (v.email && v.email.toLowerCase().includes(q)) ||
+            (v.address && v.address.toLowerCase().includes(q))
+          )
+        }
+        return true
+      })
+      const mergedRows = page === 1 ? [...extraLocal, ...remoteRows] : remoteRows
       return {
-        rows: (data as Array<Record<string, unknown>>).map(mapVendorRow),
-        count: count ?? data.length,
+        rows: mergedRows,
+        count: (count ?? remoteRows.length) + extraLocal.length,
       }
     }
   } catch {
@@ -202,7 +264,7 @@ export async function listVendorsPaginated(params: {
 }
 
 export async function getVendor(id: string): Promise<Vendor> {
-  const localList = getStoredVendorsList()
+  const localList = [...getCustomLocalVendors(), ...getStoredVendorsList()]
   const match = localList.find((v) => v.id === id)
 
   if (isBackendOffline()) {
@@ -249,23 +311,62 @@ export async function createVendor(input: CreateVendorInput): Promise<Vendor> {
   let companyId: string | null = null
   let userDefaultBranch: string | null = null
 
-  if (currentUserId) {
+  if (currentUserId && !isBackendOffline()) {
     try {
       const { data: profile } = await supabase
         .from('profiles')
         .select('company_id, default_branch_id')
         .eq('id', currentUserId)
         .maybeSingle()
-      companyId = profile?.company_id ?? null
-      userDefaultBranch = profile?.default_branch_id ?? null
-    } catch { }
+      companyId = (profile?.company_id as string | null) ?? null
+      userDefaultBranch = (profile?.default_branch_id as string | null) ?? null
+    } catch {
+      /* ignore profile lookup failure */
+    }
   }
 
-  if (!companyId) {
-    companyId = await currentCompanyId()
+  if (!isUuid(companyId)) {
+    companyId = await currentCompanyId().catch(() => 'company-babybloom')
   }
 
-  const branchId = input.branch_id || userDefaultBranch || defaultBranchId
+  const storeBranchId = useBranchStore.getState().branchId
+  let resolvedBranchId = [input.branch_id, storeBranchId, userDefaultBranch].find((id) => isUuid(id)) || ''
+
+  if (!isBackendOffline() && session && isUuid(companyId) && !resolvedBranchId) {
+    try {
+      const { data: uba } = await supabase
+        .from('user_branch_access')
+        .select('branch_id')
+        .eq('user_id', currentUserId)
+        .eq('company_id', companyId)
+        .limit(1)
+        .maybeSingle()
+      if (uba?.branch_id && isUuid(uba.branch_id as string)) {
+        resolvedBranchId = uba.branch_id as string
+      }
+    } catch {
+      /* ignore uba lookup */
+    }
+  }
+
+  if (!isBackendOffline() && session && isUuid(companyId) && !resolvedBranchId) {
+    try {
+      const { data: firstBranch } = await supabase
+        .from('branches')
+        .select('id')
+        .eq('company_id', companyId)
+        .order('name')
+        .limit(1)
+        .maybeSingle()
+      if (firstBranch?.id && isUuid(firstBranch.id as string)) {
+        resolvedBranchId = firstBranch.id as string
+      }
+    } catch {
+      /* ignore branch lookup */
+    }
+  }
+
+  const branchId = resolvedBranchId || input.branch_id || storeBranchId || userDefaultBranch || defaultBranchId
 
   const extraMeta = {
     cheque_draw_name: input.cheque_draw_name?.trim() || undefined,
@@ -277,7 +378,7 @@ export async function createVendor(input: CreateVendorInput): Promise<Vendor> {
 
   const newVendor: Vendor = {
     id: `vend-${Date.now()}`,
-    company_id: companyId,
+    company_id: companyId || 'company-babybloom',
     branch_id: branchId,
     vendor_code: code,
     name: input.name.trim(),
@@ -304,20 +405,23 @@ export async function createVendor(input: CreateVendorInput): Promise<Vendor> {
     cheque_draw_name: input.cheque_draw_name?.trim() || null,
     become_customer: input.become_customer ?? false,
     due_days: input.due_days ?? 0,
+    business_type: input.business_type?.trim() || undefined,
+    members: input.members ?? [],
   }
 
-  // Attempt live Supabase insert if online and session exists
-  if (!isBackendOffline() && session) {
+  // Attempt live Supabase insert only when valid DB company & branch UUIDs exist
+  if (!isBackendOffline() && session && isUuid(companyId) && isUuid(branchId)) {
     try {
-      // Valid columns of public.vendors ONLY
       const payload: Record<string, unknown> = {
         company_id: companyId,
         branch_id: branchId,
         vendor_code: code,
         name: input.name.trim(),
-        address: input.address?.trim() || null,
+        contact_person: input.members?.[0]?.name || null,
         phone: input.phone?.trim() || null,
+        alternate_phone: input.members?.[0]?.phone || null,
         email: input.email?.trim() || null,
+        address: input.address?.trim() || null,
         status: input.status ?? 'active',
         credit_days: input.due_days ?? 0,
         notes: JSON.stringify(extraMeta),
@@ -335,13 +439,29 @@ export async function createVendor(input: CreateVendorInput): Promise<Vendor> {
         saveStoredVendorsList([created, ...localList.filter((v) => v.id !== created.id)])
         return created
       }
+
+      // If auto-generated vendor_code collided in DB, retry once with a unique timestamp code
+      if (error && !input.vendor_code?.trim() && String(error.code || '') === '23505') {
+        const retryCode = `V-${Date.now().toString().slice(-6)}`
+        const retry = await supabase
+          .from('vendors')
+          .insert({ ...payload, vendor_code: retryCode })
+          .select()
+          .single()
+        if (!retry.error && retry.data) {
+          const created = mapVendorRow(retry.data as Record<string, unknown>)
+          saveStoredVendorsList([created, ...localList.filter((v) => v.id !== created.id)])
+          return created
+        }
+      }
     } catch {
-      // fallback to local storage
+      // fallback to persistent local custom storage below
     }
   }
 
   const updatedList = [newVendor, ...localList.filter((v) => v.id !== newVendor.id)]
   saveStoredVendorsList(updatedList)
+  saveCustomLocalVendor(newVendor)
   return newVendor
 }
 
@@ -429,6 +549,9 @@ export async function updateVendor(input: UpdateVendorInput): Promise<Vendor> {
   }
 
   saveStoredVendorsList(localList.map((v) => (v.id === input.id ? updatedLocally : v)))
+  if (getCustomLocalVendors().some((v) => v.id === input.id)) {
+    saveCustomLocalVendor(updatedLocally)
+  }
   return updatedLocally
 }
 
@@ -441,16 +564,24 @@ export async function softDeleteVendor(id: string): Promise<void> {
   const localList = getStoredVendorsList()
   const updated = localList.map((v) => (v.id === id ? { ...v, deleted_at: new Date().toISOString() } : v))
   saveStoredVendorsList(updated)
+  try {
+    const remainingCustom = getCustomLocalVendors().filter((v) => v.id !== id)
+    localStorage.setItem(LOCAL_CUSTOM_VENDORS_KEY, JSON.stringify(remainingCustom))
+  } catch {
+    /* ignore */
+  }
 
   const supabase = db()
   const session = (await supabase.auth.getSession()).data.session
 
-  if (!isBackendOffline() && session) {
+  if (!isBackendOffline() && session && isUuid(id)) {
     try {
       await supabase
         .from('vendors')
         .update({ deleted_at: new Date().toISOString() })
         .eq('id', id)
-    } catch { }
+    } catch {
+      /* ignore soft-delete fallback */
+    }
   }
 }

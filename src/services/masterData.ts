@@ -72,6 +72,10 @@ import {
 
 let companyIdPromise: Promise<string> | null = null
 
+export function resetCompanyIdCache(): void {
+  companyIdPromise = null
+}
+
 export async function currentCompanyId(): Promise<string> {
   if (isBackendOffline()) return 'company-babybloom'
   const client = requireSupabase()

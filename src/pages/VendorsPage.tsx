@@ -17,6 +17,7 @@ import {
   updateVendor,
   softDeleteVendor,
 } from '../services/vendors'
+import { useBranchStore } from '../stores/branchStore'
 import type { Vendor, VendorMember } from '../types/domain'
 import { getErrorMessage } from '../lib/errors'
 
@@ -51,6 +52,7 @@ const defaultVendorFormData: VendorFormData = {
 
 export const VendorsPage: React.FC = () => {
   const queryClient = useQueryClient()
+  const branchId = useBranchStore((s) => s.branchId)
 
   // Filters & State
   const [searchTerm, setSearchTerm] = useState('')
@@ -168,6 +170,7 @@ export const VendorsPage: React.FC = () => {
           due_days: isNaN(dueDaysNum) ? 0 : dueDaysNum,
           business_type: formData.business_type.trim(),
           members: formData.members,
+          branch_id: branchId || undefined,
         })
       } else {
         return createVendor({
@@ -182,6 +185,7 @@ export const VendorsPage: React.FC = () => {
           due_days: isNaN(dueDaysNum) ? 0 : dueDaysNum,
           business_type: formData.business_type.trim(),
           members: formData.members,
+          branch_id: branchId || undefined,
         })
       }
     },
