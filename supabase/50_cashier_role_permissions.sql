@@ -1,19 +1,19 @@
 -- Migration 50: Sync CASHIER Role Permissions with Baby Bloom Cashier Specification
 -- Aligns database role_permissions for all CASHIER roles across companies with
 -- src/services/adminService.ts (CASHIER_PERMISSION_KEYS) and src/config/cashierAccess.ts.
+--
+-- Allowed Cashier modules (all PDF-listed items are REMOVED):
+-- - Dashboard
+-- - Master Data: Customers, Vendors, Products, Product Barcodes, Categories, Brands
+-- - Invoice: New Invoice, New Customer Order, Customer Orders, Shift & Cash Drawer
+-- - Finance: Customer Statement, Supplier Statement, Journal Entry, Receive Payment
+-- - Reports: Day Book Balance, Sales, Purchase, Customer, Supplier, Staff Reports
+-- - Removed sections: Create New, Inventory, Communication, Extras
 
 -- 1. Ensure all Cashier-required permission keys exist in public.permissions
 insert into public.permissions (permission_key, module, name, description)
 values
   ('dashboard.view', 'admin', 'View Analytics Dashboard', 'Access Dashboard workspace'),
-  ('admin.users', 'admin', 'Manage Staff Users', 'Manage staff users'),
-  ('admin.privileges', 'admin', 'Manage Privileges', 'Manage user privilege matrix'),
-  ('admin.counters', 'admin', 'Manage Registers & Counters', 'Manage POS registers and counters'),
-  ('admin.register_sessions', 'admin', 'Manage Register Shifts', 'Manage register shift sessions'),
-  ('banking.cheque_books', 'banking', 'Manage Cheque Books', 'Manage cheque book registries'),
-  ('banking.cards', 'banking', 'Manage Bank Cards', 'Manage bank card records'),
-  ('accounting.debit_credit_notes', 'accounting', 'Manage Adjustment Notes', 'Issue adjustment notes'),
-  ('accounting.reports', 'accounting', 'View Financial Reports', 'View financial reports'),
   ('customers.view', 'orders', 'View Customers', 'Browse customer directory and credit profiles'),
   ('customers.create', 'orders', 'Create Customers', 'Register new retail and credit customers'),
   ('customers.update', 'orders', 'Update Customers', 'Edit customer credit limits, contact info and status'),
@@ -21,10 +21,9 @@ values
   ('vendors.create', 'purchases', 'Create Suppliers', 'Register new product vendors and distributors'),
   ('vendors.update', 'purchases', 'Update Suppliers', 'Edit supplier payment terms and bank details'),
   ('products.view', 'inventory', 'View Product Master', 'Browse SKU catalog, barcodes and pricing'),
-  ('inventory.view', 'inventory', 'View Stock & Products', 'Read stock availability for POS and reports'),
-  ('inventory.view_cost', 'inventory', 'View Inventory Valuation Cost', 'Read valuation data for Inventory & P&L reports'),
-  ('purchases.view', 'purchases', 'View Purchases & GRN', 'Read purchase data for Financial & P&L reports'),
-  ('sales.view', 'sales', 'View Sales Invoices & POS', 'Access POS billing lookups'),
+  ('inventory.view', 'inventory', 'View Stock & Products', 'Read stock availability for POS checks'),
+  ('purchases.view', 'purchases', 'View Purchases & GRN', 'Read purchase data for Purchase Reports'),
+  ('sales.view', 'sales', 'View Sales Invoices & POS', 'Access POS billing lookups and Sales Reports'),
   ('sales.create', 'sales', 'Create POS Invoices', 'Create and ring up sales transactions on POS terminals'),
   ('sales.update_draft', 'sales', 'Update Draft Invoices', 'Modify held bills and unposted sales drafts'),
   ('sales.post', 'sales', 'Post Final Invoices', 'Commit POS sales transactions'),
@@ -34,51 +33,23 @@ values
   ('orders.create', 'orders', 'Create Customer Orders', 'Book customer advance orders'),
   ('orders.dispatch', 'orders', 'Dispatch Orders', 'Mark orders dispatched'),
   ('orders.deliver', 'orders', 'Deliver & Complete Orders', 'Confirm order delivery'),
-  ('customer_statements.view', 'orders', 'View Customer Statements & Balances', 'Access Customer Balances'),
-  ('vendor_statements.view', 'purchases', 'View Vendor Statements', 'Access Supplier Balances'),
-  ('supplier_payments.create', 'purchases', 'Issue Supplier Payments', 'Issue Supplier Payments'),
-  ('supplier_payments.post', 'purchases', 'Post Supplier Payments', 'Post Supplier Payments'),
-  ('petty_cash.view', 'finance', 'View Petty Cash Vouchers', 'Access Petty Cash & Imprest'),
-  ('petty_cash.create', 'finance', 'Issue Petty Cash Requests', 'Create Petty Cash vouchers'),
-  ('petty_cash.approve', 'finance', 'Approve Petty Cash', 'Approve Petty Cash vouchers'),
-  ('petty_cash.post', 'finance', 'Post Petty Cash', 'Post Petty Cash vouchers'),
-  ('accounting.view', 'finance', 'View General Ledger', 'Access General Ledger, Adjustment Notes & Chart of Accounts'),
-  ('accounting.update', 'finance', 'Post Journal Entries', 'Post Adjustment Notes & COA updates'),
-  ('banking.view', 'finance', 'View Bank & Cheque Registry', 'Access Cheque Administration'),
-  ('banking.update', 'finance', 'Manage Banking & Cheques', 'Update Cheque Administration'),
-  ('receivables.view', 'finance', 'View Customer Receivables', 'Access Customer Receivables & Receipts'),
-  ('receivables.receive', 'finance', 'Receive Customer Payments', 'Receive customer payments'),
+  ('shifts.view', 'shifts', 'View Shift & Register Status', 'Access Shift & Cash Drawer'),
+  ('shifts.manage', 'shifts', 'Manage POS Counters', 'Open and manage active cashier shift'),
+  ('shifts.close', 'shifts', 'Close POS Shift & Cash Drop', 'Close POS shifts and print Z-Report'),
+  ('customer_statements.view', 'orders', 'View Customer Statements', 'Access Customer Statement'),
+  ('vendor_statements.view', 'purchases', 'View Vendor Statements', 'Access Supplier Statement'),
+  ('accounting.view', 'finance', 'View Journal Entries', 'Access Journal Entry'),
+  ('accounting.update', 'finance', 'Post Journal Entries', 'Create and post Journal Entries'),
+  ('receivables.receive', 'finance', 'Receive Customer Payments', 'Access Receive Payment'),
   ('customer_payments.create', 'sales', 'Create Customer Payments', 'Record customer payment receipts'),
   ('customer_payments.post', 'sales', 'Post Customer Payments', 'Post customer payment receipts'),
-  ('payables.view', 'finance', 'View Accounts Payable', 'Access Vendor Payables (AP)'),
-  ('payables.settle', 'finance', 'Settle Accounts Payable', 'Settle vendor payables'),
-  ('income_expense.view', 'finance', 'View Direct Income & Expenses', 'Access Direct Income & Expenses'),
-  ('income_expense.create', 'finance', 'Post Direct Income & Expenses', 'Record direct income and expenses'),
-  ('cash_bank_book.view', 'finance', 'View Cash & Bank Books', 'Access Cash Book & Bank Book'),
-  ('bank_recon.view', 'finance', 'View Bank Reconciliation', 'Access Bank Reconciliation'),
-  ('bank_recon.reconcile', 'finance', 'Reconcile Bank Accounts', 'Reconcile bank accounts'),
-  ('shifts.view', 'shifts', 'View Shift & Register Status', 'Access Counter & Shift Admin'),
-  ('shifts.manage', 'shifts', 'Manage POS Counters', 'Manage POS Counters & Shifts'),
-  ('shifts.close', 'shifts', 'Close POS Shift & Cash Drop', 'Close POS shifts'),
-  ('settings.view', 'admin', 'View System Settings', 'View Staff Directory & Settings'),
-  ('settings.update', 'admin', 'Manage System Administration', 'Access User Privilege Matrix, Staff Directory, Counter & Shift Admin & Extras'),
-  ('audit.view', 'admin', 'View Security Audit Trail', 'Inspect Security Audit Trail'),
-  ('reports.view', 'admin', 'Generate Management Reports', 'Access Finance, Accounting, Inventory, Profit & Loss & Audit Reports'),
-  ('sms.update', 'admin', 'Manage SMS & Communications', 'Access Communication SMS modules')
+  ('reports.view', 'admin', 'Generate Management Reports', 'Access Day Book Balance, Sales, Purchase, Customer, Supplier & Staff Reports')
 on conflict (permission_key) do nothing;
 
 -- 2. Apply exact permission allowlist to CASHIER roles across all companies
 with allowed_cashier_keys(permission_key) as (
   values
     ('dashboard.view'),
-    ('admin.users'),
-    ('admin.privileges'),
-    ('admin.counters'),
-    ('admin.register_sessions'),
-    ('banking.cheque_books'),
-    ('banking.cards'),
-    ('accounting.debit_credit_notes'),
-    ('accounting.reports'),
     ('customers.view'),
     ('customers.create'),
     ('customers.update'),
@@ -87,7 +58,6 @@ with allowed_cashier_keys(permission_key) as (
     ('vendors.update'),
     ('products.view'),
     ('inventory.view'),
-    ('inventory.view_cost'),
     ('purchases.view'),
     ('sales.view'),
     ('sales.create'),
@@ -99,37 +69,17 @@ with allowed_cashier_keys(permission_key) as (
     ('orders.create'),
     ('orders.dispatch'),
     ('orders.deliver'),
-    ('customer_statements.view'),
-    ('vendor_statements.view'),
-    ('supplier_payments.create'),
-    ('supplier_payments.post'),
-    ('petty_cash.view'),
-    ('petty_cash.create'),
-    ('petty_cash.approve'),
-    ('petty_cash.post'),
-    ('accounting.view'),
-    ('accounting.update'),
-    ('banking.view'),
-    ('banking.update'),
-    ('receivables.view'),
-    ('receivables.receive'),
-    ('customer_payments.create'),
-    ('customer_payments.post'),
-    ('payables.view'),
-    ('payables.settle'),
-    ('income_expense.view'),
-    ('income_expense.create'),
-    ('cash_bank_book.view'),
-    ('bank_recon.view'),
-    ('bank_recon.reconcile'),
     ('shifts.view'),
     ('shifts.manage'),
     ('shifts.close'),
-    ('settings.view'),
-    ('settings.update'),
-    ('audit.view'),
-    ('reports.view'),
-    ('sms.update')
+    ('customer_statements.view'),
+    ('vendor_statements.view'),
+    ('accounting.view'),
+    ('accounting.update'),
+    ('receivables.receive'),
+    ('customer_payments.create'),
+    ('customer_payments.post'),
+    ('reports.view')
 )
 insert into public.role_permissions (role_id, permission_id, company_id, is_allowed)
 select

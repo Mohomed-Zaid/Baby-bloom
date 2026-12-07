@@ -51,11 +51,10 @@ export const CASHIER_PERMISSION_KEYS: string[] = [
   'vendors.create',
   'vendors.update',
   'products.view',
-  // Read access for POS stock checks and Inventory / P&L Reports (Inventory pages stay restricted for Cashier)
+  // Read access for POS stock checks & Purchase/Sales reports (Inventory pages remain restricted for Cashier)
   'inventory.view',
-  'inventory.view_cost',
   'purchases.view',
-  // Invoice kept (New Invoice, New Customer Order, Customer Orders)
+  // Invoice kept (New Invoice, New Customer Order, Customer Orders, Shift & Cash Drawer)
   'sales.view',
   'sales.create',
   'sales.update_draft',
@@ -66,39 +65,19 @@ export const CASHIER_PERMISSION_KEYS: string[] = [
   'orders.create',
   'orders.dispatch',
   'orders.deliver',
-  // Finance (19 modules from PDF)
-  'customer_statements.view',
-  'vendor_statements.view',
-  'supplier_payments.create',
-  'supplier_payments.post',
-  'petty_cash.view',
-  'petty_cash.create',
-  'petty_cash.approve',
-  'petty_cash.post',
-  'accounting.view',
-  'accounting.update',
-  'banking.view',
-  'banking.update',
-  'receivables.view',
-  'receivables.receive',
-  'customer_payments.create',
-  'customer_payments.post',
-  'payables.view',
-  'payables.settle',
-  'income_expense.view',
-  'income_expense.create',
-  'cash_bank_book.view',
-  'bank_recon.view',
-  'bank_recon.reconcile',
   'shifts.view',
   'shifts.manage',
   'shifts.close',
-  'settings.view',
-  'settings.update',
-  'audit.view',
-  // Reports (5 PDF reports) & Communication (SMS)
+  // Finance kept (Customer Statement, Supplier Statement, Journal Entry, Receive Payment)
+  'customer_statements.view',
+  'vendor_statements.view',
+  'accounting.view',
+  'accounting.update',
+  'receivables.receive',
+  'customer_payments.create',
+  'customer_payments.post',
+  // Reports kept (Day Book Balance, Sales, Purchase, Customer, Supplier, Staff)
   'reports.view',
-  'sms.update',
 ]
 
 export async function resolveUserRoleForAuth(

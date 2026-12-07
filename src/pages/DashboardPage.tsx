@@ -162,14 +162,24 @@ export const DashboardPage: React.FC = () => {
               </h2>
             </div>
 
-            <button
-              type="button"
-              onClick={() => navigate('/sales/pos')}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-[#031413] text-xs font-bold shadow-md transition-colors cursor-pointer"
-            >
-              <PlusCircle size={14} />
-              Make POS Sale
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => navigate('/pos/shift')}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#041917] hover:bg-[#0c312e] border border-[#164e48] text-teal-200 text-xs font-semibold transition-colors cursor-pointer"
+              >
+                <Wallet size={14} />
+                Shift &amp; Cash Drawer
+              </button>
+              <button
+                type="button"
+                onClick={() => navigate('/sales/pos')}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-[#031413] text-xs font-bold shadow-md transition-colors cursor-pointer"
+              >
+                <PlusCircle size={14} />
+                Make POS Sale
+              </button>
+            </div>
           </div>
 
           <div className="p-4 space-y-4">
@@ -269,8 +279,12 @@ export const DashboardPage: React.FC = () => {
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
         {/* Card 1: Payable Cheques */}
         <div
-          onClick={() => navigate('/banking/cheques')}
-          className="bg-[#061e1c]/80 border border-[#164e48] rounded-2xl p-4 shadow-lg backdrop-blur-md relative overflow-hidden group hover:border-teal-400/50 cursor-pointer flex flex-col justify-between min-h-[142px] transition-all"
+          onClick={() => {
+            if (!isCashier) navigate('/banking/cheques')
+          }}
+          className={`bg-[#061e1c]/80 border border-[#164e48] rounded-2xl p-4 shadow-lg backdrop-blur-md relative overflow-hidden group flex flex-col justify-between min-h-[142px] transition-all ${
+            isCashier ? 'cursor-default' : 'hover:border-teal-400/50 cursor-pointer'
+          }`}
         >
           <div className="absolute top-0 right-0 w-24 h-24 bg-teal-500/10 rounded-full blur-2xl -mr-6 -mt-6 pointer-events-none" />
           <div className="flex items-center justify-between">
@@ -303,7 +317,7 @@ export const DashboardPage: React.FC = () => {
 
         {/* Card 2: Day Book Balance */}
         <div
-          onClick={() => navigate(isCashier ? '/finance/general-ledger' : '/finance/journals')}
+          onClick={() => navigate(isCashier ? '/reports/day-book-balance' : '/finance/journals')}
           className="bg-[#061e1c]/80 border border-[#164e48] rounded-2xl p-4 shadow-lg backdrop-blur-md relative overflow-hidden group hover:border-emerald-400/50 cursor-pointer flex flex-col justify-between min-h-[142px] transition-all"
         >
           <div className="absolute top-0 right-0 w-24 h-24 bg-emerald-500/10 rounded-full blur-2xl -mr-6 -mt-6 pointer-events-none" />
@@ -337,7 +351,7 @@ export const DashboardPage: React.FC = () => {
 
         {/* Card 3: Day Sales */}
         <div
-          onClick={() => navigate(isCashier ? '/sales/pos' : '/sales/invoices')}
+          onClick={() => navigate(isCashier ? '/reports/sales-reports' : '/sales/invoices')}
           className="bg-[#061e1c]/80 border border-[#164e48] rounded-2xl p-4 shadow-lg backdrop-blur-md relative overflow-hidden group hover:border-teal-400/50 cursor-pointer flex flex-col justify-between min-h-[142px] transition-all"
         >
           <div className="absolute top-0 right-0 w-24 h-24 bg-teal-500/10 rounded-full blur-2xl -mr-6 -mt-6 pointer-events-none" />
@@ -371,7 +385,7 @@ export const DashboardPage: React.FC = () => {
 
         {/* Card 4: Petty Cash Balance */}
         <div
-          onClick={() => navigate('/finance/petty-cash')}
+          onClick={() => navigate(isCashier ? '/pos/shift' : '/finance/petty-cash')}
           className="bg-[#061e1c]/80 border border-[#164e48] rounded-2xl p-4 shadow-lg backdrop-blur-md relative overflow-hidden group hover:border-amber-400/50 cursor-pointer flex flex-col justify-between min-h-[142px] transition-all"
         >
           <div className="absolute top-0 right-0 w-24 h-24 bg-amber-500/10 rounded-full blur-2xl -mr-6 -mt-6 pointer-events-none" />
@@ -405,7 +419,7 @@ export const DashboardPage: React.FC = () => {
 
         {/* Card 5: Expiry Counter */}
         <div
-          onClick={() => navigate(isCashier ? '/reports/inventory-reports' : '/inventory/current-stock')}
+          onClick={() => navigate(isCashier ? '/products' : '/inventory/current-stock')}
           className="bg-[#061e1c]/80 border border-[#164e48] rounded-2xl p-4 shadow-lg backdrop-blur-md relative overflow-hidden group hover:border-rose-400/50 cursor-pointer flex flex-col justify-between min-h-[142px] transition-all"
         >
           <div className="absolute top-0 right-0 w-24 h-24 bg-rose-500/10 rounded-full blur-2xl -mr-6 -mt-6 pointer-events-none" />
@@ -438,9 +452,10 @@ export const DashboardPage: React.FC = () => {
         </div>
       </div>
 
-      {/* MAIN TWO-COLUMN SPLIT: PAYABLE CHEQUES SCHEDULE + FAST OPERATIONS LAUNCHER */}
-      <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)] gap-4 items-start">
-        {/* LEFT COLUMN: PAYABLE CHEQUES MATURITY SCHEDULE */}
+      {/* MAIN TWO-COLUMN SPLIT: PAYABLE CHEQUES SCHEDULE (ADMIN) + FAST OPERATIONS LAUNCHER */}
+      <div className={`grid grid-cols-1 ${isCashier ? '' : 'lg:grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)]'} gap-4 items-start`}>
+        {/* LEFT COLUMN: PAYABLE CHEQUES MATURITY SCHEDULE (HIDDEN FOR CASHIER) */}
+        {!isCashier && (
         <section className="bg-[#061e1c]/80 border border-[#164e48] rounded-2xl shadow-xl backdrop-blur-md overflow-hidden">
           <div className="flex items-center justify-between px-5 py-4 border-b border-[#164e48] bg-[#041917]/90">
             <div>
@@ -562,6 +577,7 @@ export const DashboardPage: React.FC = () => {
             </table>
           </div>
         </section>
+        )}
 
         {/* RIGHT COLUMN: FAST OPERATIONS LAUNCHER */}
         <section className="bg-[#061e1c]/80 border border-[#164e48] rounded-2xl shadow-xl backdrop-blur-md overflow-hidden">
@@ -574,7 +590,7 @@ export const DashboardPage: React.FC = () => {
             </h2>
           </div>
 
-          <div className="grid grid-cols-2 gap-2.5 p-4">
+          <div className={`grid ${isCashier ? 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3' : 'grid-cols-2'} gap-2.5 p-4`}>
             {/* Action 1: POS Billing */}
             <div
               onClick={() => navigate('/sales/pos')}
@@ -591,41 +607,45 @@ export const DashboardPage: React.FC = () => {
               </div>
             </div>
 
-            {/* Action 2: Barcode Generator */}
+            {/* Action 2: Barcode Generator / Shift & Cash Drawer */}
             <div
-              onClick={() => navigate(isCashier ? '/extras/barcode-labels' : '/inventory/generate-barcode')}
+              onClick={() => navigate(isCashier ? '/pos/shift' : '/inventory/generate-barcode')}
               className="flex items-center gap-3 p-3 bg-[#041917] hover:bg-[#0c312e] border border-[#164e48] hover:border-teal-400/50 rounded-xl cursor-pointer transition-all group"
             >
               <div className="w-10 h-10 rounded-xl bg-teal-950/80 border border-teal-500/30 text-teal-400 flex items-center justify-center flex-shrink-0 group-hover:scale-105 transition-transform">
-                <Barcode size={18} />
+                {isCashier ? <Wallet size={18} /> : <Barcode size={18} />}
               </div>
               <div>
-                <strong className="block text-xs font-bold text-white">Barcode Labels</strong>
+                <strong className="block text-xs font-bold text-white">
+                  {isCashier ? 'Shift & Cash Drawer' : 'Barcode Labels'}
+                </strong>
                 <small className="block text-[10px] text-[#8fa89e] mt-0.5">
-                  Thermal roll designer
+                  {isCashier ? 'Open or close shift' : 'Thermal roll designer'}
                 </small>
               </div>
             </div>
 
-            {/* Action 3: Price Check */}
+            {/* Action 3: Price Check / Customer Orders */}
             <div
-              onClick={() => navigate('/extras/price-check')}
+              onClick={() => navigate(isCashier ? '/sales/orders' : '/extras/price-check')}
               className="flex items-center gap-3 p-3 bg-[#041917] hover:bg-[#0c312e] border border-[#164e48] hover:border-teal-400/50 rounded-xl cursor-pointer transition-all group"
             >
               <div className="w-10 h-10 rounded-xl bg-cyan-950/80 border border-cyan-500/30 text-cyan-400 flex items-center justify-center flex-shrink-0 group-hover:scale-105 transition-transform">
                 <Scan size={18} />
               </div>
               <div>
-                <strong className="block text-xs font-bold text-white">Floor Price Check</strong>
+                <strong className="block text-xs font-bold text-white">
+                  {isCashier ? 'Customer Orders' : 'Floor Price Check'}
+                </strong>
                 <small className="block text-[10px] text-[#8fa89e] mt-0.5">
-                  Rapid item scanner
+                  {isCashier ? 'Manage advance orders' : 'Rapid item scanner'}
                 </small>
               </div>
             </div>
 
-            {/* Action 4: Journal / General Ledger */}
+            {/* Action 4: Journal Entry */}
             <div
-              onClick={() => navigate(isCashier ? '/finance/general-ledger' : '/finance/journals')}
+              onClick={() => navigate('/finance/journals')}
               className="flex items-center gap-3 p-3 bg-[#041917] hover:bg-[#0c312e] border border-[#164e48] hover:border-teal-400/50 rounded-xl cursor-pointer transition-all group"
             >
               <div className="w-10 h-10 rounded-xl bg-emerald-950/80 border border-emerald-500/30 text-emerald-400 flex items-center justify-center flex-shrink-0 group-hover:scale-105 transition-transform">
@@ -633,42 +653,46 @@ export const DashboardPage: React.FC = () => {
               </div>
               <div>
                 <strong className="block text-xs font-bold text-white">
-                  {isCashier ? 'General Ledger' : 'Journal & Day Book'}
+                  {isCashier ? 'Journal Entry' : 'Journal & Day Book'}
                 </strong>
                 <small className="block text-[10px] text-[#8fa89e] mt-0.5">
-                  {isCashier ? 'Ledger postings & balances' : 'Debit/Credit entries'}
+                  Debit/Credit entries
                 </small>
               </div>
             </div>
 
-            {/* Action 5: Financial Reports */}
+            {/* Action 5: Financial Reports / Receive Payment */}
             <div
-              onClick={() => navigate('/finance/reports')}
+              onClick={() => navigate(isCashier ? '/finance/receive-payments' : '/finance/reports')}
               className="flex items-center gap-3 p-3 bg-[#041917] hover:bg-[#0c312e] border border-[#164e48] hover:border-teal-400/50 rounded-xl cursor-pointer transition-all group"
             >
               <div className="w-10 h-10 rounded-xl bg-teal-950/80 border border-teal-500/30 text-teal-400 flex items-center justify-center flex-shrink-0 group-hover:scale-105 transition-transform">
-                <FileSpreadsheet size={18} />
+                {isCashier ? <BadgeDollarSign size={18} /> : <FileSpreadsheet size={18} />}
               </div>
               <div>
-                <strong className="block text-xs font-bold text-white">Financial Reports</strong>
+                <strong className="block text-xs font-bold text-white">
+                  {isCashier ? 'Receive Payment' : 'Financial Reports'}
+                </strong>
                 <small className="block text-[10px] text-[#8fa89e] mt-0.5">
-                  Trial Balance & P&L
+                  {isCashier ? 'Customer payment receipts' : 'Trial Balance & P&L'}
                 </small>
               </div>
             </div>
 
-            {/* Action 6: POS Shortcut Keys */}
+            {/* Action 6: POS Shortcut Keys / Sales Reports */}
             <div
-              onClick={() => navigate('/extras/shortcut-keys')}
+              onClick={() => navigate(isCashier ? '/reports/sales-reports' : '/extras/shortcut-keys')}
               className="flex items-center gap-3 p-3 bg-[#041917] hover:bg-[#0c312e] border border-[#164e48] hover:border-teal-400/50 rounded-xl cursor-pointer transition-all group"
             >
               <div className="w-10 h-10 rounded-xl bg-teal-950/80 border border-teal-500/30 text-teal-400 flex items-center justify-center flex-shrink-0 group-hover:scale-105 transition-transform">
-                <PlusCircle size={18} />
+                {isCashier ? <FileSpreadsheet size={18} /> : <PlusCircle size={18} />}
               </div>
               <div>
-                <strong className="block text-xs font-bold text-white">POS Shortcuts</strong>
+                <strong className="block text-xs font-bold text-white">
+                  {isCashier ? 'Sales Reports' : 'POS Shortcuts'}
+                </strong>
                 <small className="block text-[10px] text-[#8fa89e] mt-0.5">
-                  Hotkey definitions
+                  {isCashier ? 'Daily & periodic sales' : 'Hotkey definitions'}
                 </small>
               </div>
             </div>
