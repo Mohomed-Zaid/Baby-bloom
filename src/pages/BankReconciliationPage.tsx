@@ -152,31 +152,43 @@ export function BankReconciliationPage() {
   })
 
   // Restore saved cleared items for reconciled statements
-  useMemo(() => {
-    if (glTransactions && glTransactions.length > 0 && Object.keys(clearedMap).length === 0) {
-      if (activeStatement?.status === 'reconciled') {
-        const fullMap: Record<string, { is_cleared: boolean; cleared_date: string }> = {}
-        try {
-          const savedRaw = localStorage.getItem(`bb_bank_reconciled_${activeStatement.id}`)
-          if (savedRaw) {
-            const saved = JSON.parse(savedRaw) as Array<{ general_ledger_entry_id: string; is_cleared: boolean; cleared_date?: string }>
-            saved.forEach((item) => {
-              fullMap[item.general_ledger_entry_id] = {
-                is_cleared: item.is_cleared,
-                cleared_date: item.cleared_date || activeStatement.statement_date,
-              }
-            })
-          }
-        } catch {}
-        if (Object.keys(fullMap).length === 0) {
-          glTransactions.forEach((tx) => {
-            fullMap[tx.id] = { is_cleared: true, cleared_date: activeStatement.statement_date }
+  const restoredClearedMap = useMemo(() => {
+    if (
+      glTransactions &&
+      glTransactions.length > 0 &&
+      activeStatement?.status === 'reconciled'
+    ) {
+      const fullMap: Record<string, { is_cleared: boolean; cleared_date: string }> = {}
+      try {
+        const savedRaw = localStorage.getItem(`bb_bank_reconciled_${activeStatement.id}`)
+        if (savedRaw) {
+          const saved = JSON.parse(savedRaw) as Array<{
+            general_ledger_entry_id: string
+            is_cleared: boolean
+            cleared_date?: string
+          }>
+          saved.forEach((item) => {
+            fullMap[item.general_ledger_entry_id] = {
+              is_cleared: item.is_cleared,
+              cleared_date: item.cleared_date || activeStatement.statement_date,
+            }
           })
         }
-        setClearedMap(fullMap)
+      } catch (err) {
+        console.warn('Could not restore reconciled items from localStorage:', err)
       }
+      if (Object.keys(fullMap).length === 0) {
+        glTransactions.forEach((tx) => {
+          fullMap[tx.id] = { is_cleared: true, cleared_date: activeStatement.statement_date }
+        })
+      }
+      return fullMap
     }
+    return {}
   }, [glTransactions, activeStatement])
+
+  const effectiveClearedMap =
+    Object.keys(clearedMap).length > 0 ? clearedMap : restoredClearedMap
 
   // Create Statement Mutation
   const createStatementMutation = useMutation({
@@ -233,7 +245,7 @@ export function BankReconciliationPage() {
 
   if (glTransactions) {
     for (const tx of glTransactions) {
-      const isCleared = clearedMap[tx.id]?.is_cleared
+      const isCleared = effectiveClearedMap[tx.id]?.is_cleared
       const d = Number(tx.debit_amount || 0)
       const c = Number(tx.credit_amount || 0)
       if (isCleared) {
@@ -287,7 +299,7 @@ export function BankReconciliationPage() {
       return
     }
 
-    const items = Object.entries(clearedMap).map(([gleId, item]) => ({
+    const items = Object.entries(effectiveClearedMap).map(([gleId, item]) => ({
       general_ledger_entry_id: gleId,
       is_cleared: item.is_cleared,
       cleared_date: item.cleared_date,
@@ -323,7 +335,7 @@ export function BankReconciliationPage() {
         (tx.narration || '').toLowerCase().includes(term) ||
         (tx.entry_type || '').toLowerCase().includes(term)
 
-      const isCleared = !!clearedMap[tx.id]?.is_cleared
+      const isCleared = !!effectiveClearedMap[tx.id]?.is_cleared
       const isDebit = Number(tx.debit_amount) > 0
       const isCredit = Number(tx.credit_amount) > 0
 
@@ -335,7 +347,7 @@ export function BankReconciliationPage() {
 
       return matchesSearch && matchesFilter
     })
-  }, [glTransactions, search, filterType, clearedMap])
+  }, [glTransactions, search, filterType, effectiveClearedMap])
 
   // Export CSV
   const handleExportCSV = () => {
@@ -348,7 +360,7 @@ export function BankReconciliationPage() {
     const csvRows = [headers.join(',')]
 
     glTransactions.forEach((tx) => {
-      const isCleared = !!clearedMap[tx.id]?.is_cleared
+      const isCleared = !!effectiveClearedMap[tx.id]?.is_cleared
       const row = [
         `"${isCleared ? 'CLEARED' : 'OUTSTANDING'}"`,
         `"${tx.entry_date}"`,
@@ -357,7 +369,7 @@ export function BankReconciliationPage() {
         `"${(tx.narration || '').replace(/"/g, '""')}"`,
         Number(tx.debit_amount || 0).toFixed(2),
         Number(tx.credit_amount || 0).toFixed(2),
-        `"${clearedMap[tx.id]?.cleared_date || ''}"`,
+        `"${effectiveClearedMap[tx.id]?.cleared_date || ''}"`,
       ]
       csvRows.push(row.join(','))
     })
@@ -860,7 +872,7 @@ export function BankReconciliationPage() {
                   </thead>
                   <tbody className="divide-y divide-[#164e48]/60">
                     {filteredGLTransactions.map((tx) => {
-                      const isCleared = !!clearedMap[tx.id]?.is_cleared
+                      const isCleared = !!effectiveClearedMap[tx.id]?.is_cleared
                       const isDebit = Number(tx.debit_amount) > 0
                       const isCredit = Number(tx.credit_amount) > 0
 

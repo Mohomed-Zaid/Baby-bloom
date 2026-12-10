@@ -73,6 +73,7 @@ import { AuditReportsPage } from '../pages/AuditReportsPage'
 const masterPages: ReadonlyArray<readonly [string, string]> = []
 
 const implementedPrefixes = [
+  '/customers',
   '/customers/balances','/customers/statement','/finance/customer-balances',
   '/suppliers/balances','/suppliers/statement','/finance/supplier-balances',
   '/number-sequences',

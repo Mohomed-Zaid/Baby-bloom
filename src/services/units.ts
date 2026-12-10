@@ -5,12 +5,12 @@ import { isBackendOffline } from '../lib/supabase'
 
 export async function listUnits(): Promise<Unit[]> {
   if (!isBackendOffline()) {
-    try {
-      const { data, error } = await requireSupabase().from('units').select('*').order('name')
-      if (!error && data && data.length > 0) return data as Unit[]
-    } catch {
-      // fallback to mock units
+    const { data, error } = await requireSupabase().from('units').select('*').order('name')
+    if (error) {
+      console.error('listUnits failed:', error)
+      throw new Error(error.message)
     }
+    return (data ?? []) as Unit[]
   }
 
   return MOCK_UNITS.map(u => ({

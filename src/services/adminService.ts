@@ -145,7 +145,9 @@ function getStoredUserPermissionOverrides(userId: string): Record<string, boolea
       const all = JSON.parse(raw)
       return all[userId] || {}
     }
-  } catch {}
+  } catch (err) {
+    console.warn('Could not read user permission overrides from localStorage:', err)
+  }
   return {}
 }
 
@@ -160,7 +162,9 @@ function saveStoredUserPermissionOverride(userId: string, permissionId: string, 
       all[userId][permissionId] = isAllowed
     }
     localStorage.setItem(STORAGE_KEY_USER_PERMS, JSON.stringify(all))
-  } catch {}
+  } catch (err) {
+    console.warn('Could not save user permission override to localStorage:', err)
+  }
 }
 
 function saveStoredBatchUserPermissionOverrides(userId: string, permissionIds: string[], isAllowed: boolean | null) {
@@ -176,7 +180,9 @@ function saveStoredBatchUserPermissionOverrides(userId: string, permissionIds: s
       }
     }
     localStorage.setItem(STORAGE_KEY_USER_PERMS, JSON.stringify(all))
-  } catch {}
+  } catch (err) {
+    console.warn('Could not save batch user permission overrides to localStorage:', err)
+  }
 }
 
 // --- User Privilege Matrix ---
@@ -334,23 +340,37 @@ export async function fetchUserPrivilegeMatrix(userId: string, userEmail?: strin
     Boolean(currentStaff?.role_level?.toLowerCase().includes('cashier')) ||
     Boolean(currentStaff?.designation?.toLowerCase().includes('cashier'))
 
-  // Check Supabase DB role assignment (OWNER / ADMIN / CASHIER) so DB-provisioned cashiers match
+  // Check Supabase DB role assignment (OWNER / ADMIN / CASHIER) using flat queries (avoids composite FK embed ambiguity)
   let dbRoleIds: string[] = []
   let dbRoleCodes: string[] = []
   if (!isBackendOffline() && isUuid(userId) && isUuid(companyId)) {
     try {
-      const { data: userRoles } = await getTable('user_roles')
-        .select('role_id, roles(code)')
+      const { data: userRoles, error: urErr } = await getTable('user_roles')
+        .select('role_id')
         .eq('user_id', userId)
         .eq('company_id', companyId)
 
-      const roleRows = (userRoles || []) as Array<{ role_id: string; roles?: { code?: string } | null }>
-      dbRoleIds = roleRows.map((r) => r.role_id)
-      dbRoleCodes = roleRows.map((r) => String(r.roles?.code || '').toUpperCase()).filter(Boolean)
+      if (urErr) {
+        console.error('Failed to load user_roles for privilege matrix:', urErr)
+      }
+
+      dbRoleIds = ((userRoles || []) as Array<{ role_id: string }>).map((r) => r.role_id)
+
+      if (dbRoleIds.length > 0) {
+        const { data: roleList, error: rErr } = await getTable('roles')
+          .select('id, code')
+          .in('id', dbRoleIds)
+        if (rErr) {
+          console.error('Failed to load roles for privilege matrix:', rErr)
+        }
+        dbRoleCodes = ((roleList || []) as Array<{ id: string; code?: string }>)
+          .map((r) => String(r.code || '').toUpperCase())
+          .filter(Boolean)
+      }
 
       if (!dbRoleCodes.includes('OWNER') && !dbRoleCodes.includes('ADMIN') && dbRoleCodes.includes('CASHIER')) {
         isCashier = true
-      } else if (!isCashier && !isAdminEmail(effectiveEmail)) {
+      } else if (!isCashier && !isAdminEmail(effectiveEmail) && !dbRoleCodes.includes('OWNER') && !dbRoleCodes.includes('ADMIN')) {
         const { data: dbStaff } = await getTable('staff_profiles')
           .select('role_level, designation')
           .eq('company_id', companyId)
@@ -364,8 +384,8 @@ export async function fetchUserPrivilegeMatrix(userId: string, userEmail?: strin
           isCashier = true
         }
       }
-    } catch {
-      // ignore role lookup errors on demo environments
+    } catch (err) {
+      console.error('Role lookup failed in fetchUserPrivilegeMatrix:', err)
     }
   }
 
@@ -378,8 +398,7 @@ export async function fetchUserPrivilegeMatrix(userId: string, userEmail?: strin
       userId === 'user-admin' ||
       currentStaff?.role_level === 'LEVEL 1' ||
       Boolean(currentStaff?.designation?.toLowerCase().includes('manager')) ||
-      Boolean(currentStaff?.designation?.toLowerCase().includes('admin')) ||
-      (!currentStaff && !effectiveEmail))
+      Boolean(currentStaff?.designation?.toLowerCase().includes('admin')))
 
   const isSales =
     !isCashier &&
@@ -639,11 +658,6 @@ export async function fetchStaffUsersForPrivilegeMatrix(): Promise<
     email?: string
   }>
 > {
-  const companyId = await currentCompanyId()
-  const client = requireSupabase()
-
-  // 1. Use stored staff list from staff directory
-  const storedStaff = getStoredStaffList().filter((s) => s.is_active !== false)
   const staffItems: Array<{
     value: string
     label: string
@@ -652,7 +666,139 @@ export async function fetchStaffUsersForPrivilegeMatrix(): Promise<
     designation?: string
     branchName?: string
     email?: string
-  }> = storedStaff.map((s) => {
+  }> = []
+
+  // 1. Online mode: load ONLY real Supabase users (profiles + staff_profiles)
+  if (!isBackendOffline()) {
+    const companyId = await currentCompanyId()
+    const client = requireSupabase()
+    const { data: { session } } = await client.auth.getSession()
+
+    if (session) {
+      let profileQuery = client
+        .from('profiles')
+        .select('id, staff_code, full_name, username, status, default_branch_id')
+        .order('full_name', { ascending: true })
+
+      if (isUuid(companyId)) {
+        profileQuery = profileQuery.eq('company_id', companyId)
+      }
+
+      const [profileRes, userRolesRes, rolesRes, branchesRes] = await Promise.all([
+        profileQuery,
+        isUuid(companyId)
+          ? client.from('user_roles').select('user_id, role_id').eq('company_id', companyId)
+          : client.from('user_roles').select('user_id, role_id'),
+        isUuid(companyId)
+          ? client.from('roles').select('id, name, code').eq('company_id', companyId)
+          : client.from('roles').select('id, name, code'),
+        isUuid(companyId)
+          ? client.from('branches').select('id, name').eq('company_id', companyId)
+          : client.from('branches').select('id, name'),
+      ])
+
+      const roleNameById = new Map<string, string>()
+      if (Array.isArray(rolesRes.data)) {
+        (rolesRes.data as Array<{ id: string; name?: string | null; code?: string | null }>).forEach((r) => {
+          roleNameById.set(r.id, r.name || r.code || 'User')
+        })
+      }
+
+      const roleNameByUserId = new Map<string, string>()
+      if (Array.isArray(userRolesRes.data)) {
+        (userRolesRes.data as Array<{ user_id: string; role_id: string }>).forEach((ur) => {
+          if (!roleNameByUserId.has(ur.user_id)) {
+            roleNameByUserId.set(ur.user_id, roleNameById.get(ur.role_id) || 'User')
+          }
+        })
+      }
+
+      const branchNameById = new Map<string, string>()
+      if (Array.isArray(branchesRes.data)) {
+        (branchesRes.data as Array<{ id: string; name?: string | null }>).forEach((b) => {
+          if (b.name) branchNameById.set(b.id, b.name)
+        })
+      }
+
+      if (profileRes.error) {
+        console.error('Failed to load real users from profiles:', profileRes.error)
+      } else if (Array.isArray(profileRes.data) && profileRes.data.length > 0) {
+        (profileRes.data as unknown as Array<{
+          id: string
+          staff_code?: string | null
+          full_name?: string | null
+          username?: string | null
+          status?: string | null
+          default_branch_id?: string | null
+        }>).forEach((p) => {
+          const roleLabel = roleNameByUserId.get(p.id) || 'User'
+          const fullName = (p.full_name || '').trim() || (p.username || '').trim() || 'User'
+          const code = (p.staff_code || '').trim() || undefined
+          const isCurrent = session.user?.id === p.id
+          const email = isCurrent
+            ? session.user.email || undefined
+            : p.username && p.username.includes('@')
+            ? p.username
+            : undefined
+          staffItems.push({
+            value: p.id,
+            label: `${fullName} (${code || roleLabel}${isCurrent ? ' - Current Session' : ''})`,
+            fullName,
+            code,
+            designation: roleLabel,
+            branchName: p.default_branch_id ? branchNameById.get(p.default_branch_id) : undefined,
+            email,
+          })
+        })
+      }
+
+      // Enrich real profiles with email from matching staff_profiles (by user_id)
+      if (isUuid(companyId) && staffItems.length > 0) {
+        const { data: staffList, error: staffErr } = await client
+          .from('staff_profiles')
+          .select('user_id, email, branch_id')
+          .eq('company_id', companyId)
+          .eq('is_active', true)
+
+        if (staffErr) {
+          console.error('Failed to load staff_profiles for privilege matrix:', staffErr)
+        } else if (Array.isArray(staffList) && staffList.length > 0) {
+          (staffList as unknown as Array<{
+            user_id?: string | null
+            email?: string | null
+            branch_id?: string | null
+          }>).forEach((s) => {
+            if (!s.user_id) return
+            const existing = staffItems.find((item) => item.value === s.user_id)
+            if (existing) {
+              if (!existing.email && s.email) existing.email = s.email
+              if (!existing.branchName && s.branch_id) {
+                existing.branchName = branchNameById.get(s.branch_id)
+              }
+            }
+          })
+        }
+      }
+    }
+
+    // Ensure the currently logged-in session user is always selectable
+    const currentAuthUser = useAuthStore.getState().user
+    if (currentAuthUser && !staffItems.some((item) => item.value === currentAuthUser.id)) {
+      staffItems.unshift({
+        value: currentAuthUser.id,
+        label: `${currentAuthUser.displayName || currentAuthUser.email || 'Active User'} (Current Session - ${currentAuthUser.role || 'admin'})`,
+        fullName: currentAuthUser.displayName || currentAuthUser.email || 'Active User',
+        designation: currentAuthUser.role || 'admin',
+        email: currentAuthUser.email || undefined,
+      })
+    }
+
+    return staffItems
+  }
+
+  // 2. Offline / Demo mode fallback only
+  const storedStaff = getStoredStaffList().filter((s) => s.is_active !== false)
+  return storedStaff.map((s) => {
     const fullName = `${s.first_name}${s.last_name ? ' ' + s.last_name : ''}`.trim()
     const roleDesc = s.designation || s.role_level || 'Staff'
     const branch = s.branch_name || (Array.isArray(s.branches) && s.branches[0] ? s.branches[0] : undefined)
@@ -666,127 +812,6 @@ export async function fetchStaffUsersForPrivilegeMatrix(): Promise<
       email: s.email || undefined,
     }
   })
-
-  // Always ensure the currently logged-in user is selectable in the Privilege Matrix
-  const currentAuthUser = useAuthStore.getState().user
-  if (currentAuthUser && !staffItems.some((item) => item.value === currentAuthUser.id)) {
-    staffItems.unshift({
-      value: currentAuthUser.id,
-      label: `${currentAuthUser.displayName || currentAuthUser.email || 'Active User'} (Current Session - ${currentAuthUser.role || 'admin'})`,
-      fullName: currentAuthUser.displayName || currentAuthUser.email || 'Active User',
-      code: currentAuthUser.role === 'cashier' ? 'CSH-01' : 'ADMIN-01',
-      designation:
-        currentAuthUser.role === 'admin'
-          ? 'System Administrator'
-          : currentAuthUser.role === 'cashier'
-          ? 'Cashier'
-          : 'Staff',
-      branchName: 'Main Store',
-      email: currentAuthUser.email || undefined,
-    })
-  }
-
-  // 2. If online & authenticated, query remote staff_profiles & auth profiles
-  if (!isBackendOffline()) {
-    try {
-      const { data: { session } } = await client.auth.getSession()
-      if (session) {
-        if (isUuid(companyId)) {
-          const { data: staffList } = await client
-            .from('staff_profiles')
-            .select('id, user_id, staff_code, first_name, last_name, designation, role_level, email, branches_ref:branches(name)')
-            .eq('company_id', companyId)
-            .eq('is_active', true)
-            .order('staff_code', { ascending: true })
-
-          if (staffList && staffList.length > 0) {
-            staffList.forEach((s: any) => {
-              const val = s.user_id || s.id
-              if (!staffItems.some((item) => item.value === val)) {
-                const fullName = `${s.first_name}${s.last_name ? ' ' + s.last_name : ''}`.trim()
-                staffItems.push({
-                  value: val,
-                  label: `${fullName} (${s.staff_code} - ${s.designation || s.role_level || 'Staff'})`,
-                  fullName,
-                  code: s.staff_code,
-                  designation: s.designation || s.role_level || 'Staff',
-                  branchName: s.branches_ref?.name || undefined,
-                  email: s.email || undefined,
-                })
-              }
-            })
-          }
-        }
-
-        // Also query registered Supabase user profiles (e.g. cashier@gmail.com / casher@gmail.com)
-        const { data: profileList } = await client
-          .from('profiles')
-          .select('id, full_name, username')
-
-        if (profileList && profileList.length > 0) {
-          profileList.forEach((p: { id: string; full_name?: string | null; username?: string | null }) => {
-            const pUsername = (p.username || '').trim().toLowerCase()
-            const alreadyPresent = staffItems.some(
-              (item) =>
-                item.value === p.id ||
-                (pUsername !== '' && (item.email || '').trim().toLowerCase().startsWith(`${pUsername}@`))
-            )
-            if (!alreadyPresent) {
-              const looksCashier =
-                pUsername.startsWith('casher') ||
-                pUsername.startsWith('cashier') ||
-                (p.full_name || '').toLowerCase().includes('cashier') ||
-                (p.full_name || '').toLowerCase().includes('casher')
-              const roleLabel = looksCashier
-                ? 'Cashier'
-                : pUsername.startsWith('admin') || pUsername === 'babybloom'
-                ? 'System Administrator'
-                : 'Staff'
-              const fullName = (p.full_name || '').trim() || (looksCashier ? 'Cashier' : pUsername || 'User')
-              staffItems.push({
-                value: p.id,
-                label: `${fullName} (${pUsername || p.id.slice(0, 8)} - ${roleLabel})`,
-                fullName,
-                code: looksCashier ? 'CSH-01' : undefined,
-                designation: roleLabel,
-                branchName: 'Main Store',
-                email: pUsername.includes('@') ? pUsername : undefined,
-              })
-            }
-          })
-        }
-      }
-    } catch {
-      // fallback
-    }
-  }
-
-  // Always ensure cashier@gmail.com is selectable in the Privilege Matrix
-  if (!staffItems.some((item) => (item.email || '').trim().toLowerCase() === 'cashier@gmail.com')) {
-    staffItems.push({
-      value: 'cashier@gmail.com',
-      label: 'Cashier (CSH-01 - Cashier)',
-      fullName: 'Cashier',
-      code: 'CSH-01',
-      designation: 'Cashier',
-      branchName: 'Main Store',
-      email: 'cashier@gmail.com',
-    })
-  }
-
-  if (staffItems.length > 0) {
-    return staffItems
-  }
-
-  return [
-    {
-      value: '00000000-0000-0000-0000-000000000000',
-      label: 'System Admin / Main Cashier',
-      fullName: 'System Administrator',
-      designation: 'Super Admin',
-      email: 'admin@babybloom.lk',
-    },
-  ]
 }
 
 export const STORAGE_KEY_POS_REGISTERS = 'bb_pos_registers'
@@ -908,14 +933,18 @@ export function getStoredPosRegisters(): PosRegister[] {
       const parsed = JSON.parse(raw)
       if (Array.isArray(parsed)) return parsed
     }
-  } catch {}
+  } catch (err) {
+    console.warn('Could not read POS registers from localStorage:', err)
+  }
   return []
 }
 
 export function saveStoredPosRegisters(items: PosRegister[]) {
   try {
     localStorage.setItem(STORAGE_KEY_POS_REGISTERS, JSON.stringify(items))
-  } catch {}
+  } catch (err) {
+    console.warn('Could not save POS registers to localStorage:', err)
+  }
 }
 
 export function getStoredPosShifts(): PosShift[] {
@@ -925,14 +954,18 @@ export function getStoredPosShifts(): PosShift[] {
       const parsed = JSON.parse(raw)
       if (Array.isArray(parsed)) return parsed
     }
-  } catch {}
+  } catch (err) {
+    console.warn('Could not read POS shifts from localStorage:', err)
+  }
   return []
 }
 
 export function saveStoredPosShifts(items: PosShift[]) {
   try {
     localStorage.setItem(STORAGE_KEY_POS_SHIFTS, JSON.stringify(items))
-  } catch {}
+  } catch (err) {
+    console.warn('Could not save POS shifts to localStorage:', err)
+  }
 }
 
 export async function fetchPosRegisters(branchId?: string): Promise<PosRegister[]> {
@@ -1221,7 +1254,7 @@ export async function fetchActiveShift(registerId: string): Promise<PosShift | n
     try {
       const companyId = await currentCompanyId()
       if (isUuid(companyId)) {
-        let query = getTable('pos_shifts')
+        const query = getTable('pos_shifts')
           .select('*, pos_registers(name)')
           .eq('register_id', registerId)
           .eq('status', 'open')

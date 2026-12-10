@@ -158,14 +158,18 @@ export function getStoredJournalEntries(): JournalEntry[] {
       const parsed = JSON.parse(raw)
       if (Array.isArray(parsed)) return parsed as JournalEntry[]
     }
-  } catch {}
+  } catch (err) {
+    console.warn('Could not read journal entries from localStorage:', err)
+  }
   return []
 }
 
 export function saveStoredJournalEntries(list: JournalEntry[]): void {
   try {
     localStorage.setItem(STORAGE_KEY_JOURNALS, JSON.stringify(list))
-  } catch {}
+  } catch (err) {
+    console.warn('Could not save journal entries to localStorage:', err)
+  }
 }
 
 export function getStoredDebitCreditNotes(): DebitCreditNote[] {
@@ -175,14 +179,18 @@ export function getStoredDebitCreditNotes(): DebitCreditNote[] {
       const parsed = JSON.parse(raw)
       if (Array.isArray(parsed)) return parsed as DebitCreditNote[]
     }
-  } catch {}
+  } catch (err) {
+    console.warn('Could not read debit/credit notes from localStorage:', err)
+  }
   return []
 }
 
 export function saveStoredDebitCreditNotes(list: DebitCreditNote[]): void {
   try {
     localStorage.setItem(STORAGE_KEY_NOTES, JSON.stringify(list))
-  } catch {}
+  } catch (err) {
+    console.warn('Could not save debit/credit notes to localStorage:', err)
+  }
 }
 
 // --- Journal Entries & Lines ---
@@ -203,7 +211,7 @@ export async function fetchJournalEntries(branchId?: string): Promise<JournalEnt
       if (branchId && isUuid(branchId)) query = query.eq('branch_id', branchId)
 
       const { data, error } = await query
-      if (!error && data && data.length > 0) {
+      if (!error && data) {
         const rows = (data || []) as unknown as Array<
           JournalEntry & {
             journal_entry_lines?: Array<
@@ -465,7 +473,7 @@ export async function fetchDebitCreditNotes(branchId?: string): Promise<DebitCre
       if (branchId && isUuid(branchId)) query = query.eq('branch_id', branchId)
 
       const { data, error } = await query
-      if (!error && data && data.length > 0) {
+      if (!error && data) {
         const rows = data as unknown as DebitCreditNote[]
         saveStoredDebitCreditNotes(rows)
         return rows
@@ -548,7 +556,9 @@ export async function fetchTrialBalance(): Promise<TrialBalanceItem[]> {
       .eq('company_id', companyId)
       .order('account_code', { ascending: true })
     if (!error && data) return data as unknown as TrialBalanceItem[]
-  } catch {}
+  } catch (err) {
+    console.error('fetchTrialBalance failed:', err)
+  }
 
   const coa = getStoredChartAccountsList()
   return coa.map((a) => ({
@@ -576,7 +586,9 @@ export async function fetchDayBook(branchId?: string): Promise<DayBookItem[]> {
 
     const { data, error } = await query
     if (!error && data) return data as unknown as DayBookItem[]
-  } catch {}
+  } catch (err) {
+    console.error('fetchDayBook failed:', err)
+  }
 
   return []
 }
@@ -591,7 +603,9 @@ export async function fetchProfitLoss(): Promise<ProfitLossItem[]> {
       // view filter if applicable
     }
     if (!error && data) return data as unknown as ProfitLossItem[]
-  } catch {}
+  } catch (err) {
+    console.error('fetchProfitLoss failed:', err)
+  }
 
   return []
 }
@@ -608,7 +622,9 @@ export async function fetchExpenseSummary(branchId?: string): Promise<ExpenseSum
 
     const { data, error } = await query
     if (!error && data) return data as unknown as ExpenseSummaryItem[]
-  } catch {}
+  } catch (err) {
+    console.error('fetchExpenseSummary failed:', err)
+  }
 
   return []
 }

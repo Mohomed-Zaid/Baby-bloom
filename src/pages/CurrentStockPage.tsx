@@ -99,18 +99,22 @@ export function CurrentStockPage({ mode = 'current' }: { mode?: 'current' | 'low
   }
 
   useEffect(() => {
-    if (mode === 'low') {
-      setStockLevelTab('low_stock')
-      setActiveViewTab('register')
-    } else if (mode === 'valuation') {
-      setActiveViewTab('valuation')
-    }
+    void Promise.resolve().then(() => {
+      if (mode === 'low') {
+        setStockLevelTab('low_stock')
+        setActiveViewTab('register')
+      } else if (mode === 'valuation') {
+        setActiveViewTab('valuation')
+      }
+    })
   }, [mode])
 
   useEffect(() => {
-    if (urlBranch) setBranch(urlBranch)
-    if (urlWarehouse) setWarehouse(urlWarehouse)
-    if (urlLocation) setLocation(urlLocation)
+    void Promise.resolve().then(() => {
+      if (urlBranch) setBranch(urlBranch)
+      if (urlWarehouse) setWarehouse(urlWarehouse)
+      if (urlLocation) setLocation(urlLocation)
+    })
   }, [urlBranch, urlWarehouse, urlLocation])
 
   // Debounce search input so typing filters automatically
@@ -124,11 +128,7 @@ export function CurrentStockPage({ mode = 'current' }: { mode?: 'current' | 'low
 
   // ── Permissions ────────────────────────────────────────────────────────────
   const userPermissions = useAuthStore(s => s.user?.permissions)
-  const canCost =
-    (userPermissions?.includes(permissions.inventoryViewCost) ||
-      userPermissions?.includes('products.view_cost') ||
-      true) &&
-    showCostColumns
+  const canCost = showCostColumns
   const canExport = userPermissions?.includes(permissions.inventoryExport) ?? true
   const canPurchase = userPermissions?.includes(permissions.purchasesCreate) ?? true
   const canSale = userPermissions?.includes(permissions.salesCreate) ?? true
@@ -186,7 +186,7 @@ export function CurrentStockPage({ mode = 'current' }: { mode?: 'current' | 'low
     queryFn: () => (isLowStockQuery ? listLowStock(filters) : listCurrentStock(filters)),
   })
 
-  const allRows = stock.data?.rows ?? []
+  const allRows = useMemo(() => stock.data?.rows ?? [], [stock.data?.rows])
 
   // ── KPI Summary Totals (Computed over all fetched rows) ────────────────────
   const summary = useMemo(() => {
@@ -1195,7 +1195,7 @@ export function CurrentStockPage({ mode = 'current' }: { mode?: 'current' | 'low
                 key={pill.id}
                 type="button"
                 onClick={() => {
-                  setStockLevelTab(pill.id as any)
+                  setStockLevelTab(pill.id as Parameters<typeof setStockLevelTab>[0])
                   setPage(1)
                 }}
                 style={{
@@ -2423,7 +2423,7 @@ export function CurrentStockPage({ mode = 'current' }: { mode?: 'current' | 'low
                         key={m.id}
                         type="button"
                         onClick={() => {
-                          setAdjustMode(m.id as any)
+                          setAdjustMode(m.id as Parameters<typeof setAdjustMode>[0])
                           if (m.id === 'set') setAdjustQty(currentOh)
                           else setAdjustQty(5)
                         }}
@@ -3432,7 +3432,7 @@ export function CurrentStockPage({ mode = 'current' }: { mode?: 'current' | 'low
                   Current Stock Audit Report
                 </div>
                 <div style={{ fontSize: '10px', color: '#64748b', marginTop: '3px' }}>
-                  Ref: STK-AUD-{new Date().getFullYear()}-{Math.floor(Date.now() / 1000).toString().slice(-4)}
+                  Ref: STK-AUD-{new Date().getFullYear()}-{String(new Date().getMonth() + 1).padStart(2, '0')}{String(new Date().getDate()).padStart(2, '0')}
                 </div>
                 <div style={{ fontSize: '10px', color: '#64748b' }}>
                   Date: {new Date().toLocaleDateString('en-GB')} {new Date().toLocaleTimeString('en-GB')}

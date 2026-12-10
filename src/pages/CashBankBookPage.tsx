@@ -97,7 +97,7 @@ export function CashBankBookPage() {
   const [contraDirection, setContraDirection] = useState<'cash_to_bank' | 'bank_to_cash'>('cash_to_bank')
   const [contraAmount, setContraAmount] = useState<number | ''>('')
   const [contraDate, setContraDate] = useState(today)
-  const [contraRef, setContraRef] = useState(`CONTRA-2026-${Math.floor(1000 + Math.random() * 9000)}`)
+  const [contraRef, setContraRef] = useState(() => `CONTRA-2026-${Math.floor(1000 + Math.random() * 9000)}`)
   const [contraBranch, setContraBranch] = useState('Colombo Main Branch')
   const [contraNarration, setContraNarration] = useState('')
 

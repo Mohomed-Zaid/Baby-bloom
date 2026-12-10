@@ -16,25 +16,18 @@ import {
   Printer,
   ShieldCheck,
   Building,
-  Mail,
   Phone,
-  Calendar,
   CheckCircle2,
-  XCircle,
   Eye,
-  SlidersHorizontal,
   LayoutGrid,
   List,
   BadgeCheck,
   Award,
-  Truck,
-  Key,
   FolderTree,
   BookOpen,
   Wallet,
   Landmark,
   Scale,
-  Receipt,
   UserCheck,
 } from 'lucide-react'
 import { listStaff, createStaff, updateStaff, toggleStaffStatus } from '../services/staffService'
@@ -194,7 +187,7 @@ export const StaffPage: React.FC = () => {
         (s) => s.id === staffIdParam || s.staff_code === staffIdParam
       )
       if (match) {
-        setDetailsModalStaff(match)
+        void Promise.resolve().then(() => setDetailsModalStaff(match))
       }
     }
   }, [params.id, staffList])
@@ -747,7 +740,7 @@ export const StaffPage: React.FC = () => {
             <select
               value={statusFilter}
               onChange={(e) => {
-                setStatusFilter(e.target.value as any)
+                setStatusFilter(e.target.value as 'active' | 'inactive' | 'all')
                 setPage(1)
               }}
               className="px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-xs text-[#e2f1ef] font-semibold focus:ring-2 focus:ring-[#38d4c5] focus:outline-none"
@@ -1240,7 +1233,6 @@ export const StaffPage: React.FC = () => {
               <button
                 type="button"
                 onClick={() => {
-                  const staff = detailsModalStaff
                   setDetailsModalStaff(null)
                   navigate('/admin/security')
                 }}
@@ -1444,7 +1436,7 @@ export const StaffPage: React.FC = () => {
                       </label>
                       <select
                         value={formData.gender}
-                        onChange={(e) => setFormData({ ...formData, gender: e.target.value as any })}
+                        onChange={(e) => setFormData({ ...formData, gender: e.target.value as 'MALE' | 'FEMALE' })}
                         className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white focus:ring-2 focus:ring-[#38d4c5] focus:outline-none"
                       >
                         <option value="MALE" className="bg-[#082321]">Male</option>

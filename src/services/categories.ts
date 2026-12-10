@@ -112,29 +112,11 @@ export async function listCategoriesPaginated(params: {
       }
 
       const { data, error, count } = await query
-      if (!error && data && data.length > 0) {
-        const localList = getStoredCategoriesList()
-        const dbIds = new Set(data.map((r: { id: string }) => r.id))
-        const unSyncedLocal = localList.filter((l) => !dbIds.has(l.id) && l.id.startsWith('cat-'))
-
-        let combined = [...(data as CategoryRow[]), ...unSyncedLocal]
-        if (params.status === 'active') combined = combined.filter((c) => c.is_active)
-        else if (params.status === 'inactive') combined = combined.filter((c) => !c.is_active)
-        if (params.search?.trim()) {
-          const q = params.search.trim().toLowerCase()
-          combined = combined.filter(
-            (c) =>
-              c.code.toLowerCase().includes(q) ||
-              c.name.toLowerCase().includes(q) ||
-              (c.description && c.description.toLowerCase().includes(q))
-          )
-        }
-
+      if (!error && data) {
         const nameMap = new Map<string, string>()
-        combined.forEach((c) => nameMap.set(c.id, c.name))
-        localList.forEach((c) => nameMap.set(c.id, c.name))
+        ;(data as CategoryRow[]).forEach((c) => nameMap.set(c.id, c.name))
 
-        const rows: CategoryRow[] = combined.slice(0, pageSize).map((row) => ({
+        const rows: CategoryRow[] = (data as CategoryRow[]).map((row) => ({
           id: row.id,
           company_id: row.company_id,
           parent_id: row.parent_id || null,
@@ -148,11 +130,16 @@ export async function listCategoriesPaginated(params: {
 
         return {
           rows,
-          count: (count ?? data.length) + unSyncedLocal.length,
+          count: count ?? data.length,
         }
       }
-    } catch {
-      // Backend error (400, 401, offline) -> fallback to local storage
+      if (error) {
+        console.error('listCategories failed:', error)
+        throw new Error(error.message)
+      }
+    } catch (err) {
+      console.error('listCategories error:', err)
+      throw err
     }
   }
 
@@ -201,17 +188,16 @@ export async function listCategoryOptions(): Promise<{ id: string; name: string;
         .eq('is_active', true)
         .order('name', { ascending: true })
 
-      if (!error && data && data.length > 0) {
-        const localList = getStoredCategoriesList().filter((c) => c.is_active)
-        const dbIds = new Set(data.map((r: { id: string }) => r.id))
-        const unSynced = localList.filter((l) => !dbIds.has(l.id))
-        return [
-          ...(data as { id: string; name: string; code: string }[]),
-          ...unSynced.map((u) => ({ id: u.id, name: u.name, code: u.code })),
-        ]
+      if (!error && data) {
+        return data as { id: string; name: string; code: string }[]
       }
-    } catch {
-      // Fallback
+      if (error) {
+        console.error('listCategoryOptions failed:', error)
+        throw new Error(error.message)
+      }
+    } catch (err) {
+      console.error('listCategoryOptions error:', err)
+      throw err
     }
   }
 
@@ -221,7 +207,7 @@ export async function listCategoryOptions(): Promise<{ id: string; name: string;
 
 export async function createCategory(input: CreateCategoryInput): Promise<CategoryRow> {
   const localList = getStoredCategoriesList()
-  let code = input.code?.trim()
+  let code = input.code?.trim().toUpperCase()
   if (!code) {
     const numericCodes = localList
       .map((c) => parseInt(c.code.replace(/\D/g, ''), 10))
@@ -229,6 +215,9 @@ export async function createCategory(input: CreateCategoryInput): Promise<Catego
     const maxNum = numericCodes.length > 0 ? Math.max(...numericCodes) : 0
     code = String(maxNum + 1).padStart(3, '0')
   }
+
+  const normalizedName = input.name.trim().toUpperCase()
+  const normalizedDescription = input.description?.trim().toUpperCase() || null
 
   let createdId = `cat-${Date.now()}`
   let dbRow: CategoryRow | null = null
@@ -240,9 +229,9 @@ export async function createCategory(input: CreateCategoryInput): Promise<Catego
       const payload: Record<string, unknown> = {
         company_id: companyId,
         code,
-        name: input.name.trim(),
+        name: normalizedName,
         parent_id: isUuid(input.parent_id) ? input.parent_id : null,
-        description: input.description?.trim() || null,
+        description: normalizedDescription,
         is_active: input.is_active ?? true,
       }
 
@@ -270,8 +259,8 @@ export async function createCategory(input: CreateCategoryInput): Promise<Catego
     company_id: dbRow?.company_id || 'company-babybloom',
     parent_id: input.parent_id || null,
     code,
-    name: input.name.trim(),
-    description: input.description?.trim() || null,
+    name: normalizedName,
+    description: normalizedDescription,
     is_active: input.is_active ?? true,
     created_at: dbRow?.created_at || new Date().toISOString(),
     parent_name: parentName,
@@ -284,14 +273,19 @@ export async function createCategory(input: CreateCategoryInput): Promise<Catego
 }
 
 export async function updateCategory(input: UpdateCategoryInput): Promise<CategoryRow> {
+  const normalizedName = input.name !== undefined ? input.name.trim().toUpperCase() : undefined
+  const normalizedCode = input.code !== undefined ? input.code.trim().toUpperCase() : undefined
+  const normalizedDescription =
+    input.description !== undefined ? input.description.trim().toUpperCase() || null : undefined
+
   if (!isBackendOffline()) {
     try {
       const supabase = db()
       const payload: Record<string, unknown> = {}
-      if (input.name !== undefined) payload.name = input.name.trim()
-      if (input.code !== undefined) payload.code = input.code.trim()
+      if (normalizedName !== undefined) payload.name = normalizedName
+      if (normalizedCode !== undefined) payload.code = normalizedCode
       if (input.parent_id !== undefined) payload.parent_id = isUuid(input.parent_id) ? input.parent_id : null
-      if (input.description !== undefined) payload.description = input.description.trim() || null
+      if (normalizedDescription !== undefined) payload.description = normalizedDescription
       if (input.is_active !== undefined) payload.is_active = input.is_active
       payload.updated_at = new Date().toISOString()
 
@@ -310,10 +304,10 @@ export async function updateCategory(input: UpdateCategoryInput): Promise<Catego
       : existing.parent_name
     const updated: CategoryRow = {
       ...existing,
-      code: input.code !== undefined ? input.code.trim() : existing.code,
-      name: input.name !== undefined ? input.name.trim() : existing.name,
+      code: normalizedCode !== undefined ? normalizedCode : existing.code,
+      name: normalizedName !== undefined ? normalizedName : existing.name,
       parent_id: input.parent_id !== undefined ? (input.parent_id || null) : existing.parent_id,
-      description: input.description !== undefined ? (input.description.trim() || null) : existing.description,
+      description: normalizedDescription !== undefined ? normalizedDescription : existing.description,
       is_active: input.is_active !== undefined ? input.is_active : existing.is_active,
       parent_name: parentName,
     }
@@ -325,8 +319,8 @@ export async function updateCategory(input: UpdateCategoryInput): Promise<Catego
   return {
     id: input.id,
     company_id: 'company-babybloom',
-    code: input.code || '001',
-    name: input.name || '',
+    code: normalizedCode || '001',
+    name: normalizedName || '',
     parent_id: input.parent_id || null,
     description: input.description || null,
     is_active: input.is_active ?? true,

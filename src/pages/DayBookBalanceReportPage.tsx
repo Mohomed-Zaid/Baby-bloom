@@ -132,7 +132,9 @@ export const DayBookBalanceReportPage: React.FC = () => {
               }
             }
           }
-        } catch {}
+        } catch (err) {
+          console.error('Failed to fetch invoice payments for Day Book:', err)
+        }
       }
 
       const rows: DayBookInvoiceRow[] = activeInvoices.map((inv) => {

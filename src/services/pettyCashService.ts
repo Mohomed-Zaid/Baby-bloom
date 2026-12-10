@@ -164,7 +164,10 @@ export async function fetchPettyCashVouchers(branchId?: string): Promise<PettyCa
           }))
         }
       }
-    } catch {}
+    } catch (err) {
+      console.error('Failed to fetch petty cash vouchers:', err)
+      throw err
+    }
   }
 
   // Merge remote + local vouchers (deduplicated by id or voucher_number)
@@ -219,48 +222,44 @@ export async function createPettyCashVoucher(
     creator_name: user,
   }
 
-  saveStoredPettyCashVouchers([newVoucher, ...existing])
-
   if (!isBackendOffline()) {
-    try {
-      const companyId = await currentCompanyId()
-      let resolvedBranchId = isUuid(valid.branch_id) ? valid.branch_id : ''
-      if (!resolvedBranchId) {
-        const { data: fb } = await requireSupabase()
-          .from('branches')
-          .select('id')
-          .eq('is_active', true)
-          .limit(1)
-          .maybeSingle()
-        const fbId = (fb as { id?: string } | null)?.id
-        if (isUuid(fbId)) resolvedBranchId = fbId!
+    const res = await callRpc<{ id: string; voucher_number: string; status: string; amount: number }>(
+      'create_petty_cash_voucher',
+      {
+        p_voucher: {
+          branch_id: valid.branch_id,
+          voucher_date: valid.voucher_date,
+          expense_account_id: valid.expense_account_id,
+          payee: valid.payee,
+          amount: valid.amount,
+          description: valid.description,
+          receipt_number: valid.receipt_number || null,
+          receipt_attachment_url: valid.receipt_attachment_url || null,
+        },
       }
-      if (isUuid(companyId) && isUuid(resolvedBranchId)) {
-        const { data: inserted } = await getTable('petty_cash_vouchers')
-          .insert({
-            company_id: companyId,
-            branch_id: resolvedBranchId,
-            voucher_number: voucherNum,
-            voucher_date: valid.voucher_date,
-            ...(isUuid(valid.expense_account_id) ? { expense_account_id: valid.expense_account_id } : {}),
-            payee: valid.payee,
-            amount: valid.amount,
-            description: valid.description,
-            receipt_attachment_url: valid.receipt_attachment_url || null,
-            status: 'draft',
-          } as unknown as never)
-          .select('id')
-          .maybeSingle()
-        const insertedId = (inserted as { id?: string } | null)?.id
-        if (insertedId) {
-          newVoucher.id = insertedId
-          saveStoredPettyCashVouchers([newVoucher, ...existing])
-        }
-      }
-    } catch (err) {
-      console.warn('Supabase petty cash insert failed, retained locally:', err)
+    )
+    if (res.error) {
+      console.error('Failed to create petty cash voucher:', res.error)
+      throw new Error(res.error.message)
+    }
+    if (res.data) {
+      newVoucher.id = res.data.id
+      newVoucher.voucher_number = res.data.voucher_number
+      void logSystemAction({
+        branchId: valid.branch_id,
+        eventType: 'other',
+        severity: 'info',
+        targetTable: 'petty_cash_vouchers',
+        targetId: newVoucher.id,
+        action: 'petty_cash_created',
+        title: `Petty Cash Draft Created: ${newVoucher.voucher_number} (Rs. ${Number(valid.amount).toFixed(2)})`,
+        details: { payee: valid.payee, category: valid.category, voucher_number: newVoucher.voucher_number },
+      })
+      return newVoucher
     }
   }
+
+  saveStoredPettyCashVouchers([newVoucher, ...existing])
 
   void logSystemAction({
     branchId: valid.branch_id,
@@ -281,6 +280,26 @@ export async function approvePettyCashVoucher(voucherId: string): Promise<void> 
   const existing = getStoredPettyCashVouchers()
   const idx = existing.findIndex((v) => v.id === voucherId)
   const voucherNum = idx !== -1 ? existing[idx]?.voucher_number : voucherId
+
+  if (!isBackendOffline()) {
+    const res = await callRpc<{ success: boolean }>('approve_petty_cash_voucher', {
+      p_voucher_id: voucherId,
+    })
+    if (res.error) {
+      console.error('Failed to approve petty cash voucher:', res.error)
+      throw new Error(res.error.message)
+    }
+    void logSystemAction({
+      eventType: 'other',
+      severity: 'info',
+      targetTable: 'petty_cash_vouchers',
+      targetId: voucherId,
+      action: 'petty_cash_approved',
+      title: `Petty Cash Voucher Approved: ${voucherNum}`,
+    })
+    return
+  }
+
   if (idx !== -1 && existing[idx]) {
     existing[idx] = {
       ...existing[idx]!,
@@ -291,26 +310,6 @@ export async function approvePettyCashVoucher(voucherId: string): Promise<void> 
       updated_at: new Date().toISOString(),
     }
     saveStoredPettyCashVouchers(existing)
-  }
-
-  if (!isBackendOffline() && isUuid(voucherId)) {
-    try {
-      const companyId = await currentCompanyId()
-      const client = requireSupabase()
-      const { data: userAuth } = await client.auth.getUser()
-
-      await getTable('petty_cash_vouchers')
-        .update({
-          status: 'approved',
-          approved_by: userAuth?.user?.id || null,
-          approved_at: new Date().toISOString(),
-          updated_at: new Date().toISOString(),
-        } as unknown as never)
-        .eq('id', voucherId)
-        .eq('company_id', companyId)
-    } catch (err) {
-      console.warn('Supabase approve failed, saved locally:', err)
-    }
   }
 
   void logSystemAction({
@@ -326,6 +325,26 @@ export async function approvePettyCashVoucher(voucherId: string): Promise<void> 
 export async function postPettyCashVoucher(
   voucherId: string
 ): Promise<{ success: boolean; voucher_id: string; voucher_number: string; journal_entry_id: string; amount: number; status: string }> {
+  if (!isBackendOffline()) {
+    const res = await callRpc<{ success: boolean; voucher_id: string; voucher_number: string; journal_entry_id: string; amount: number; status: string }>(
+      'post_petty_cash_voucher',
+      { p_voucher_id: voucherId }
+    )
+    if (res.error || !res.data) {
+      console.error('Failed to post petty cash voucher:', res.error)
+      throw new Error(res.error?.message || 'Failed to post petty cash voucher')
+    }
+    void logSystemAction({
+      eventType: 'other',
+      severity: 'medium',
+      targetTable: 'petty_cash_vouchers',
+      targetId: voucherId,
+      action: 'petty_cash_posted',
+      title: `Petty Cash Disbursed & Posted: ${res.data.voucher_number} (Rs. ${Number(res.data.amount).toFixed(2)})`,
+    })
+    return res.data
+  }
+
   const user = activeUserName()
   const existing = getStoredPettyCashVouchers()
   const idx = existing.findIndex((v) => v.id === voucherId)
@@ -355,28 +374,6 @@ export async function postPettyCashVoucher(
       transaction_type: 'cash_out',
       direction: 'out',
     })
-  }
-
-  if (!isBackendOffline() && isUuid(voucherId)) {
-    try {
-      const res = await callRpc<{ success: boolean; voucher_id: string; voucher_number: string; journal_entry_id: string; amount: number; status: string }>(
-        'post_petty_cash_voucher',
-        { p_voucher_id: voucherId }
-      )
-      if (!res.error && res.data) {
-        void logSystemAction({
-          eventType: 'other',
-          severity: 'medium',
-          targetTable: 'petty_cash_vouchers',
-          targetId: voucherId,
-          action: 'petty_cash_posted',
-          title: `Petty Cash Disbursed & Posted: ${res.data.voucher_number} (Rs. ${Number(res.data.amount).toFixed(2)})`,
-        })
-        return res.data
-      }
-    } catch (err) {
-      console.warn('Supabase post RPC failed, using local posted data:', err)
-    }
   }
 
   void logSystemAction({
@@ -426,20 +423,23 @@ export async function replenishPettyCashService(
     created_at: new Date().toISOString(),
   }
 
-  saveStoredImprestReplenishments([newRep, ...existingReps])
-
-  if (!isBackendOffline() && isUuid(valid.branch_id) && isUuid(valid.source_account_id)) {
-    try {
-      await callRpc('replenish_petty_cash', {
-        p_branch_id: valid.branch_id,
-        p_source_account_id: valid.source_account_id,
-        p_amount: valid.amount,
-        p_reference: valid.reference || null,
-      })
-    } catch (err) {
-      console.warn('Supabase replenishment RPC failed, stored locally:', err)
+  if (!isBackendOffline()) {
+    if (!isUuid(valid.branch_id) || !isUuid(valid.source_account_id)) {
+      throw new Error('Valid branch and source funding account are required to replenish petty cash')
+    }
+    const { error: rpcErr } = await requireSupabase().rpc('replenish_petty_cash' as never, {
+      p_branch_id: valid.branch_id,
+      p_source_account_id: valid.source_account_id,
+      p_amount: valid.amount,
+      p_reference: valid.reference || null,
+    } as never)
+    if (rpcErr) {
+      console.error('replenish_petty_cash RPC failed:', rpcErr)
+      throw new Error(rpcErr.message || 'Failed to replenish petty cash')
     }
   }
+
+  saveStoredImprestReplenishments([newRep, ...existingReps])
 
   void logSystemAction({
     branchId: valid.branch_id,
@@ -507,8 +507,12 @@ export function fetchImprestReplenishments(branchId?: string): ImprestReplenishm
     : reps
 }
 
-export function fetchImprestSettings(_branchId?: string): ImprestSettings {
-  return getStoredImprestSettings()
+export function fetchImprestSettings(branchId?: string): ImprestSettings {
+  const settings = getStoredImprestSettings()
+  if (branchId && isUuid(branchId) && !settings.branch_id) {
+    return { ...settings, branch_id: branchId }
+  }
+  return settings
 }
 
 export function updateImprestSettings(settings: ImprestSettings): void {

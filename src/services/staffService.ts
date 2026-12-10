@@ -244,34 +244,18 @@ export async function listStaff(filters: {
     }
 
     const { data, error } = await query
-    if (!error && data && Array.isArray(data) && data.length > 0) {
+    if (!error && Array.isArray(data)) {
       const remoteRows = (data as Array<Record<string, unknown>>).map(mapStaffRow)
-      const remoteIds = new Set(remoteRows.map((r) => r.id))
-      const remoteCodes = new Set(remoteRows.map((r) => r.staff_code))
-      const localOnly = localList.filter((l) => !remoteIds.has(l.id) && !remoteCodes.has(l.staff_code))
-      const merged = [...remoteRows, ...localOnly]
-      saveStoredStaffList(merged)
-      let result = [...merged]
-      if (filters.status === 'active' || filters.activeOnly) result = result.filter((s) => s.is_active)
-      else if (filters.status === 'inactive') result = result.filter((s) => !s.is_active)
-      if (filters.branchId && filters.branchId !== 'all') result = result.filter((s) => !s.branch_id || s.branch_id === filters.branchId)
-      if (filters.roleLevel) result = result.filter((s) => s.role_level === filters.roleLevel)
-      if (filters.search?.trim()) {
-        const q = filters.search.trim().toLowerCase()
-        result = result.filter(
-          (s) =>
-            s.staff_code.toLowerCase().includes(q) ||
-            s.first_name.toLowerCase().includes(q) ||
-            (s.last_name && s.last_name.toLowerCase().includes(q)) ||
-            s.mobile_number.toLowerCase().includes(q) ||
-            (s.nick_name && s.nick_name.toLowerCase().includes(q)) ||
-            (s.area && s.area.toLowerCase().includes(q))
-        )
-      }
-      return result
+      saveStoredStaffList(remoteRows)
+      return remoteRows
     }
-  } catch {
-    // fallback
+    if (error) {
+      console.error('listStaff failed:', error)
+      throw new Error(error.message)
+    }
+  } catch (err) {
+    console.error('listStaff error:', err)
+    throw err
   }
 
   return filterLocally()

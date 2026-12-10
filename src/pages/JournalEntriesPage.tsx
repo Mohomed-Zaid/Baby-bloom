@@ -16,19 +16,13 @@ import {
   ExternalLink,
   Printer,
   Eye,
-  Sliders,
-  DollarSign,
   Building2,
   Calendar,
   Layers,
   Sparkles,
-  ShieldCheck,
   Search,
   Wallet,
-  Coins,
-  Receipt,
   Banknote,
-  FileText,
   User,
   Truck,
   Plus,
@@ -43,7 +37,7 @@ import {
   fetchDebitCreditNotes,
   createDebitCreditNote,
 } from '../services/accountingService'
-import type { JournalEntry, DebitCreditNote } from '../types/admin'
+import type { JournalEntry } from '../types/admin'
 
 const formatCurrency = (val: number) => {
   return new Intl.NumberFormat('en-LK', {
@@ -1184,7 +1178,7 @@ export const JournalEntriesPage: React.FC = () => {
                   </label>
                   <select
                     value={noteType}
-                    onChange={(e) => setNoteType(e.target.value as any)}
+                    onChange={(e) => setNoteType(e.target.value as 'credit_note' | 'debit_note')}
                     className="w-full px-3 py-2 rounded-xl bg-[#021110] text-white border border-[#164e48] focus:border-[#38d4c5] outline-none"
                   >
                     <option value="credit_note">Credit Note (Credit Allowance)</option>
@@ -1199,7 +1193,7 @@ export const JournalEntriesPage: React.FC = () => {
                   <select
                     value={entityType}
                     onChange={(e) => {
-                      setEntityType(e.target.value as any)
+                      setEntityType(e.target.value as 'customer' | 'vendor')
                       setEntityId('')
                     }}
                     className="w-full px-3 py-2 rounded-xl bg-[#021110] text-white border border-[#164e48] focus:border-[#38d4c5] outline-none"
@@ -1270,11 +1264,6 @@ export const JournalEntriesPage: React.FC = () => {
                 type="button"
                 disabled={!entityId || noteAmount <= 0 || !noteReason.trim() || createNoteMutation.isPending}
                 onClick={() => {
-                  const selectedName =
-                    entityType === 'customer'
-                      ? customers.find((c) => c.value === entityId)?.label || 'Customer'
-                      : vendors.find((v) => v.value === entityId)?.label || 'Supplier'
-
                   createNoteMutation.mutate({
                     branch_id: branchId || branches[0]?.value || 'b1111111-1111-1111-1111-111111111111',
                     note_type: noteType,

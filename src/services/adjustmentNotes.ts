@@ -1,6 +1,7 @@
 import { requireSupabase } from './client'
 import { currentCompanyId, listLookup } from './masterData'
 import { isBackendOffline } from '../lib/supabase'
+import { findAccount } from '../lib/coaLookup'
 import {
   getStoredDebitCreditNotes,
   saveStoredDebitCreditNotes,
@@ -20,7 +21,74 @@ import { useBranchStore } from '../stores/branchStore'
 import { useAuthStore } from '../stores/authStore'
 import { z } from 'zod'
 
-const db = () => requireSupabase() as any
+type AdjustmentTableClient = {
+  from: (table: string) => {
+    select: (cols?: string) => AdjustmentQuery
+    insert: (vals: unknown) => AdjustmentQuery
+    update: (vals: unknown) => AdjustmentQuery
+  }
+  rpc: (fn: string, args?: Record<string, unknown>) => Promise<{ data: unknown; error: { message: string } | null }>
+  auth: ReturnType<typeof requireSupabase>['auth']
+}
+type AdjustmentQuery = {
+  select: (cols?: string) => AdjustmentQuery
+  eq: (col: string, val: unknown) => AdjustmentQuery
+  in: (col: string, vals: unknown[]) => AdjustmentQuery
+  gte: (col: string, val: unknown) => AdjustmentQuery
+  lte: (col: string, val: unknown) => AdjustmentQuery
+  order: (col: string, opts?: { ascending?: boolean }) => AdjustmentQuery
+  single: () => Promise<{ data: Record<string, unknown> | null; error: { message: string } | null }>
+  maybeSingle: () => Promise<{ data: Record<string, unknown> | null; error: { message: string } | null }>
+  then: <TResult1 = { data: Record<string, unknown>[] | null; error: { message: string } | null }, TResult2 = never>(
+    onfulfilled?: ((value: { data: Record<string, unknown>[] | null; error: { message: string } | null }) => TResult1 | PromiseLike<TResult1>) | null,
+    onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null
+  ) => Promise<TResult1 | TResult2>
+}
+
+const db = () => requireSupabase() as unknown as AdjustmentTableClient
+
+interface LedgerAmountRow {
+  debit_amount: number | null
+  credit_amount: number | null
+}
+
+interface PartyMapEntry {
+  id: string
+  name: string
+  customer_code?: string
+  vendor_code?: string
+  phone?: string
+}
+
+interface CoaNoteAccount {
+  id: string
+  account_code: string
+  account_name: string
+  account_type?: string
+  normal_balance?: string
+  is_control_account?: boolean
+}
+
+type StoredNoteRow = Record<string, unknown> & {
+  id: string
+  company_id: string
+  branch_id: string
+  note_number: string
+  note_type: 'credit_note' | 'debit_note'
+  entity_type: 'customer' | 'vendor'
+  entity_id: string
+  note_date: string
+  amount: number
+  reason: string
+  status: NoteStatus
+  journal_entry_id: string | null
+  created_at: string
+  created_by?: string | null
+  posted_at?: string | null
+  posted_by?: string | null
+  entity_name?: string
+  branch_name?: string
+}
 
 const isUuid = (str: string | null | undefined): boolean =>
   typeof str === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(str)
@@ -52,7 +120,7 @@ export interface AdjustmentNote {
   amount: number
   reason: string
   status: NoteStatus
-  journal_entry_id?: string | null
+  journal_entry_id: string | null
   created_at: string
   created_by?: string | null
   posted_at?: string | null
@@ -134,7 +202,7 @@ export async function fetchPartyOutstandingBalance(
           .eq('customer_id', entityId)
 
         if (!error && data && data.length > 0) {
-          return (data as any[]).reduce(
+          return (data as unknown as LedgerAmountRow[]).reduce(
             (sum, r) => sum + (Number(r.debit_amount) || 0) - (Number(r.credit_amount) || 0),
             0
           )
@@ -147,13 +215,15 @@ export async function fetchPartyOutstandingBalance(
           .eq('vendor_id', entityId)
 
         if (!error && data && data.length > 0) {
-          return (data as any[]).reduce(
+          return (data as unknown as LedgerAmountRow[]).reduce(
             (sum, r) => sum + (Number(r.credit_amount) || 0) - (Number(r.debit_amount) || 0),
             0
           )
         }
       }
-    } catch {}
+    } catch (err) {
+      console.error('Failed to fetch entity ledger balance from Supabase:', err)
+    }
   }
 
   try {
@@ -177,7 +247,7 @@ export async function fetchAdjustmentNotes(
 ): Promise<AdjustmentNote[]> {
   const supabase = db()
   const localStored = getStoredDebitCreditNotes()
-  let notes: any[] = []
+  let notes: StoredNoteRow[] = []
 
   if (!isBackendOffline()) {
     try {
@@ -215,17 +285,17 @@ export async function fetchAdjustmentNotes(
 
         const { data: rawNotes, error } = await query
         if (!error && rawNotes && rawNotes.length > 0) {
-          notes = rawNotes as any[]
+          notes = rawNotes as unknown as StoredNoteRow[]
         }
       }
-    } catch {
-      // fallback to local stored notes
+    } catch (err) {
+      console.error('Failed to fetch adjustment notes from Supabase:', err)
     }
   }
 
   // Merge remote + local unsynced notes so local drafts/posts are never hidden
   const remoteIds = new Set(notes.map((n) => n.id))
-  const localFiltered = (localStored as any[]).filter((n) => !remoteIds.has(n.id))
+  const localFiltered = (localStored as unknown as StoredNoteRow[]).filter((n) => !remoteIds.has(n.id))
   notes = [...notes, ...localFiltered]
 
   if (params.noteType && params.noteType !== 'all') notes = notes.filter((n) => n.note_type === params.noteType)
@@ -244,32 +314,54 @@ export async function fetchAdjustmentNotes(
   ])
   const localBranches = await listLookup('branches', 'name').catch(() => [])
 
-  let customerMap = new Map<string, any>(localCustomers.map((c: any) => [c.value || c.id, { id: c.value || c.id, name: c.label || c.name, code: c.code || '', mobile: c.phone || '' }]))
-  let vendorMap = new Map<string, any>(localVendors.map((v: any) => [v.value || v.id, { id: v.value || v.id, name: v.label || v.name, code: v.code || '', phone: v.phone || '' }]))
-  let branchMap = new Map<string, string>(localBranches.map((b) => [b.value, b.label]))
+  const customerMap = new Map<string, PartyMapEntry>(
+    localCustomers.map((c) => {
+      const rec = c as unknown as { value?: string; id?: string; label?: string; name?: string; code?: string; phone?: string }
+      const id = rec.value || rec.id || ''
+      return [id, { id, name: rec.label || rec.name || '', customer_code: rec.code || '', phone: rec.phone || '' }]
+    })
+  )
+  const vendorMap = new Map<string, PartyMapEntry>(
+    localVendors.map((v) => {
+      const rec = v as unknown as { value?: string; id?: string; label?: string; name?: string; code?: string; phone?: string }
+      const id = rec.value || rec.id || ''
+      return [id, { id, name: rec.label || rec.name || '', vendor_code: rec.code || '', phone: rec.phone || '' }]
+    })
+  )
+  const branchMap = new Map<string, string>(localBranches.map((b) => [b.value, b.label]))
 
   const customerIds = Array.from(new Set(notes.filter((n) => n.entity_type === 'customer').map((n) => n.entity_id))).filter(isUuid)
   const vendorIds = Array.from(new Set(notes.filter((n) => n.entity_type === 'vendor').map((n) => n.entity_id))).filter(isUuid)
   const branchIds = Array.from(new Set(notes.map((n) => n.branch_id))).filter(isUuid)
 
   if (!isBackendOffline()) {
-    try {
-      const [customersRes, vendorsRes, branchesRes] = await Promise.all([
-        customerIds.length > 0
-          ? supabase.from('customers').select('id, name, code, mobile').in('id', customerIds)
-          : Promise.resolve({ data: [] }),
-        vendorIds.length > 0
-          ? supabase.from('vendors').select('id, name, code, phone').in('id', vendorIds)
-          : Promise.resolve({ data: [] }),
-        branchIds.length > 0
-          ? supabase.from('branches').select('id, name').in('id', branchIds)
-          : Promise.resolve({ data: [] }),
-      ])
+    const [customersRes, vendorsRes, branchesRes] = await Promise.all([
+      customerIds.length > 0
+        ? supabase.from('customers').select('id, name, customer_code, phone').in('id', customerIds)
+        : Promise.resolve({ data: [], error: null }),
+      vendorIds.length > 0
+        ? supabase.from('vendors').select('id, name, vendor_code, phone').in('id', vendorIds)
+        : Promise.resolve({ data: [], error: null }),
+      branchIds.length > 0
+        ? supabase.from('branches').select('id, name').in('id', branchIds)
+        : Promise.resolve({ data: [], error: null }),
+    ])
+    if (customersRes.error) {
+      console.error('Failed to load adjustment note customers:', customersRes.error)
+      throw customersRes.error
+    }
+    if (vendorsRes.error) {
+      console.error('Failed to load adjustment note vendors:', vendorsRes.error)
+      throw vendorsRes.error
+    }
+    if (branchesRes.error) {
+      console.error('Failed to load adjustment note branches:', branchesRes.error)
+      throw branchesRes.error
+    }
 
-      ;((customersRes.data || []) as any[]).forEach((c: any) => customerMap.set(c.id, c))
-      ;((vendorsRes.data || []) as any[]).forEach((v: any) => vendorMap.set(v.id, v))
-      ;((branchesRes.data || []) as any[]).forEach((b: any) => branchMap.set(b.id, b.name))
-    } catch {}
+    ;((customersRes.data || []) as unknown as PartyMapEntry[]).forEach((c) => customerMap.set(c.id, c))
+    ;((vendorsRes.data || []) as unknown as PartyMapEntry[]).forEach((v) => vendorMap.set(v.id, v))
+    ;((branchesRes.data || []) as unknown as Array<{ id: string; name: string }>).forEach((b) => branchMap.set(b.id, b.name))
   }
 
   const enriched: AdjustmentNote[] = notes.map((row) => {
@@ -281,14 +373,14 @@ export async function fetchAdjustmentNotes(
       const c = customerMap.get(row.entity_id)
       if (c) {
         entityName = c.name
-        entityCode = c.code || ''
-        entityPhone = c.mobile || ''
+        entityCode = c.customer_code || ''
+        entityPhone = c.phone || ''
       }
     } else {
       const v = vendorMap.get(row.entity_id)
       if (v) {
         entityName = v.name
-        entityCode = v.code || ''
+        entityCode = v.vendor_code || ''
         entityPhone = v.phone || ''
       }
     }
@@ -350,13 +442,18 @@ export async function createAdjustmentNote(
     try {
       const { data: userRes } = await supabase.auth.getUser()
       currentUserId = userRes?.user?.id || null
-    } catch {}
+    } catch (err) {
+      console.error('Failed to resolve current auth user for adjustment note:', err)
+    }
   }
 
   const [lookupList] = await Promise.all([
     listLookup(validated.entity_type === 'customer' ? 'customers' : 'vendors').catch(() => []),
   ])
-  const matchedParty = lookupList.find((p: any) => (p.value || p.id) === validated.entity_id) as any
+  const matchedParty = lookupList.find((p) => {
+    const rec = p as unknown as { value?: string; id?: string }
+    return (rec.value || rec.id) === validated.entity_id
+  }) as unknown as { label?: string; name?: string } | undefined
   const branchState = useBranchStore.getState()
   const matchedBranchName = branchState.branchId === validated.branch_id ? branchState.branchName : null
 
@@ -374,6 +471,7 @@ export async function createAdjustmentNote(
     amount: validated.amount,
     reason: validated.reason,
     status: initialStatus,
+    journal_entry_id: null,
     created_at: new Date().toISOString(),
     created_by: currentUserId,
     posted_at: validated.auto_post ? new Date().toISOString() : null,
@@ -383,7 +481,7 @@ export async function createAdjustmentNote(
   }
 
   const existingNotes = getStoredDebitCreditNotes()
-  saveStoredDebitCreditNotes([createdNote as any, ...existingNotes])
+  saveStoredDebitCreditNotes([createdNote as unknown as (typeof existingNotes)[number], ...existingNotes])
 
   if (!isBackendOffline() && isUuid(companyId)) {
     try {
@@ -408,8 +506,8 @@ export async function createAdjustmentNote(
         .single()
 
       if (!error && data) {
-        createdNote.id = data.id
-        saveStoredDebitCreditNotes([createdNote as any, ...existingNotes])
+        createdNote.id = String(data.id)
+        saveStoredDebitCreditNotes([createdNote as unknown as (typeof existingNotes)[number], ...existingNotes])
       }
     } catch {
       // optimistic fallback kept
@@ -435,7 +533,7 @@ export async function createAdjustmentNote(
 
   if (validated.auto_post) {
     try {
-      await syncPostedNoteEffects(createdNote)
+      await syncPostedNoteEffects(createdNote as unknown as StoredNoteRow)
     } catch (e) {
       console.warn('Note posted but journal/GL sync deferred:', e)
     }
@@ -449,7 +547,7 @@ export async function postAdjustmentNote(noteId: string): Promise<void> {
   const localList = getStoredDebitCreditNotes()
   const existingIndex = localList.findIndex((n) => n.id === noteId)
   const actorId = useAuthStore.getState().user?.id || null
-  let targetNote: any = existingIndex !== -1 ? localList[existingIndex] : null
+  let targetNote: StoredNoteRow | null = existingIndex !== -1 ? (localList[existingIndex] as unknown as StoredNoteRow) : null
 
   if (targetNote && targetNote.status === 'posted') {
     return
@@ -489,7 +587,7 @@ export async function postAdjustmentNote(noteId: string): Promise<void> {
           })
           .eq('id', noteId)
 
-        targetNote = { ...note, status: 'posted', posted_at: new Date().toISOString(), posted_by: currentUserId }
+        targetNote = { ...(note as unknown as StoredNoteRow), status: 'posted', posted_at: new Date().toISOString(), posted_by: currentUserId }
       }
     } catch {
       // optimistic state is persisted
@@ -512,7 +610,7 @@ export async function cancelAdjustmentNote(
 ): Promise<void> {
   const localList = getStoredDebitCreditNotes()
   const existingIndex = localList.findIndex((n) => n.id === noteId)
-  let cancelledNote: any = null
+  let cancelledNote: StoredNoteRow | null = null
   if (existingIndex !== -1 && localList[existingIndex]) {
     const existing = localList[existingIndex]!
     cancelledNote = {
@@ -542,7 +640,7 @@ export async function cancelAdjustmentNote(
             reason: updatedReason,
           })
           .eq('id', noteId)
-        cancelledNote = { ...note, status: 'cancelled', reason: updatedReason }
+        cancelledNote = { ...(note as unknown as StoredNoteRow), status: 'cancelled', reason: updatedReason }
       }
     } catch {
       // optimistic state is persisted
@@ -567,53 +665,48 @@ export async function cancelAdjustmentNote(
 }
 
 // ── 7. Sync posted note to Journal Entries, GL, COA, Party Ledger & Audit ───
-async function syncPostedNoteEffects(note: any): Promise<void> {
+async function syncPostedNoteEffects(note: StoredNoteRow): Promise<void> {
   const supabase = db()
   const companyId = await currentCompanyId()
   const coaList = getStoredChartAccountsList()
-  let accounts: any[] = [...coaList]
+  let accounts: CoaNoteAccount[] = [...(coaList as unknown as CoaNoteAccount[])]
 
   if (accounts.length === 0 && isUuid(companyId) && !isBackendOffline()) {
-    try {
-      const { data: coaAccounts } = await supabase
-        .from('chart_of_accounts')
-        .select('id, account_code, account_name, account_type, normal_balance, subtype')
-        .eq('company_id', companyId)
-        .eq('is_active', true)
-      if (coaAccounts) accounts = coaAccounts as any[]
-    } catch {}
+    const { data: coaAccounts, error: coaErr } = await supabase
+      .from('chart_of_accounts')
+      .select('id, account_code, account_name, account_type, normal_balance, is_control_account')
+      .eq('company_id', companyId)
+      .eq('is_active', true)
+    if (coaErr) {
+      console.error('Failed to fetch chart_of_accounts for adjustment note sync:', coaErr)
+      throw coaErr
+    }
+    if (coaAccounts) accounts = coaAccounts as unknown as CoaNoteAccount[]
   }
 
-  const arAccount = accounts.find(
-    (a: any) =>
-      a.account_code === '1100' ||
-      a.subtype === 'accounts_receivable' ||
-      (a.account_name && a.account_name.toLowerCase().includes('receivable'))
-  )
-  const apAccount = accounts.find(
-    (a: any) =>
-      a.account_code === '2100' ||
-      a.account_code === '2000' ||
-      a.subtype === 'accounts_payable' ||
-      (a.account_name && a.account_name.toLowerCase().includes('payable'))
-  )
-  const salesAdjAccount = accounts.find(
-    (a: any) =>
-      a.account_code === '4100' ||
-      a.subtype === 'sales_returns' ||
-      a.account_type === 'income' ||
-      a.account_type === 'expense'
-  )
-  const purchaseAdjAccount = accounts.find(
-    (a: any) =>
-      a.account_code === '5100' ||
-      a.subtype === 'purchase_returns' ||
-      a.account_type === 'cost_of_sales' ||
-      a.account_type === 'expense'
-  )
+  const arAccount = findAccount(accounts, {
+    codes: ['1100'],
+    nameIncludes: ['receivable'],
+    controlAccount: true,
+  }) ?? findAccount(accounts, { codes: ['1100'], nameIncludes: ['receivable'] })
+  const apAccount = findAccount(accounts, {
+    codes: ['2000'],
+    nameIncludes: ['payable'],
+    controlAccount: true,
+  }) ?? findAccount(accounts, { codes: ['2000'], nameIncludes: ['payable'] })
+  const salesAdjAccount = findAccount(accounts, {
+    codes: ['4100'],
+    nameIncludes: ['sales return'],
+    accountTypes: ['income', 'expense'],
+  })
+  const purchaseAdjAccount = findAccount(accounts, {
+    codes: ['5100'],
+    nameIncludes: ['purchase return'],
+    accountTypes: ['cost_of_sales', 'expense'],
+  })
 
-  let debitAcc: any
-  let creditAcc: any
+  let debitAcc: CoaNoteAccount | undefined
+  let creditAcc: CoaNoteAccount | undefined
 
   if (note.entity_type === 'customer') {
     if (note.note_type === 'credit_note') {
@@ -670,10 +763,10 @@ async function syncPostedNoteEffects(note: any): Promise<void> {
           .single()
 
         if (!jeErr && je) {
-          linkedJeId = je.id
+          linkedJeId = String(je.id)
           await supabase.from('journal_entry_lines').insert([
             {
-              journal_entry_id: je.id,
+              journal_entry_id: String(je.id),
               company_id: companyId,
               account_id: debitAcc.id,
               description,
@@ -701,7 +794,9 @@ async function syncPostedNoteEffects(note: any): Promise<void> {
               .eq('id', note.id)
           }
         }
-      } catch {}
+      } catch (jeErr) {
+        console.error('Failed to sync adjustment note journal entry to Supabase:', jeErr)
+      }
     }
 
     // Save local Journal Entry

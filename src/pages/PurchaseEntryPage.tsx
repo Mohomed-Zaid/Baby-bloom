@@ -6,29 +6,20 @@ import {
   Barcode,
   Bookmark,
   Boxes,
-  Building2,
-  Calendar,
   CheckCircle2,
-  CreditCard,
-  Download,
-  FileSpreadsheet,
-  FileText,
   History,
   Layers,
   Loader2,
   PackageCheck,
   PackagePlus,
-  Percent,
   Plus,
   Printer,
-  RefreshCw,
   RotateCcw,
   Save,
   Search,
   ShoppingBag,
   Sparkles,
   Trash2,
-  Truck,
   UserPlus,
   Wallet,
   X,
@@ -116,7 +107,7 @@ export function PurchaseEntryPage() {
   const [locationId, setLocationId] = useState('')
   const [vendorInvoice, setVendorInvoice] = useState('')
   const [purchaseDate, setPurchaseDate] = useState(new Date().toISOString().slice(0, 10))
-  const [dueDate, setDueDate] = useState(
+  const [dueDate, setDueDate] = useState(() =>
     new Date(Date.now() + 30 * 86400 * 1000).toISOString().slice(0, 10)
   )
   const [purchaseType, setPurchaseType] = useState<'credit' | 'cash' | 'mixed'>('credit')
@@ -245,9 +236,6 @@ export function PurchaseEntryPage() {
 
   // Sync paidAmount when purchaseType is 'cash'
   const calculations = useMemo(() => {
-    let grossSubtotal = 0
-    let itemDiscountTotal = 0
-
     const enrichedLines = lines.map((line) => {
       const gross = line.quantity * line.unit_cost
       const discAmt =
@@ -264,9 +252,6 @@ export function PurchaseEntryPage() {
           ? ((line.selling_price - effectiveCost) / line.selling_price) * 100
           : 0
 
-      grossSubtotal += gross
-      itemDiscountTotal += discAmt
-
       return {
         ...line,
         gross,
@@ -277,6 +262,9 @@ export function PurchaseEntryPage() {
         marginPct,
       }
     })
+
+    const grossSubtotal = enrichedLines.reduce((sum, l) => sum + l.gross, 0)
+    const itemDiscountTotal = enrichedLines.reduce((sum, l) => sum + l.discAmt, 0)
 
     const netAfterItemDisc = Math.max(0, grossSubtotal - itemDiscountTotal)
     const billDiscAmt =
@@ -331,6 +319,8 @@ export function PurchaseEntryPage() {
     paidAmount,
   ])
 
+  const savePurchaseRef = useRef<((asDraftOnly?: boolean) => Promise<void>) | null>(null)
+
   // Global keyboard shortcuts (F2 for search, F4 for save, Esc to close modal)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -342,7 +332,7 @@ export function PurchaseEntryPage() {
         setTimeout(() => modalSearchInputRef.current?.focus(), 50)
       } else if (e.key === 'F4') {
         e.preventDefault()
-        handleSavePurchase(false)
+        void savePurchaseRef.current?.(false)
       } else if (e.key === 'Escape' && searchModalOpen) {
         setSearchModalOpen(false)
       }
@@ -351,32 +341,28 @@ export function PurchaseEntryPage() {
     return () => window.removeEventListener('keydown', handleKeyDown)
   })
 
+  const matchesProductQuery = (p: PurchaseProduct, q: string) =>
+    Boolean(
+      (p.product_code && p.product_code.toLowerCase().includes(q)) ||
+        (p.product_name && p.product_name.toLowerCase().includes(q)) ||
+        (p.variant_name && p.variant_name.toLowerCase().includes(q)) ||
+        (p.sku && p.sku.toLowerCase().includes(q)) ||
+        (p.barcode && p.barcode.toLowerCase().includes(q)) ||
+        (Array.isArray(p.extra_barcodes) && p.extra_barcodes.some((bc) => bc.toLowerCase().includes(q)))
+    )
+
   // Filtered products for inline dropdown
   const inlineMatches = useMemo(() => {
     const q = codeSearch.trim().toLowerCase()
     if (!q) return allProducts.slice(0, 25)
-    return allProducts
-      .filter(
-        (p) =>
-          (p.product_code && p.product_code.toLowerCase().includes(q)) ||
-          (p.product_name && p.product_name.toLowerCase().includes(q)) ||
-          (p.sku && p.sku.toLowerCase().includes(q)) ||
-          (p.barcode && p.barcode.toLowerCase().includes(q))
-      )
-      .slice(0, 25)
+    return allProducts.filter((p) => matchesProductQuery(p, q)).slice(0, 25)
   }, [allProducts, codeSearch])
 
   // Filtered products for modal search
   const filteredModalProducts = useMemo(() => {
     const q = modalQuery.trim().toLowerCase()
     if (!q) return allProducts
-    return allProducts.filter(
-      (p) =>
-        (p.product_code && p.product_code.toLowerCase().includes(q)) ||
-        (p.product_name && p.product_name.toLowerCase().includes(q)) ||
-        (p.sku && p.sku.toLowerCase().includes(q)) ||
-        (p.barcode && p.barcode.toLowerCase().includes(q))
-    )
+    return allProducts.filter((p) => matchesProductQuery(p, q))
   }, [allProducts, modalQuery])
 
   // Populate active line fields when a product is selected
@@ -437,7 +423,8 @@ export function PurchaseEntryPage() {
         (p) =>
           p.sku?.toLowerCase() === q ||
           p.product_code?.toLowerCase() === q ||
-          p.barcode?.toLowerCase() === q
+          p.barcode?.toLowerCase() === q ||
+          (Array.isArray(p.extra_barcodes) && p.extra_barcodes.some((bc) => bc.toLowerCase() === q))
       )
 
       if (exactMatch) {
@@ -445,10 +432,42 @@ export function PurchaseEntryPage() {
       } else if (inlineMatches.length === 1 && inlineMatches[0]) {
         selectProductForEntry(inlineMatches[0])
       } else {
-        setModalQuery(codeSearch)
-        setModalSelectedIndex(0)
-        setSearchModalOpen(true)
-        setTimeout(() => modalSearchInputRef.current?.focus(), 50)
+        // Live lookup fallback in case product or barcode was just added
+        void listPurchaseProducts(codeSearch.trim(), locationId || undefined)
+          .then((fresh) => {
+            if (fresh.length > 0) {
+              setAllProducts((prev) => {
+                const seen = new Set(prev.map((x) => x.product_variant_id))
+                const added = fresh.filter((x) => !seen.has(x.product_variant_id))
+                return added.length > 0 ? [...added, ...prev] : prev
+              })
+              const freshExact = fresh.find(
+                (p) =>
+                  p.sku?.toLowerCase() === q ||
+                  p.product_code?.toLowerCase() === q ||
+                  p.barcode?.toLowerCase() === q ||
+                  (Array.isArray(p.extra_barcodes) && p.extra_barcodes.some((bc) => bc.toLowerCase() === q))
+              )
+              if (freshExact) {
+                selectProductForEntry(freshExact)
+                return
+              }
+              if (fresh.length === 1 && fresh[0]) {
+                selectProductForEntry(fresh[0])
+                return
+              }
+            }
+            setModalQuery(codeSearch)
+            setModalSelectedIndex(0)
+            setSearchModalOpen(true)
+            setTimeout(() => modalSearchInputRef.current?.focus(), 50)
+          })
+          .catch(() => {
+            setModalQuery(codeSearch)
+            setModalSelectedIndex(0)
+            setSearchModalOpen(true)
+            setTimeout(() => modalSearchInputRef.current?.focus(), 50)
+          })
       }
     }
   }
@@ -627,7 +646,9 @@ export function PurchaseEntryPage() {
     setHeldDrafts(updated)
     try {
       localStorage.setItem(HELD_GRN_STORAGE_KEY, JSON.stringify(updated))
-    } catch {}
+    } catch (e) {
+      console.error('Failed to persist held GRN drafts:', e)
+    }
     setNotice(`Purchase GRN held (${newHeld.title}). You can recall it anytime.`)
   }
 
@@ -655,7 +676,9 @@ export function PurchaseEntryPage() {
     setHeldDrafts(updated)
     try {
       localStorage.setItem(HELD_GRN_STORAGE_KEY, JSON.stringify(updated))
-    } catch {}
+    } catch (e) {
+      console.error('Failed to persist held GRN drafts:', e)
+    }
   }
 
   // Quick Add Vendor
@@ -671,7 +694,11 @@ export function PurchaseEntryPage() {
         phone: newVendorPhone.trim() || null,
         is_active: true,
       })
-    } catch {}
+    } catch (vendorErr) {
+      console.error('Quick vendor creation failed:', vendorErr)
+      setError((vendorErr as Error).message || 'Failed to create vendor.')
+      return
+    }
 
     MOCK_VENDORS.unshift({
       id: newId,
@@ -787,10 +814,17 @@ export function PurchaseEntryPage() {
         })
       } else {
         const res = await createAndPostPurchase(headerPayload, itemsPayload, paymentsPayload)
+        if (!res.autoPosted || ('error' in res && res.error)) {
+          const rawErr = 'error' in res ? res.error : undefined
+          const reason = rawErr instanceof Error ? rawErr.message : rawErr ? String(rawErr) : `Status remained ${res.status}`
+          throw new Error(`Purchase ${res.document_number} was not posted: ${reason}`)
+        }
         // Refresh product stock balances & supplier payables caches
         listPurchaseProducts('', locationId)
           .then(setAllProducts)
-          .catch(() => {})
+          .catch((refreshErr) => {
+            console.error('Failed to refresh purchase product catalog:', refreshErr)
+          })
         void Promise.all([
           queryClient.invalidateQueries({ queryKey: ['supplier-balances-list'] }),
           queryClient.invalidateQueries({ queryKey: ['supplier-aging-matrix'] }),
@@ -798,7 +832,19 @@ export function PurchaseEntryPage() {
           queryClient.invalidateQueries({ queryKey: ['supplier-payments-history-list'] }),
           queryClient.invalidateQueries({ queryKey: ['unpaid-purchases-for-payment'] }),
           queryClient.invalidateQueries({ queryKey: ['purchases'] }),
+          queryClient.invalidateQueries({ queryKey: ['purchase-products'] }),
+          queryClient.invalidateQueries({ queryKey: ['purchase-stock'] }),
           queryClient.invalidateQueries({ queryKey: ['current-stock'] }),
+          queryClient.invalidateQueries({ queryKey: ['stock-movements'] }),
+          queryClient.invalidateQueries({ queryKey: ['inventory-valuation'] }),
+          queryClient.invalidateQueries({ queryKey: ['products'] }),
+          queryClient.invalidateQueries({ queryKey: ['products-emark-list'] }),
+          queryClient.invalidateQueries({ queryKey: ['pos-products'] }),
+          queryClient.invalidateQueries({ queryKey: ['pos-product-autocomplete'] }),
+          queryClient.invalidateQueries({ queryKey: ['pos-search-modal'] }),
+          queryClient.invalidateQueries({ queryKey: ['barcode-current-stock-lookup'] }),
+          queryClient.invalidateQueries({ queryKey: ['executive-dashboard'] }),
+          queryClient.invalidateQueries({ queryKey: ['dashboard-sales-profit'] }),
           queryClient.invalidateQueries({ queryKey: ['cash-bank-ledger'] }),
           queryClient.invalidateQueries({ queryKey: ['cash-bank-accounts'] }),
         ])
@@ -821,6 +867,10 @@ export function PurchaseEntryPage() {
       setSaving(false)
     }
   }
+
+  useEffect(() => {
+    savePurchaseRef.current = handleSavePurchase
+  })
 
   const handleResetTerminal = () => {
     setLines([])
@@ -2395,7 +2445,7 @@ export function PurchaseEntryPage() {
             <div style={{ display: 'flex', gap: '4px' }}>
               <select
                 value={billDiscountType}
-                onChange={(e) => setBillDiscountType(e.target.value as any)}
+                onChange={(e) => setBillDiscountType(e.target.value as 'none' | 'percentage' | 'fixed')}
                 style={{
                   width: '62px',
                   height: '30px',
@@ -2496,7 +2546,7 @@ export function PurchaseEntryPage() {
                 </label>
                 <select
                   value={paymentMethod}
-                  onChange={(e) => setPaymentMethod(e.target.value as any)}
+                  onChange={(e) => setPaymentMethod(e.target.value as 'cash' | 'bank' | 'cheque')}
                   style={{
                     height: '30px',
                     background: '#031513',
@@ -3407,7 +3457,27 @@ function GrnPrintableSheet({
   locationName: string
   purchaseType: string
   notes: string
-  calculations: any
+  calculations: {
+    enrichedLines: Array<
+      LineDraft & {
+        gross: number
+        discAmt: number
+        netLine: number
+        totalUnits: number
+        effectiveCost: number
+        marginPct: number
+      }
+    >
+    grossSubtotal: number
+    itemDiscountTotal: number
+    billDiscAmt: number
+    grandTotal: number
+    effectivePaid: number
+    balanceDue: number
+    totalQty: number
+    totalFree: number
+    totalRetailValue: number
+  }
 }) {
   return (
     <div
@@ -3525,7 +3595,7 @@ function GrnPrintableSheet({
           </tr>
         </thead>
         <tbody>
-          {calculations.enrichedLines.map((line: any, idx: number) => (
+          {calculations.enrichedLines.map((line, idx: number) => (
             <tr key={idx} style={{ borderBottom: '1px solid #cbd5e1' }}>
               <td style={printTdStyle}>{idx + 1}</td>
               <td style={{ ...printTdStyle, fontFamily: 'monospace', fontWeight: 700 }}>

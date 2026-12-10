@@ -1,6 +1,7 @@
 import type { CurrentStockRow, InventoryActionResult, InventoryDocument, InventoryDocumentType, InventoryDraftInput, StockMovementRow } from '../types/inventory'
 import { currentCompanyId } from './masterData'
 import { requireSupabase, throwOnError } from './client'
+import { isBackendOffline } from '../lib/supabase'
 import { MOCK_PRODUCTS, MOCK_CATEGORIES, MOCK_BRANDS } from './mockData'
 import { getStoredProductsList } from './products'
 
@@ -33,7 +34,9 @@ export function getStockBalanceOverrides(): Record<string, StockBalanceOverride>
       const parsed = JSON.parse(raw)
       if (parsed && typeof parsed === 'object') return parsed as Record<string, StockBalanceOverride>
     }
-  } catch {}
+  } catch (err) {
+    console.warn('Could not read stock balance overrides from localStorage:', err)
+  }
   return {}
 }
 
@@ -42,7 +45,9 @@ export function saveStockBalanceOverride(override: StockBalanceOverride): void {
     const current = getStockBalanceOverrides()
     current[override.key] = override
     localStorage.setItem(STOCK_OVERRIDES_KEY, JSON.stringify(current))
-  } catch {}
+  } catch (err) {
+    console.warn('Could not save stock balance override to localStorage:', err)
+  }
 }
 
 export interface InventoryFilters {page:number;pageSize:number;search?:string;branchId?:string;warehouseId?:string;locationId?:string;categoryId?:string;brandId?:string;status?:string;lowStock?:boolean;movementType?:string;dateFrom?:string;dateTo?:string;variantId?:string;sortBy?:string;sortAscending?:boolean}
@@ -76,7 +81,9 @@ export async function createInventoryDraft(input:InventoryDraftInput):Promise<st
       const {error:itemError}=await client.from('inventory_document_items').insert(rows as never)
       if (!itemError) return documentId
     }
-  } catch {}
+  } catch (err) {
+    console.error('createInventoryDraft failed:', err)
+  }
 
   return `doc-mock-${Date.now()}`
 }
@@ -90,7 +97,9 @@ export async function listInventoryDocuments(type:InventoryDocumentType,page=1,p
     if (!error && data) {
       return {rows:(data??[]) as InventoryDocument[],count:count??0}
     }
-  } catch {}
+  } catch (err) {
+    console.error('listInventoryDocuments failed:', err)
+  }
 
   return { rows: [], count: 0 }
 }
@@ -106,9 +115,11 @@ export async function inventoryAction(action:'submit'|'approve'|'post'|'reverse'
     else {name=({opening_stock:'post_opening_stock',stock_transfer:'post_stock_transfer',stock_adjustment_in:'post_stock_adjustment',stock_adjustment_out:'post_stock_adjustment',stock_count:'post_stock_adjustment',damaged_stock:'post_damaged_stock',stock_write_off:'post_stock_write_off',reversal:'post_stock_adjustment'} as Record<InventoryDocumentType,string>)[document.document_type];args={document_id:document.id}}
     const {data,error}=await rpc(name,args)
     if (!error && data) return data as InventoryActionResult
-  } catch {}
+  } catch (err) {
+    console.error(`inventoryAction(${action}) failed:`, err)
+  }
 
-  const statusMap: Record<string, any> = {
+  const statusMap: Record<string, InventoryDocument['status']> = {
     submit: 'submitted',
     approve: 'approved',
     post: 'posted',
@@ -226,11 +237,14 @@ export async function listCurrentStock(filters:InventoryFilters):Promise<Invento
           : mapped
         return { rows: filteredMapped, count: sTerm ? filteredMapped.length : (posCount ?? filteredMapped.length) }
       }
-      if (filters.search || filters.branchId || filters.warehouseId || filters.locationId || filters.categoryId || filters.brandId || filters.lowStock) {
+      if (!isBackendOffline()) {
         return { rows: [], count: 0 }
       }
     }
-  } catch {}
+  } catch (err) {
+    console.error('listCurrentStock failed:', err)
+    if (!isBackendOffline()) throw err
+  }
 
   const catMap = new Map(MOCK_CATEGORIES.map(c => [c.name.toLowerCase(), c.id]))
   const brandMap = new Map(MOCK_BRANDS.map(b => [b.name.toLowerCase(), b.id]))
@@ -262,7 +276,7 @@ export async function listCurrentStock(filters:InventoryFilters):Promise<Invento
     },
   ]
 
-  let baseRows: CurrentStockRow[] = MOCK_PRODUCTS.map((p, idx) => {
+  const baseRows: CurrentStockRow[] = MOCK_PRODUCTS.map((p, idx) => {
     const loc = locationsPool[idx % locationsPool.length] ?? locationsPool[0]!
     const reserved = idx % 4 === 1 ? 3 : idx % 5 === 2 ? 2 : 0
     const onHand = p.available_quantity + reserved
@@ -331,7 +345,7 @@ export async function listCurrentStock(filters:InventoryFilters):Promise<Invento
             location_name: loc.location_name,
             product_code: sp.product_code || v.sku,
             product_name: sp.name,
-            product_status: (sp.product_status as any) || 'active',
+            product_status: (sp.product_status as CurrentStockRow['product_status']) || 'active',
             category_id: sp.category_id || 'cat-clothing',
             category_name: sp.category?.name || 'General',
             brand_id: sp.brand_id || 'br-babybloom',
@@ -360,7 +374,9 @@ export async function listCurrentStock(filters:InventoryFilters):Promise<Invento
         }
       }
     }
-  } catch {}
+  } catch (err) {
+    console.warn('Could not load custom products for current stock:', err)
+  }
 
   let filtered = baseRows
 
@@ -427,7 +443,7 @@ export async function listLowStock(filters:InventoryFilters):Promise<InventoryPa
     const from=(filters.page-1)*filters.pageSize;const allowedSort=['product_name','available_quantity','shortage_quantity','reorder_level','inventory_value'];const sortBy=allowedSort.includes(filters.sortBy??'')?filters.sortBy!:'shortage_quantity';let query=requireSupabase().from('low_stock_products').select('*',{count:'exact'}).range(from,from+filters.pageSize-1).order(sortBy,{ascending:filters.sortAscending??false}).order('product_variant_id')
     if(filters.branchId)query=query.eq('branch_id',filters.branchId);if(filters.locationId)query=query.eq('stock_location_id',filters.locationId)
     const {data,error,count}=await query
-    if (!error && data && data.length > 0) {
+    if (!error && data) {
       const rows = (data as (CurrentStockRow & { shortage_quantity: number })[]).map(r => {
         const updated = applyOverridesToStockRow(r, overrides)
         return {
@@ -437,7 +453,10 @@ export async function listLowStock(filters:InventoryFilters):Promise<InventoryPa
       })
       return { rows, count: count ?? rows.length }
     }
-  } catch {}
+  } catch (err) {
+    console.error('listLowStock failed:', err)
+    if (!isBackendOffline()) throw err
+  }
 
   const full = await listCurrentStock({ ...filters, lowStock: true })
   const mapped = full.rows.map(r => ({
@@ -454,7 +473,14 @@ export async function listStockMovements(filters:InventoryFilters):Promise<Inven
     if(filters.branchId)query=query.eq('branch_id',filters.branchId);if(filters.warehouseId)query=query.eq('warehouse_id',filters.warehouseId);if(filters.locationId)query=query.eq('stock_location_id',filters.locationId);if(filters.movementType)query=query.eq('movement_type',filters.movementType);if(filters.dateFrom)query=query.gte('movement_date',filters.dateFrom);if(filters.dateTo)query=query.lte('movement_date',filters.dateTo)
     const {data,error,count}=await query
     if (!error && data) return {rows:(data??[]) as StockMovementRow[],count:count??0}
-  } catch {}
+    if (error && !isBackendOffline()) {
+      console.error('listStockMovements failed:', error)
+      throw new Error(error.message)
+    }
+  } catch (err) {
+    console.error('listStockMovements failed:', err)
+    if (!isBackendOffline()) throw err
+  }
 
   const movements: StockMovementRow[] = [
     {
@@ -734,7 +760,7 @@ export async function listOpeningStockDocuments(filters: OpeningStockFilters = {
     return { rows: (fb.data ?? []) as OpeningStockDocumentWithItems[], count: fb.count ?? 0 }
   }
 
-  const rows = ((data ?? []) as any[]).map(doc => ({
+  const rows = ((data ?? []) as unknown as Array<OpeningStockDocumentWithItems & { branches?: { name?: string }; warehouses?: { name?: string } }>).map(doc => ({
     ...doc,
     branch_name: doc.branches?.name || 'Branch',
     warehouse_name: doc.warehouses?.name || 'Warehouse',
@@ -756,7 +782,7 @@ export async function getOpeningStockDocument(documentId: string): Promise<Openi
     .eq('id', documentId)
     .single()
   
-  let baseDoc = doc as any
+  let baseDoc = doc as unknown as (OpeningStockDocumentWithItems & { branches?: { name?: string }; warehouses?: { name?: string } }) | null
   if (docError || !baseDoc) {
     const { data: plainDoc, error: plainError } = await client
       .from('inventory_documents')
@@ -764,7 +790,7 @@ export async function getOpeningStockDocument(documentId: string): Promise<Openi
       .eq('id', documentId)
       .single()
     throwOnError(plainError)
-    baseDoc = plainDoc
+    baseDoc = plainDoc as unknown as OpeningStockDocumentWithItems
   }
 
   const { data: itemsData, error: itemsError } = await client
@@ -780,9 +806,12 @@ export async function getOpeningStockDocument(documentId: string): Promise<Openi
     .eq('inventory_document_id', documentId)
     .order('created_at', { ascending: true })
 
-  let items: OpeningStockItemDetail[] = []
+  let items: OpeningStockItemDetail[]
   if (!itemsError && itemsData) {
-    items = itemsData.map((item: any) => ({
+    items = (itemsData as unknown as Array<OpeningStockItemDetail & {
+      stock_locations?: { name?: string }
+      product_variants?: { sku?: string; barcode?: string; variant_name?: string; products?: { name?: string } }
+    }>).map((item) => ({
       ...item,
       location_name: item.stock_locations?.name || 'Main Location',
       sku: item.product_variants?.sku || '',
@@ -801,9 +830,9 @@ export async function getOpeningStockDocument(documentId: string): Promise<Openi
   const totalUnits = items.reduce((acc, it) => acc + Number(it.quantity || 0), 0)
 
   return {
-    ...baseDoc,
-    branch_name: baseDoc.branches?.name || 'Branch',
-    warehouse_name: baseDoc.warehouses?.name || 'Warehouse',
+    ...baseDoc!,
+    branch_name: baseDoc?.branches?.name || 'Branch',
+    warehouse_name: baseDoc?.warehouses?.name || 'Warehouse',
     items_count: items.length,
     total_units: totalUnits,
     items,
@@ -902,11 +931,44 @@ export async function listOpeningStockVariants(search?: string): Promise<Opening
     }
 
     const { data, error } = await query
-    if (!error && data && data.length > 0) {
-      return ((data ?? []) as any[]).map(v => ({
+    if (!error && data) {
+      const variantRows = data as unknown as Array<{
+        id: string
+        sku: string
+        barcode: string | null
+        variant_name: string
+        purchase_price: number | null
+        retail_price: number | null
+        average_cost: number | null
+        products?: { name?: string; product_code?: string } | null
+      }>
+      const variantIds = variantRows.map((v) => v.id).filter(Boolean)
+      const canonicalBarcodeByVariant = new Map<string, string>()
+
+      if (variantIds.length > 0) {
+        try {
+          const { data: barcodeRows } = await client
+            .from('product_barcodes')
+            .select('product_variant_id, barcode, is_primary, created_at')
+            .in('product_variant_id', variantIds)
+            .order('is_primary', { ascending: false })
+            .order('created_at', { ascending: false })
+          if (Array.isArray(barcodeRows)) {
+            for (const br of barcodeRows as Array<{ product_variant_id?: string; barcode?: string | null }>) {
+              if (br.product_variant_id && br.barcode && !canonicalBarcodeByVariant.has(br.product_variant_id)) {
+                canonicalBarcodeByVariant.set(br.product_variant_id, br.barcode)
+              }
+            }
+          }
+        } catch {
+          // fall back cleanly to product_variants.barcode
+        }
+      }
+
+      return variantRows.map((v) => ({
         id: v.id,
         sku: v.sku,
-        barcode: v.barcode,
+        barcode: canonicalBarcodeByVariant.get(v.id) || v.barcode,
         variant_name: v.variant_name,
         purchase_price: Number(v.purchase_price || 0),
         retail_price: Number(v.retail_price || 0),
@@ -915,7 +977,9 @@ export async function listOpeningStockVariants(search?: string): Promise<Opening
         product_code: v.products?.product_code || '',
       }))
     }
-  } catch {}
+  } catch (err) {
+    console.error('searchInventoryVariants failed:', err)
+  }
 
   let list = MOCK_PRODUCTS.map((p) => ({
     id: p.id,
@@ -1039,7 +1103,12 @@ export async function listStockTransferDocuments(filters: StockTransferFilters =
     return { rows: (fb.data ?? []) as StockTransferDocumentWithItems[], count: fb.count ?? 0 }
   }
 
-  const rows = ((data ?? []) as any[]).map(doc => ({
+  const rows = ((data ?? []) as unknown as Array<StockTransferDocumentWithItems & {
+    source_branch?: { name?: string }
+    source_warehouse?: { name?: string }
+    destination_branch?: { name?: string }
+    destination_warehouse?: { name?: string }
+  }>).map(doc => ({
     ...doc,
     source_branch_name: doc.source_branch?.name || 'Main Branch',
     source_warehouse_name: doc.source_warehouse?.name || 'Source Warehouse',
@@ -1065,7 +1134,12 @@ export async function getStockTransferDocument(documentId: string): Promise<Stoc
     .eq('id', documentId)
     .single()
   
-  let baseDoc = doc as any
+  let baseDoc = doc as unknown as (StockTransferDocumentWithItems & {
+    source_branch?: { name?: string }
+    source_warehouse?: { name?: string }
+    destination_branch?: { name?: string }
+    destination_warehouse?: { name?: string }
+  }) | null
   if (docError || !baseDoc) {
     const { data: plainDoc, error: plainError } = await client
       .from('inventory_documents')
@@ -1073,7 +1147,7 @@ export async function getStockTransferDocument(documentId: string): Promise<Stoc
       .eq('id', documentId)
       .single()
     throwOnError(plainError)
-    baseDoc = plainDoc
+    baseDoc = plainDoc as unknown as StockTransferDocumentWithItems
   }
 
   const { data: itemsData, error: itemsError } = await client
@@ -1090,9 +1164,13 @@ export async function getStockTransferDocument(documentId: string): Promise<Stoc
     .eq('inventory_document_id', documentId)
     .order('created_at', { ascending: true })
 
-  let items: StockTransferItemDetail[] = []
+  let items: StockTransferItemDetail[]
   if (!itemsError && itemsData) {
-    items = itemsData.map((item: any) => ({
+    items = (itemsData as unknown as Array<StockTransferItemDetail & {
+      source_locations?: { name?: string }
+      destination_locations?: { name?: string }
+      product_variants?: { sku?: string; barcode?: string; variant_name?: string; products?: { name?: string } }
+    }>).map((item) => ({
       ...item,
       source_location_name: item.source_locations?.name || 'Source Location',
       destination_location_name: item.destination_locations?.name || 'Destination Location',
@@ -1112,11 +1190,11 @@ export async function getStockTransferDocument(documentId: string): Promise<Stoc
   const totalUnits = items.reduce((acc, it) => acc + Number(it.quantity || 0), 0)
 
   return {
-    ...baseDoc,
-    source_branch_name: baseDoc.source_branch?.name || 'Main Branch',
-    source_warehouse_name: baseDoc.source_warehouse?.name || 'Source Warehouse',
-    destination_branch_name: baseDoc.destination_branch?.name || 'Destination Branch',
-    destination_warehouse_name: baseDoc.destination_warehouse?.name || 'Destination Warehouse',
+    ...baseDoc!,
+    source_branch_name: baseDoc?.source_branch?.name || 'Main Branch',
+    source_warehouse_name: baseDoc?.source_warehouse?.name || 'Source Warehouse',
+    destination_branch_name: baseDoc?.destination_branch?.name || 'Destination Branch',
+    destination_warehouse_name: baseDoc?.destination_warehouse?.name || 'Destination Warehouse',
     items_count: items.length,
     total_units: totalUnits,
     items,
@@ -1219,7 +1297,7 @@ export interface StockAdjustmentFilters {
 export async function listStockAdjustmentDocuments(
   filters: StockAdjustmentFilters = {}
 ): Promise<{ rows: StockAdjustmentDocumentWithItems[]; count: number }> {
-  try {
+  if (!isBackendOffline()) {
     const client = requireSupabase()
     const page = filters.page || 1
     const pageSize = filters.pageSize || 20
@@ -1229,11 +1307,7 @@ export async function listStockAdjustmentDocuments(
 
     let query = client
       .from('inventory_documents')
-      .select(`
-        *,
-        branch:branch_id (name, code),
-        warehouse:warehouse_id (name, code)
-      `, { count: 'exact' })
+      .select('*', { count: 'exact' })
       .order('created_at', { ascending: false })
       .range(from, from + pageSize - 1)
 
@@ -1263,17 +1337,32 @@ export async function listStockAdjustmentDocuments(
       query = query.lte('document_date', filters.dateTo)
     }
 
-    const { data, error, count } = await query
-    if (!error && data) {
-      const rows = ((data ?? []) as any[]).map(doc => ({
-        ...doc,
-        branch_name: doc.branch?.name || 'Main Branch',
-        warehouse_name: doc.warehouse?.name || 'Main Warehouse',
-      })) as StockAdjustmentDocumentWithItems[]
+    const [docRes, branchRes, whRes] = await Promise.all([
+      query,
+      client.from('branches').select('id, name'),
+      client.from('warehouses').select('id, name'),
+    ])
 
-      return { rows, count: count ?? 0 }
+    if (docRes.error) {
+      console.error('listStockAdjustmentDocuments failed:', docRes.error)
+      throw new Error(docRes.error.message)
     }
-  } catch {}
+
+    const branchMap = new Map<string, string>(
+      ((branchRes.data ?? []) as Array<{ id: string; name: string }>).map((b) => [b.id, b.name])
+    )
+    const whMap = new Map<string, string>(
+      ((whRes.data ?? []) as Array<{ id: string; name: string }>).map((w) => [w.id, w.name])
+    )
+
+    const rows = ((docRes.data ?? []) as unknown as StockAdjustmentDocumentWithItems[]).map((doc) => ({
+      ...doc,
+      branch_name: branchMap.get(doc.branch_id) || 'Main Branch',
+      warehouse_name: whMap.get(doc.warehouse_id) || 'Main Warehouse',
+    }))
+
+    return { rows, count: docRes.count ?? rows.length }
+  }
 
   const mockRows: StockAdjustmentDocumentWithItems[] = [
     {
@@ -1347,7 +1436,7 @@ export async function getStockAdjustmentDocument(documentId: string): Promise<St
     .eq('id', documentId)
     .single()
 
-  let baseDoc = doc as any
+  let baseDoc = doc as unknown as (StockAdjustmentDocumentWithItems & { branch?: { name?: string }; warehouse?: { name?: string } }) | null
   if (docError || !baseDoc) {
     const { data: plainDoc, error: plainError } = await client
       .from('inventory_documents')
@@ -1355,7 +1444,7 @@ export async function getStockAdjustmentDocument(documentId: string): Promise<St
       .eq('id', documentId)
       .single()
     throwOnError(plainError)
-    baseDoc = plainDoc
+    baseDoc = plainDoc as unknown as StockAdjustmentDocumentWithItems
   }
 
   const { data: itemsData, error: itemsError } = await client
@@ -1371,9 +1460,12 @@ export async function getStockAdjustmentDocument(documentId: string): Promise<St
     .eq('inventory_document_id', documentId)
     .order('created_at', { ascending: true })
 
-  let items: StockAdjustmentItemDetail[] = []
+  let items: StockAdjustmentItemDetail[]
   if (!itemsError && itemsData) {
-    items = itemsData.map((item: any) => ({
+    items = (itemsData as unknown as Array<StockAdjustmentItemDetail & {
+      source_locations?: { name?: string }
+      product_variants?: { sku?: string; barcode?: string; variant_name?: string; products?: { name?: string } }
+    }>).map((item) => ({
       ...item,
       source_location_name: item.source_locations?.name || 'Location',
       sku: item.product_variants?.sku || '',
@@ -1392,9 +1484,9 @@ export async function getStockAdjustmentDocument(documentId: string): Promise<St
   const totalUnits = items.reduce((acc, it) => acc + Number(it.quantity || 0), 0)
 
   return {
-    ...baseDoc,
-    branch_name: baseDoc.branch?.name || 'Main Branch',
-    warehouse_name: baseDoc.warehouse?.name || 'Warehouse',
+    ...baseDoc!,
+    branch_name: baseDoc?.branch?.name || 'Main Branch',
+    warehouse_name: baseDoc?.warehouse?.name || 'Warehouse',
     items_count: items.length,
     total_units: totalUnits,
     items,
@@ -1415,7 +1507,7 @@ export async function getStockAdjustmentKPIs(branchId?: string) {
     }
 
     const { data, error } = await query
-    if (!error && data && data.length > 0) {
+    if (!error && data) {
       const rows = data as unknown as Array<{ id: string; status: string; total_cost: number; document_type: string }>
       let totalValuation = 0
       let postedAdjustments = 0
@@ -1437,7 +1529,9 @@ export async function getStockAdjustmentKPIs(branchId?: string) {
         totalValuation,
       }
     }
-  } catch {}
+  } catch (err) {
+    console.error('getAdjustmentStats failed:', err)
+  }
 
   return {
     totalAdjustments: 2,

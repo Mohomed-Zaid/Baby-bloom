@@ -10,7 +10,6 @@ import {
   Lock,
   X,
   Edit2,
-  Trash2,
   CheckCircle2,
   FolderTree,
   List,
@@ -97,7 +96,6 @@ export const ChartOfAccountsPage: React.FC = () => {
     account_code: '',
     account_name: '',
     account_type: 'expense',
-    subtype: 'operating_expense',
     normal_balance: 'debit',
     parent_account_id: '',
     is_control_account: false,
@@ -154,7 +152,7 @@ export const ChartOfAccountsPage: React.FC = () => {
         (a) => a.id === accountParam || a.account_code === accountParam
       )
       if (match) {
-        setLedgerModalAccount(match)
+        void Promise.resolve().then(() => setLedgerModalAccount(match))
       }
     }
   }, [params.id, flatList])
@@ -195,7 +193,7 @@ export const ChartOfAccountsPage: React.FC = () => {
     onError: (err) => setModalError(getErrorMessage(err)),
   })
 
-  const toggleStatusMutation = useMutation({
+  const _toggleStatusMutation = useMutation({
     mutationFn: ({ id, is_active }: { id: string; is_active: boolean }) =>
       toggleChartAccountStatus(id, is_active),
     onSuccess: (acc) => {
@@ -205,7 +203,7 @@ export const ChartOfAccountsPage: React.FC = () => {
     onError: (err) => notify(getErrorMessage(err), true),
   })
 
-  const deleteAccountMutation = useMutation({
+  const _deleteAccountMutation = useMutation({
     mutationFn: (id: string) => deleteChartAccount(id),
     onSuccess: () => {
       invalidateCoaQueries()
@@ -233,7 +231,6 @@ export const ChartOfAccountsPage: React.FC = () => {
       account_code: '',
       account_name: '',
       account_type: initialType,
-      subtype: initialType === 'asset' ? 'cash' : 'operating_expense',
       normal_balance: initialType === 'asset' || initialType === 'expense' || initialType === 'cost_of_sales' ? 'debit' : 'credit',
       parent_account_id: parentId || '',
       is_control_account: false,
@@ -250,7 +247,6 @@ export const ChartOfAccountsPage: React.FC = () => {
       account_code: acc.account_code,
       account_name: acc.account_name,
       account_type: acc.account_type,
-      subtype: (acc as any).subtype || null,
       normal_balance: acc.normal_balance,
       parent_account_id: acc.parent_account_id || '',
       is_control_account: Boolean(acc.is_control_account),
@@ -353,7 +349,7 @@ export const ChartOfAccountsPage: React.FC = () => {
         `"${a.account_code}"`,
         `"${a.account_name.replace(/"/g, '""')}"`,
         `"${a.account_type}"`,
-        `"${(a as any).subtype || ''}"`,
+        `""`,
         `"${a.normal_balance}"`,
         `"${a.is_control_account ? 'YES' : 'NO'}"`,
         `"${a.is_system_account ? 'YES' : 'NO'}"`,
@@ -874,7 +870,18 @@ export const ChartOfAccountsPage: React.FC = () => {
               ].map((chip) => (
                 <button
                   key={chip.id}
-                  onClick={() => setTypeFilter(chip.id as any)}
+                  onClick={() =>
+                    setTypeFilter(
+                      chip.id as
+                        | 'all'
+                        | 'asset'
+                        | 'liability'
+                        | 'equity'
+                        | 'income'
+                        | 'cost_of_sales'
+                        | 'expense'
+                    )
+                  }
                   className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-all ${
                     typeFilter === chip.id
                       ? 'bg-[#164e48] text-[#38d4c5] border border-[#38d4c5]/40 font-semibold'

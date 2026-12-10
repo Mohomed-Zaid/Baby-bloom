@@ -1,10 +1,10 @@
 import type { Bank, BankAccount, BankBranch } from '../types/domain'
-import { requireSupabase, throwOnError } from './client'
+import { requireUntypedDb, throwOnError } from './client'
 import { isBackendOffline } from '../lib/supabase'
 import { MOCK_BRANCHES, MOCK_BANK_ACCOUNTS } from './mockData'
 import { currentCompanyId } from './masterData'
 
-const db = () => requireSupabase() as any
+const db = () => requireUntypedDb()
 
 const isUuid = (str: string | null | undefined): boolean =>
   Boolean(str && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(str))
@@ -43,7 +43,9 @@ export function getStoredBankAccountsList(): BankAccountRow[] {
       const parsed = JSON.parse(raw)
       if (Array.isArray(parsed) && parsed.length > 0) return parsed as BankAccountRow[]
     }
-  } catch { }
+  } catch (err) {
+    console.warn('localStorage read bank accounts failed:', err)
+  }
 
   const defaultCompanyId = 'company-babybloom'
   const seed: BankAccountRow[] = MOCK_BANK_ACCOUNTS.map((a, i) => ({
@@ -77,7 +79,9 @@ export function getStoredBankAccountsList(): BankAccountRow[] {
 export function saveStoredBankAccountsList(list: BankAccountRow[]) {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(list))
-  } catch { }
+  } catch (err) {
+    console.warn('localStorage save bank accounts failed:', err)
+  }
 }
 
 export const MOCK_BANKS_DEFAULT: Bank[] = [
@@ -108,7 +112,8 @@ async function resolveCompanyId(): Promise<string> {
         .eq('id', currentUserId)
         .maybeSingle()
 
-      if (profile && (profile as any).company_id) return (profile as any).company_id as string
+      const companyId = (profile as { company_id?: string } | null)?.company_id
+      if (companyId) return companyId
     } catch {
       // ignore
     }
@@ -124,9 +129,14 @@ export async function listBanks(activeOnly = true): Promise<Bank[]> {
       let q = db().from('banks').select('*').order('name')
       if (activeOnly) q = q.eq('is_active', true)
       const { data, error } = await q
-      if (!error && data && data.length > 0) return data as Bank[]
-    } catch {
-      // fallback
+      if (!error && data) return data as unknown as Bank[]
+      if (error) {
+        console.error('listBanks failed:', error)
+        throw new Error(error.message)
+      }
+    } catch (err) {
+      console.error('listBanks error:', err)
+      throw err
     }
   }
   return MOCK_BANKS_DEFAULT.filter(b => !activeOnly || b.is_active)
@@ -139,9 +149,14 @@ export async function listBankBranches(bankId?: string, activeOnly = true): Prom
       if (bankId) q = q.eq('bank_id', bankId)
       if (activeOnly) q = q.eq('is_active', true)
       const { data, error } = await q
-      if (!error && data && data.length > 0) return data as BankBranch[]
-    } catch {
-      // fallback
+      if (!error && data) return data as unknown as BankBranch[]
+      if (error) {
+        console.error('listBankBranches failed:', error)
+        throw new Error(error.message)
+      }
+    } catch (err) {
+      console.error('listBankBranches error:', err)
+      throw err
     }
   }
   let list = MOCK_BANK_BRANCHES_DEFAULT.filter(b => !activeOnly || b.is_active)
@@ -170,8 +185,8 @@ export async function listBankAccounts(branchId?: string, activeOnly = true): Pr
       if (branchId && isUuid(branchId)) q = q.eq('branch_id', branchId)
       if (activeOnly) q = q.eq('is_active', true)
       const { data, error } = await q
-      if (!error && data && data.length > 0) {
-        return ((data ?? []) as any[]).map(raw => ({
+      if (!error && data) {
+        return ((data ?? []) as unknown as Array<BankAccountRow & { banks?: { name?: string; bank_code?: string }; bank_branches?: { name?: string }; account_type?: string }>).map(raw => ({
           ...raw,
           bank_name: raw.banks?.name || 'Unknown Bank',
           bank_code: raw.banks?.bank_code || '',
@@ -180,8 +195,13 @@ export async function listBankAccounts(branchId?: string, activeOnly = true): Pr
           account_kind: raw.account_kind || raw.account_type || 'Current',
         })) as BankAccountRow[]
       }
-    } catch {
-      // fallback
+      if (error) {
+        console.error('listBankAccounts failed:', error)
+        throw new Error(error.message)
+      }
+    } catch (err) {
+      console.error('listBankAccounts error:', err)
+      throw err
     }
   }
 
@@ -211,7 +231,7 @@ export async function listBranchesForBanking(): Promise<BankingBranchOption[]> {
       .eq('is_active', true)
       .order('is_head_office', { ascending: false })
       .order('name', { ascending: true })
-    if (!error && data) return data as BankingBranchOption[]
+    if (!error && data) return data as unknown as BankingBranchOption[]
   } catch {
     // fallback
   }
@@ -257,7 +277,7 @@ export async function listBanksPaginated(
   const { data, error, count } = await q
   throwOnError(error)
 
-  const bankList = (data ?? []) as Bank[]
+  const bankList = (data ?? []) as unknown as Bank[]
   if (bankList.length === 0) {
     return { rows: [], count: count ?? 0 }
   }
@@ -271,7 +291,7 @@ export async function listBanksPaginated(
     .in('bank_id', bankIds)
 
   const branchCountMap = new Map<string, number>()
-  for (const b of (branchCounts as any[]) || []) {
+  for (const b of (branchCounts as Array<{ bank_id: string }>) || []) {
     branchCountMap.set(b.bank_id, (branchCountMap.get(b.bank_id) ?? 0) + 1)
   }
 
@@ -283,7 +303,7 @@ export async function listBanksPaginated(
     .in('bank_id', bankIds)
 
   const accountCountMap = new Map<string, number>()
-  for (const a of (accountCounts as any[]) || []) {
+  for (const a of (accountCounts as Array<{ bank_id: string }>) || []) {
     accountCountMap.set(a.bank_id, (accountCountMap.get(a.bank_id) ?? 0) + 1)
   }
 
@@ -420,7 +440,7 @@ export async function listBankBranchesPaginated(
   const { data, error, count } = await q
   throwOnError(error)
 
-  const rows = ((data ?? []) as any[]).map(raw => ({
+  const rows = ((data ?? []) as unknown as Array<BankBranchRow & { banks?: { name?: string; bank_code?: string } }>).map(raw => ({
     ...raw,
     bank_name: raw.banks?.name || 'Unknown Bank',
     bank_code: raw.banks?.bank_code || '',
@@ -565,27 +585,8 @@ export async function listBankAccountsPaginated(
       q = q.range(from, to)
 
       const { data, error, count: dbCount } = await q
-      if (!error && data && data.length > 0) {
-        const localList = getStoredBankAccountsList()
-        const dbIds = new Set(data.map((r: { id: string }) => r.id))
-        const unSyncedLocal = localList.filter((l) => !dbIds.has(l.id))
-
-        let combined = [...(data as any[]), ...unSyncedLocal]
-        if (params.status === 'active') combined = combined.filter((c) => c.is_active)
-        else if (params.status === 'inactive') combined = combined.filter((c) => !c.is_active)
-        if (params.branchId) combined = combined.filter((c) => c.branch_id === params.branchId)
-        if (params.bankId) combined = combined.filter((c) => c.bank_id === params.bankId)
-        if (params.search?.trim()) {
-          const s = params.search.trim().toLowerCase()
-          combined = combined.filter(
-            (c) =>
-              (c.account_name && c.account_name.toLowerCase().includes(s)) ||
-              (c.account_number && c.account_number.toLowerCase().includes(s))
-          )
-        }
-
-        const total = Math.max(dbCount ?? 0, combined.length)
-        const paged = combined.slice(from, to + 1).map((raw) => ({
+      if (!error && data) {
+        const paged = (data as unknown as Array<BankAccountRow & { banks?: { name?: string; bank_code?: string }; bank_branches?: { name?: string }; account_type?: string }>).map((raw) => ({
           ...raw,
           bank_name: raw.banks?.name || raw.bank_name || 'Commercial Bank',
           bank_code: raw.banks?.bank_code || raw.bank_code || 'COMB',
@@ -594,10 +595,15 @@ export async function listBankAccountsPaginated(
           account_kind: raw.account_kind || raw.account_type || 'Current',
         })) as BankAccountRow[]
 
-        return { rows: paged, count: total }
+        return { rows: paged, count: dbCount ?? paged.length }
       }
-    } catch {
-      // fallback to local storage
+      if (error) {
+        console.error('listBankAccountsPaginated failed:', error)
+        throw new Error(error.message)
+      }
+    } catch (err) {
+      console.error('listBankAccountsPaginated error:', err)
+      throw err
     }
   }
 
@@ -714,7 +720,7 @@ export async function createBankAccount(input: CreateBankAccountInput): Promise<
 
         if (!error && data) {
           dbRow = data as unknown as BankAccount
-          createdId = data.id
+          createdId = dbRow.id
         }
       }
     } catch {
@@ -801,7 +807,7 @@ export async function updateBankAccount(id: string, input: Partial<CreateBankAcc
       if (input.is_default !== undefined) payload.is_default = input.is_default
       if (input.is_active !== undefined) payload.is_active = input.is_active
 
-      let { error } = await supabase.from('bank_accounts').update(payload).eq('id', id)
+      const { error } = await supabase.from('bank_accounts').update(payload).eq('id', id)
       if (error && error.message?.includes('account_kind')) {
         delete payload.account_kind
         payload.account_type = input.account_kind
@@ -883,7 +889,9 @@ export async function setDefaultBankAccount(id: string, branchId: string): Promi
         .from('bank_accounts')
         .update({ is_default: true })
         .eq('id', id)
-    } catch { }
+    } catch (err) {
+      console.error('setDefaultBankAccount Supabase update failed:', err)
+    }
   }
 
   const list = getStoredBankAccountsList()
@@ -901,7 +909,9 @@ export async function deleteBankAccount(id: string): Promise<void> {
         .from('bank_accounts')
         .update({ deleted_at: new Date().toISOString(), is_active: false })
         .eq('id', id)
-    } catch { }
+    } catch (err) {
+      console.error('deleteBankAccount Supabase update failed:', err)
+    }
   }
 
   const list = getStoredBankAccountsList()

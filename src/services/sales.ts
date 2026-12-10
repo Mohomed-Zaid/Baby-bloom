@@ -102,7 +102,9 @@ export function getStoredInvoices(): StoredSalesInvoice[] {
       const parsed = JSON.parse(raw)
       if (Array.isArray(parsed) && parsed.length > 0) return parsed as StoredSalesInvoice[]
     }
-  } catch {}
+  } catch (err) {
+    console.warn('Could not read stored invoices from localStorage:', err)
+  }
   return MOCK_INVOICES.map((inv) => ({
     header: mapMockInvoiceToRow(inv),
     items: [
@@ -142,7 +144,7 @@ export function getStoredInvoices(): StoredSalesInvoice[] {
         customer_id: inv.customer_id,
         payment_number: `PAY-${inv.id}`,
         payment_date: inv.invoice_date,
-        payment_method: (inv.payment_method || 'cash') as any,
+        payment_method: (inv.payment_method || 'cash') as StoredSalesInvoice['payments'][number]['payment_method'],
         amount: inv.paid_amount,
         bank_account_id: null,
         card_reference: null,
@@ -171,7 +173,9 @@ export function getStoredInvoices(): StoredSalesInvoice[] {
 export function saveStoredInvoices(list: StoredSalesInvoice[]) {
   try {
     localStorage.setItem(STORAGE_KEY_INVOICES, JSON.stringify(list))
-  } catch {}
+  } catch (err) {
+    console.warn('Could not save stored invoices to localStorage:', err)
+  }
 }
 
 // ─── Product lookup ───────────────────────────────────────────────────────────
@@ -225,7 +229,8 @@ export async function listPosProducts(search = '', locationId?: string): Promise
       }
 
       const { data, error } = await q
-      if (!error && data && data.length > 0) {
+      if (!error && data) {
+        if (data.length === 0) return []
         const products = (data ?? []) as unknown as PosProduct[]
         const isUuid = !!locationId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(locationId)
         if (isUuid && products.length > 0) {
@@ -269,7 +274,9 @@ export async function listPosProducts(search = '', locationId?: string): Promise
           )
         )
       }
-    } catch {}
+    } catch (err) {
+      console.error('listPosProducts failed:', err)
+    }
   }
 
   // Merge stored products with MOCK_PRODUCTS
@@ -363,7 +370,9 @@ export async function findPosByBarcode(barcode: string, _locationId?: string): P
         p.company_available_quantity = p.available_quantity
         return applyStockOverrideToPosProduct(p, overrides, _locationId)
       }
-    } catch {}
+    } catch (err) {
+      console.error('findPosProductByBarcode failed:', err)
+    }
   }
 
   const all = await listPosProducts('', _locationId)
@@ -384,7 +393,9 @@ export async function createSalesDraft(
       if (!error && data) {
         return data as SalesActionResult
       }
-    } catch {}
+    } catch (err) {
+      console.error('createSalesDraft RPC failed:', err)
+    }
   }
 
   const docId = `inv-${Date.now()}`
@@ -433,7 +444,9 @@ export async function createSalesDraft(
           address: rc.address || '',
         }
       }
-    } catch {}
+    } catch (err) {
+      console.error('Failed to look up customer for sales draft:', err)
+    }
   }
   const extraHeader = header as unknown as { customer_name?: string; customer_code?: string }
   const custName =
@@ -608,7 +621,9 @@ export async function holdInvoice(id: string): Promise<SalesActionResult> {
     try {
       const { data, error } = await rpc('hold_sales_invoice', { p_invoice_id: id })
       if (!error && data) return data as SalesActionResult
-    } catch {}
+    } catch (err) {
+      console.error('holdSale RPC failed:', err)
+    }
   }
 
   return {
@@ -631,7 +646,9 @@ export async function recallInvoice(id: string): Promise<SalesActionResult> {
     try {
       const { data, error } = await rpc('recall_sales_invoice', { p_invoice_id: id })
       if (!error && data) return data as SalesActionResult
-    } catch {}
+    } catch (err) {
+      console.error('recallSale RPC failed:', err)
+    }
   }
 
   return {
@@ -673,7 +690,9 @@ export async function listInvoices(filters: SalesFilters = {}): Promise<Page<Sal
         remoteRows = data as unknown as SalesInvoiceRow[]
         remoteCount = count ?? remoteRows.length
       }
-    } catch {}
+    } catch (err) {
+      console.error('listInvoices failed:', err)
+    }
   }
 
   const stored = getStoredInvoices()
@@ -709,6 +728,10 @@ export async function listInvoices(filters: SalesFilters = {}): Promise<Page<Sal
     localList = localList.filter((i) => (i.invoice_date || '').slice(0, 10) <= dt)
   }
 
+  if (!isBackendOffline()) {
+    return { rows: remoteRows, count: remoteCount }
+  }
+
   if (remoteRows.length > 0) {
     const seenIds = new Set(remoteRows.map((r) => r.id))
     const seenNums = new Set(remoteRows.map((r) => r.invoice_number))
@@ -730,10 +753,15 @@ export async function listHeldInvoices(branchId?: string): Promise<SalesInvoiceR
       let q = client.from('sales_invoice_history').select('*').eq('status', 'held').order('held_at', { ascending: false })
       if (branchId) q = q.eq('branch_id', branchId)
       const { data, error } = await q
-      if (!error && data && data.length > 0) {
-        return data as unknown as SalesInvoiceRow[]
+      if (error) {
+        console.error('listHeldInvoices failed:', error)
+        throw new Error(error.message)
       }
-    } catch {}
+      return (data ?? []) as unknown as SalesInvoiceRow[]
+    } catch (err) {
+      console.error('listHeldInvoices failed:', err)
+      throw err
+    }
   }
 
   const stored = getStoredInvoices()
@@ -755,7 +783,9 @@ export async function getInvoice(id: string) {
           payments: (paymentsRes.data ?? []) as unknown as InvoicePaymentRow[],
         }
       }
-    } catch {}
+    } catch (err) {
+      console.error('getInvoice failed:', err)
+    }
   }
 
   const stored = getStoredInvoices()
@@ -804,7 +834,9 @@ export async function invoiceAction(
     try {
       const detail = await getInvoice(id)
       if (detail?.items) invoiceItems = detail.items
-    } catch {}
+    } catch (err) {
+      console.warn('Could not load invoice items before salesAction:', err)
+    }
   }
 
   const syncOverridesForInvoice = (rpcSucceeded: boolean) => {
@@ -931,7 +963,9 @@ export async function invoiceAction(
         syncArForInvoice()
         return data as SalesActionResult
       }
-    } catch {}
+    } catch (err) {
+      console.error(`salesAction(${action}) RPC failed:`, err)
+    }
   }
 
   syncOverridesForInvoice(false)
@@ -962,14 +996,18 @@ export function getStoredReturns(): StoredSalesReturn[] {
       const parsed = JSON.parse(raw)
       if (Array.isArray(parsed)) return parsed as StoredSalesReturn[]
     }
-  } catch {}
+  } catch (err) {
+    console.warn('Could not read stored sales returns from localStorage:', err)
+  }
   return []
 }
 
 export function saveStoredReturns(list: StoredSalesReturn[]) {
   try {
     localStorage.setItem(STORAGE_KEY_RETURNS, JSON.stringify(list))
-  } catch {}
+  } catch (err) {
+    console.warn('Could not save stored sales returns to localStorage:', err)
+  }
 }
 
 export interface SalesReturnFilters {
@@ -1016,73 +1054,17 @@ export async function listSalesReturns(filters: SalesReturnFilters = {}): Promis
       }
 
       const { data, error, count } = await q
-      if (!error && data && data.length > 0) {
-        return { rows: (data ?? []) as unknown as SalesReturnRow[], count: count ?? 0 }
+      if (error) {
+        console.error('Failed to load sales_return_history:', error)
+        throw error
       }
-    } catch {
-      // fallback
+      return { rows: (data ?? []) as unknown as SalesReturnRow[], count: count ?? 0 }
+    } catch (err) {
+      console.error('listSalesReturns failed:', err)
+      throw err
     }
 
-    // Resilient fallback to sales_returns base table
-    try {
-      let fallbackQ = client.from('sales_returns').select('*', { count: 'exact' })
-        .order('return_date', { ascending: false }).range((page - 1) * size, page * size - 1)
-
-      if (filters.search) {
-        fallbackQ = fallbackQ.ilike('return_number', `%${safe(filters.search)}%`)
-      }
-      if (filters.settlementType && filters.settlementType !== 'all') {
-        fallbackQ = fallbackQ.eq('settlement_type', filters.settlementType)
-      }
-      if (filters.status && filters.status !== 'all') {
-        fallbackQ = fallbackQ.eq('status', filters.status)
-      }
-      if (filters.branchId) {
-        fallbackQ = fallbackQ.eq('branch_id', filters.branchId)
-      }
-      if (filters.customerId) {
-        fallbackQ = fallbackQ.eq('customer_id', filters.customerId)
-      }
-      if (filters.dateFrom) {
-        fallbackQ = fallbackQ.gte('return_date', filters.dateFrom)
-      }
-      if (filters.dateTo) {
-        fallbackQ = fallbackQ.lte('return_date', filters.dateTo)
-      }
-
-      const { data: retData, error: retErr, count } = await fallbackQ
-      if (!retErr && retData && retData.length > 0) {
-        const rawRows = retData as any[]
-        const custIds = [...new Set(rawRows.map(r => r.customer_id).filter(Boolean))]
-        const branchIds = [...new Set(rawRows.map(r => r.branch_id).filter(Boolean))]
-        const invIds = [...new Set(rawRows.map(r => r.sales_invoice_id).filter(Boolean))]
-
-        const [custRes, branchRes, invRes] = await Promise.all([
-          custIds.length > 0 ? (client.from('customers').select('id, name, customer_code').in('id', custIds) as unknown as Promise<{ data: any[] }>) : Promise.resolve({ data: [] }),
-          branchIds.length > 0 ? (client.from('branches').select('id, name').in('id', branchIds) as unknown as Promise<{ data: any[] }>) : Promise.resolve({ data: [] }),
-          invIds.length > 0 ? (client.from('sales_invoices').select('id, invoice_number').in('id', invIds) as unknown as Promise<{ data: any[] }>) : Promise.resolve({ data: [] }),
-        ])
-
-        const custMap = new Map((custRes.data || []).map((c: any) => [c.id, c]))
-        const branchMap = new Map((branchRes.data || []).map((b: any) => [b.id, b]))
-        const invMap = new Map((invRes.data || []).map((i: any) => [i.id, i]))
-
-        const rows = rawRows.map(r => ({
-          ...r,
-          customer_name: custMap.get(r.customer_id)?.name || 'Walk-in Customer',
-          customer_code: custMap.get(r.customer_id)?.customer_code || 'CUST',
-          branch_name: branchMap.get(r.branch_id)?.name || 'Main Branch',
-          invoice_number: invMap.get(r.sales_invoice_id)?.invoice_number || null,
-          warehouse_name: '',
-          location_name: '',
-          created_user: null,
-        })) as SalesReturnRow[]
-
-        return { rows, count: count ?? 0 }
-      }
-    } catch {
-      // fallback to stored returns
-    }
+    // Direct sales_returns fallback removed (SELECT revoked; sales_return_history is canonical)
   }
 
   // Local storage fallback
@@ -1134,14 +1116,14 @@ export async function getSalesReturn(id: string): Promise<{
   if (!isBackendOffline()) {
     try {
       const [headerRes, itemsRes, refundsRes] = await Promise.all([
-        (client.from('sales_return_history').select('*').eq('id', id).single() as unknown as Promise<{ data: any; error: any }>),
-        (client.from('sales_return_item_details').select('*').eq('sales_return_id', id).order('created_at') as unknown as Promise<{ data: any[]; error: any }>),
-        (client.from('customer_refund_history').select('*').eq('sales_return_id', id).order('created_at') as unknown as Promise<{ data: any[]; error: any }>),
+        client.from('sales_return_history').select('*').eq('id', id).single() as unknown as Promise<{ data: SalesReturnRow | null; error: { message: string } | null }>,
+        client.from('sales_return_item_details').select('*').eq('sales_return_id', id).order('created_at') as unknown as Promise<{ data: SalesReturnItemDetail[] | null; error: { message: string } | null }>,
+        client.from('customer_refund_history').select('*').eq('sales_return_id', id).order('created_at') as unknown as Promise<{ data: CustomerRefundRow[] | null; error: { message: string } | null }>,
       ])
       if (!headerRes.error && headerRes.data) {
-        headerData = headerRes.data as unknown as SalesReturnRow
-        itemsData = (itemsRes.data ?? []) as unknown as SalesReturnItemDetail[]
-        refundsData = (refundsRes.data ?? []) as unknown as CustomerRefundRow[]
+        headerData = headerRes.data
+        itemsData = itemsRes.data ?? []
+        refundsData = refundsRes.data ?? []
       }
     } catch {
       // fallback
@@ -1149,34 +1131,57 @@ export async function getSalesReturn(id: string): Promise<{
 
     if (!headerData) {
       try {
-        const { data: rawHeader, error: hErr } = await client.from('sales_returns').select('*').eq('id', id).single()
+        const { data: rawHeader, error: hErr } = await client.from('sales_returns' as 'customers').select('*').eq('id', id).single()
         if (!hErr && rawHeader) {
-          const raw = rawHeader as any
+          const raw = rawHeader as unknown as {
+            customer_id?: string | null
+            branch_id?: string | null
+            sales_invoice_id?: string | null
+            [key: string]: unknown
+          }
           const [custRes, branchRes, invRes] = await Promise.all([
-            raw.customer_id ? (client.from('customers').select('name, customer_code').eq('id', raw.customer_id).maybeSingle() as unknown as Promise<{ data: any }>) : Promise.resolve({ data: null }),
-            raw.branch_id ? (client.from('branches').select('name').eq('id', raw.branch_id).maybeSingle() as unknown as Promise<{ data: any }>) : Promise.resolve({ data: null }),
-            raw.sales_invoice_id ? (client.from('sales_invoices').select('invoice_number').eq('id', raw.sales_invoice_id).maybeSingle() as unknown as Promise<{ data: any }>) : Promise.resolve({ data: null }),
+            raw.customer_id
+              ? client.from('customers').select('name, customer_code').eq('id', raw.customer_id).maybeSingle()
+              : Promise.resolve({ data: null }),
+            raw.branch_id
+              ? client.from('branches').select('name').eq('id', raw.branch_id).maybeSingle()
+              : Promise.resolve({ data: null }),
+            raw.sales_invoice_id
+              ? client.from('sales_invoices').select('invoice_number').eq('id', raw.sales_invoice_id).maybeSingle()
+              : Promise.resolve({ data: null }),
           ])
+          const custData = custRes.data as unknown as { name?: string; customer_code?: string } | null
+          const branchData = branchRes.data as unknown as { name?: string } | null
+          const invData = invRes.data as unknown as { invoice_number?: string } | null
 
           headerData = {
             ...raw,
-            customer_name: custRes.data?.name || 'Walk-in Customer',
-            customer_code: custRes.data?.customer_code || 'CUST',
-            branch_name: branchRes.data?.name || 'Main Branch',
-            invoice_number: invRes.data?.invoice_number || null,
+            customer_name: custData?.name || 'Walk-in Customer',
+            customer_code: custData?.customer_code || 'CUST',
+            branch_name: branchData?.name || 'Main Branch',
+            invoice_number: invData?.invoice_number || null,
             warehouse_name: '',
             location_name: '',
             created_user: null,
-          } as SalesReturnRow
+          } as unknown as SalesReturnRow
 
           const { data: rawItems } = await client.from('sales_return_items').select('*').eq('sales_return_id', id)
           if (rawItems && rawItems.length > 0) {
-            const variantIds = (rawItems as any[]).map(i => i.product_variant_id).filter(Boolean)
+            const typedItems = rawItems as unknown as Array<{ product_variant_id: string; [key: string]: unknown }>
+            const variantIds = typedItems.map(i => i.product_variant_id).filter(Boolean)
             const { data: variants } = variantIds.length > 0
-              ? await (client.from('pos_product_search').select('product_variant_id, product_name, variant_name, sku, barcode, product_code').in('product_variant_id', variantIds) as unknown as Promise<{ data: any[] }>)
+              ? await client.from('pos_product_search').select('product_variant_id, product_name, variant_name, sku, barcode, product_code').in('product_variant_id', variantIds)
               : { data: [] }
-            const varMap = new Map(((variants as any[]) || []).map(v => [v.product_variant_id, v]))
-            itemsData = (rawItems as any[]).map(r => {
+            const typedVariants = (variants ?? []) as unknown as Array<{
+              product_variant_id: string
+              product_name?: string
+              variant_name?: string
+              sku?: string
+              barcode?: string | null
+              product_code?: string
+            }>
+            const varMap = new Map(typedVariants.map(v => [v.product_variant_id, v]))
+            itemsData = typedItems.map(r => {
               const v = varMap.get(r.product_variant_id)
               return {
                 ...r,
@@ -1307,32 +1312,32 @@ export async function listCustomerRefunds(
 
     const { data: rfData, error: rfErr, count } = await fallbackQ
     throwOnError(rfErr)
-    const rawRows = (rfData || []) as any[]
+    const rawRows = (rfData || []) as unknown as Array<CustomerRefundRow & { bank_account_id?: string | null }>
     if (rawRows.length > 0) {
       const custIds = [...new Set(rawRows.map(r => r.customer_id).filter(Boolean))]
       const branchIds = [...new Set(rawRows.map(r => r.branch_id).filter(Boolean))]
-      const retIds = [...new Set(rawRows.map(r => r.sales_return_id).filter(Boolean))]
-      const bankIds = [...new Set(rawRows.map(r => r.bank_account_id).filter(Boolean))]
+      const retIds = [...new Set(rawRows.map(r => r.sales_return_id).filter((v): v is string => Boolean(v)))]
+      const bankIds = [...new Set(rawRows.map(r => r.bank_account_id).filter((v): v is string => Boolean(v)))]
 
       const [custRes, branchRes, retRes, bankRes] = await Promise.all([
-        custIds.length > 0 ? (client.from('customers').select('id, name, customer_code').in('id', custIds) as unknown as Promise<{ data: any[] }>) : Promise.resolve({ data: [] }),
-        branchIds.length > 0 ? (client.from('branches').select('id, name').in('id', branchIds) as unknown as Promise<{ data: any[] }>) : Promise.resolve({ data: [] }),
-        retIds.length > 0 ? (client.from('sales_returns').select('id, return_number').in('id', retIds) as unknown as Promise<{ data: any[] }>) : Promise.resolve({ data: [] }),
-        bankIds.length > 0 ? (client.from('bank_accounts').select('id, account_name').in('id', bankIds) as unknown as Promise<{ data: any[] }>) : Promise.resolve({ data: [] }),
+        custIds.length > 0 ? client.from('customers').select('id, name, customer_code').in('id', custIds) : Promise.resolve({ data: [] }),
+        branchIds.length > 0 ? client.from('branches').select('id, name').in('id', branchIds) : Promise.resolve({ data: [] }),
+        retIds.length > 0 ? client.from('sales_returns').select('id, return_number').in('id', retIds) : Promise.resolve({ data: [] }),
+        bankIds.length > 0 ? client.from('bank_accounts').select('id, account_name').in('id', bankIds) : Promise.resolve({ data: [] }),
       ])
 
-      const custMap = new Map((custRes.data || []).map((c: any) => [c.id, c]))
-      const branchMap = new Map((branchRes.data || []).map((b: any) => [b.id, b]))
-      const retMap = new Map((retRes.data || []).map((r: any) => [r.id, r]))
-      const bankMap = new Map((bankRes.data || []).map((ba: any) => [ba.id, ba]))
+      const custMap = new Map(((custRes.data || []) as unknown as Array<{ id: string; name?: string; customer_code?: string }>).map((c) => [c.id, c]))
+      const branchMap = new Map(((branchRes.data || []) as unknown as Array<{ id: string; name?: string }>).map((b) => [b.id, b]))
+      const retMap = new Map(((retRes.data || []) as unknown as Array<{ id: string; return_number?: string }>).map((r) => [r.id, r]))
+      const bankMap = new Map(((bankRes.data || []) as unknown as Array<{ id: string; account_name?: string }>).map((ba) => [ba.id, ba]))
 
       const rows = rawRows.map(r => ({
         ...r,
         customer_name: custMap.get(r.customer_id)?.name || 'Walk-in Customer',
         customer_code: custMap.get(r.customer_id)?.customer_code || 'CUST',
         branch_name: branchMap.get(r.branch_id)?.name || 'Main Branch',
-        return_number: retMap.get(r.sales_return_id)?.return_number || null,
-        bank_account_name: bankMap.get(r.bank_account_id)?.account_name || null,
+        return_number: r.sales_return_id ? (retMap.get(r.sales_return_id)?.return_number || null) : null,
+        bank_account_name: r.bank_account_id ? (bankMap.get(r.bank_account_id)?.account_name || null) : null,
         created_user: null,
       })) as CustomerRefundRow[]
 
@@ -1492,8 +1497,8 @@ export async function createSalesReturnDraft(header: Record<string, unknown>, it
     discount_total: 0,
     tax_total: 0,
     grand_total: totalSum,
-    settlement_type: settlementType as any,
-    refund_amount: settlementType === 'cash_refund' ? totalSum : 0,
+    settlement_type: settlementType as SalesReturnRow['settlement_type'],
+    refund_amount: settlementType === 'customer_refund' ? totalSum : 0,
     credit_note_amount: settlementType === 'customer_credit' ? totalSum : 0,
     balance_adjustment: totalSum,
     reason: (header.reason as string) || 'Customer Return',
@@ -1519,7 +1524,9 @@ export async function createSalesReturnDraft(header: Record<string, unknown>, it
         storedHeader.customer_code = inv.header.customer_code
         storedHeader.branch_name = inv.header.branch_name
       }
-    } catch {}
+    } catch (err) {
+      console.warn('Could not enrich return header from invoice:', err)
+    }
   }
 
   const storedItems: SalesReturnItemDetail[] = items.map((it, idx) => ({
@@ -1536,7 +1543,7 @@ export async function createSalesReturnDraft(header: Record<string, unknown>, it
     line_total: Number(it.quantity || 0) * Number(it.unit_price || 0),
     batch_reference: null,
     reason: (it.reason as string) || storedHeader.reason,
-    restock_condition: (it.restock_condition as any) || 'good',
+    restock_condition: (it.restock_condition as SalesReturnItemDetail['restock_condition']) || 'good',
     remarks: (it.remarks as string) || null,
     product_code: (it.product_code as string) || 'PROD',
     product_name: (it.product_name as string) || 'Product',
@@ -1564,11 +1571,14 @@ export async function createSalesReturnDraft(header: Record<string, unknown>, it
         saveStoredReturns([storedRecord, ...currentReturns])
         return res
       }
-    } catch {}
+    } catch (err) {
+      console.error('create_sales_return_draft RPC failed:', err)
+    }
 
     try {
       const client = requireSupabase()
-      const { data: retData, error: retErr } = await (client.from('sales_returns') as any)
+      const { data: retData, error: retErr } = await client
+        .from('sales_returns')
         .insert({
           branch_id: header.branch_id,
           warehouse_id: header.warehouse_id,
@@ -1583,22 +1593,25 @@ export async function createSalesReturnDraft(header: Record<string, unknown>, it
           status: 'draft',
           subtotal: totalSum,
           grand_total: totalSum,
-        })
+        } as never)
         .select('id, return_number, status')
         .single()
 
       if (!retErr && retData) {
-        storedHeader.id = (retData as any).id
-        storedHeader.return_number = (retData as any).return_number
+        const typedRet = retData as unknown as { id: string; return_number: string; status: string }
+        storedHeader.id = typedRet.id
+        storedHeader.return_number = typedRet.return_number
         saveStoredReturns([storedRecord, ...currentReturns])
         return {
-          id: (retData as any).id,
-          document_number: (retData as any).return_number,
+          id: typedRet.id,
+          document_number: typedRet.return_number,
           status: 'draft',
           grand_total: totalSum,
         }
       }
-    } catch {}
+    } catch (err) {
+      console.error('Direct sales_returns insert fallback failed:', err)
+    }
   }
 
   return {
@@ -1618,7 +1631,7 @@ export async function salesReturnAction(action: 'post' | 'reverse', id: string, 
     found.header.status = status
     if (action === 'post') {
       found.header.posted_at = new Date().toISOString()
-      if (found.header.settlement_type === 'cash_refund' && Number(found.header.refund_amount) > 0) {
+      if (found.header.settlement_type === 'customer_refund' && Number(found.header.refund_amount) > 0) {
         try {
           await recordActiveShiftTransactionIfCash({
             branch_id: found.header.branch_id,
@@ -1631,7 +1644,9 @@ export async function salesReturnAction(action: 'post' | 'reverse', id: string, 
             notes: `Return ${found.header.return_number}`,
             payment_method: 'cash',
           })
-        } catch {}
+        } catch (err) {
+          console.warn('Could not record cash refund in active shift:', err)
+        }
       }
     } else if (action === 'reverse') {
       found.header.notes = reason ? `Reversed: ${reason}` : 'Reversed'
@@ -1646,7 +1661,9 @@ export async function salesReturnAction(action: 'post' | 'reverse', id: string, 
       if (!error && data) {
         return data as SalesActionResult
       }
-    } catch {}
+    } catch (err) {
+      console.error(`salesReturnAction(${action}) RPC failed:`, err)
+    }
 
     try {
       const client = requireSupabase()
@@ -1654,20 +1671,24 @@ export async function salesReturnAction(action: 'post' | 'reverse', id: string, 
       if (action === 'post') updatePayload.posted_at = new Date().toISOString()
       if (action === 'reverse') updatePayload.notes = reason ? `Reversed: ${reason}` : 'Reversed'
 
-      const { data: retData } = await (client.from('sales_returns') as any)
-        .update(updatePayload)
+      const { data: retData } = await client
+        .from('sales_returns')
+        .update(updatePayload as never)
         .eq('id', id)
         .select('id, return_number, status')
         .single()
 
       if (retData) {
+        const typedRet = retData as unknown as { id: string; return_number: string; status: SalesDocumentStatus }
         return {
-          id: (retData as any).id,
-          document_number: (retData as any).return_number,
-          status: (retData as any).status,
+          id: typedRet.id,
+          document_number: typedRet.return_number,
+          status: typedRet.status,
         }
       }
-    } catch {}
+    } catch (err) {
+      console.error(`Direct sales_returns ${action} update fallback failed:`, err)
+    }
   }
 
   return {
@@ -2127,17 +2148,23 @@ export function getCustomerCreditProfiles(): CustomerCreditProfileOverride[] {
       const parsed = JSON.parse(raw) as CustomerCreditProfileOverride[]
       if (Array.isArray(parsed) && parsed.length > 0) return parsed
     }
-  } catch {}
+  } catch (err) {
+    console.warn('Could not read AR credit profiles from localStorage:', err)
+  }
   try {
     localStorage.setItem(AR_PROFILES_STORAGE_KEY, JSON.stringify(DEFAULT_CREDIT_PROFILES))
-  } catch {}
+  } catch (err) {
+    console.warn('Could not seed AR credit profiles in localStorage:', err)
+  }
   return DEFAULT_CREDIT_PROFILES
 }
 
 export function saveCustomerCreditProfiles(profiles: CustomerCreditProfileOverride[]) {
   try {
     localStorage.setItem(AR_PROFILES_STORAGE_KEY, JSON.stringify(profiles))
-  } catch {}
+  } catch (err) {
+    console.warn('Could not save AR credit profiles to localStorage:', err)
+  }
 }
 
 export function getStoredArInvoices(): StoredArInvoice[] {
@@ -2147,17 +2174,23 @@ export function getStoredArInvoices(): StoredArInvoice[] {
       const parsed = JSON.parse(raw) as StoredArInvoice[]
       if (Array.isArray(parsed) && parsed.length > 0) return parsed
     }
-  } catch {}
+  } catch (err) {
+    console.warn('Could not read AR invoices from localStorage:', err)
+  }
   try {
     localStorage.setItem(AR_INVOICES_STORAGE_KEY, JSON.stringify(DEFAULT_AR_INVOICES))
-  } catch {}
+  } catch (err) {
+    console.warn('Could not seed AR invoices in localStorage:', err)
+  }
   return DEFAULT_AR_INVOICES
 }
 
 export function saveStoredArInvoices(invoices: StoredArInvoice[]) {
   try {
     localStorage.setItem(AR_INVOICES_STORAGE_KEY, JSON.stringify(invoices))
-  } catch {}
+  } catch (err) {
+    console.warn('Could not save AR invoices to localStorage:', err)
+  }
 }
 
 export function getStoredArAdjustments(): CustomerLedgerAdjustment[] {
@@ -2167,17 +2200,23 @@ export function getStoredArAdjustments(): CustomerLedgerAdjustment[] {
       const parsed = JSON.parse(raw) as CustomerLedgerAdjustment[]
       if (Array.isArray(parsed)) return parsed
     }
-  } catch {}
+  } catch (err) {
+    console.warn('Could not read AR adjustments from localStorage:', err)
+  }
   try {
     localStorage.setItem(AR_ADJUSTMENTS_STORAGE_KEY, JSON.stringify(DEFAULT_AR_ADJUSTMENTS))
-  } catch {}
+  } catch (err) {
+    console.warn('Could not seed AR adjustments in localStorage:', err)
+  }
   return DEFAULT_AR_ADJUSTMENTS
 }
 
 export function saveStoredArAdjustments(adjustments: CustomerLedgerAdjustment[]) {
   try {
     localStorage.setItem(AR_ADJUSTMENTS_STORAGE_KEY, JSON.stringify(adjustments))
-  } catch {}
+  } catch (err) {
+    console.warn('Could not save AR adjustments to localStorage:', err)
+  }
 }
 
 export interface StoredCustomerReceiptRecord {
@@ -2316,17 +2355,23 @@ export function getStoredCustomerReceipts(): StoredCustomerReceiptRecord[] {
       const parsed = JSON.parse(raw) as StoredCustomerReceiptRecord[]
       if (Array.isArray(parsed) && parsed.length > 0) return parsed
     }
-  } catch {}
+  } catch (err) {
+    console.warn('Could not read AR receipts from localStorage:', err)
+  }
   try {
     localStorage.setItem(AR_RECEIPTS_STORAGE_KEY, JSON.stringify(DEFAULT_STORED_RECEIPTS))
-  } catch {}
+  } catch (err) {
+    console.warn('Could not seed AR receipts in localStorage:', err)
+  }
   return DEFAULT_STORED_RECEIPTS
 }
 
 export function saveStoredCustomerReceipts(receipts: StoredCustomerReceiptRecord[]) {
   try {
     localStorage.setItem(AR_RECEIPTS_STORAGE_KEY, JSON.stringify(receipts))
-  } catch {}
+  } catch (err) {
+    console.warn('Could not save AR receipts to localStorage:', err)
+  }
 }
 
 export async function updateCustomerCreditProfile(input: {
@@ -2492,17 +2537,17 @@ export async function listCustomerBalances(search = ''): Promise<CustomerBalance
   const adjustments = getStoredArAdjustments()
   const todayStr = new Date().toISOString().split('T')[0] ?? ''
 
-  let remoteBalances: CustomerBalance[] = []
   if (!isBackendOffline()) {
-    try {
-      let q = requireSupabase().from('customer_balance').select('*').order('customer_name')
-      if (search) q = q.or(`customer_code.ilike.%${safe(search)}%,customer_name.ilike.%${safe(search)}%`)
-      const { data, error } = await q
-      if (!error && data && data.length > 0) {
-        remoteBalances = data as unknown as CustomerBalance[]
-      }
-    } catch {}
+    let q = requireSupabase().from('customer_balance').select('*').order('customer_name')
+    if (search) q = q.or(`customer_code.ilike.%${safe(search)}%,customer_name.ilike.%${safe(search)}%`)
+    const { data, error } = await q
+    if (error) {
+      console.error('listCustomerBalances failed:', error)
+      throw new Error(error.message)
+    }
+    return (data ?? []) as unknown as CustomerBalance[]
   }
+  const remoteBalances: CustomerBalance[] = []
 
   let list: CustomerBalance[] = profiles.map((p) => {
     const custInvoices = invoices.filter((inv) => inv.customer_id === p.customer_id)
@@ -2699,7 +2744,7 @@ export async function listCustomerStatement(
   branchId?: string, entryType?: string,
   outstandingOnly = false
 ): Promise<CustomerStatement[]> {
-  let remoteStatements: CustomerStatement[] = []
+  const remoteStatements: CustomerStatement[] = []
   if (!isBackendOffline()) {
     try {
       let q = requireSupabase().from('customer_statement').select('*').eq('customer_id', customerId)
@@ -2710,10 +2755,15 @@ export async function listCustomerStatement(
       if (entryType) q = q.eq('entry_type', entryType)
       if (outstandingOnly) q = q.gt('running_balance', 0)
       const { data, error } = await q
-      if (!error && data && data.length > 0) {
-        remoteStatements = data as unknown as CustomerStatement[]
+      if (error) {
+        console.error('listCustomerStatement failed:', error)
+        throw new Error(error.message)
       }
-    } catch {}
+      return (data ?? []) as unknown as CustomerStatement[]
+    } catch (err) {
+      console.error('listCustomerStatement failed:', err)
+      throw err
+    }
   }
 
   const allMergedInvoices = getMergedArInvoices()
@@ -2858,10 +2908,25 @@ export async function listCustomerStatement(
   rawEntries.sort((a, b) => a.sortKey.localeCompare(b.sortKey))
 
   let running = 0
-  let statements: CustomerStatement[] = rawEntries.map(({ sortKey: _sk, ...entry }) => {
-    running += Number(entry.debit_amount || 0) - Number(entry.credit_amount || 0)
+  let statements: CustomerStatement[] = rawEntries.map((entry) => {
+    const ext = entry as typeof entry & { branch_id?: string }
+    running += Number(ext.debit_amount || 0) - Number(ext.credit_amount || 0)
     return {
-      ...entry,
+      id: ext.id,
+      customer_id: ext.customer_id,
+      entry_date: ext.entry_date,
+      entry_type: ext.entry_type,
+      reference_type: ext.reference_type,
+      reference_id: ext.reference_id,
+      reference_number: ext.reference_number,
+      debit_amount: ext.debit_amount,
+      credit_amount: ext.credit_amount,
+      branch_id: ext.branch_id || '',
+      due_date: ext.due_date,
+      notes: ext.notes,
+      branch_name: ext.branch_name,
+      created_user: ext.created_user,
+      overdue: ext.overdue,
       running_balance: running,
     }
   })

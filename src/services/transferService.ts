@@ -1,6 +1,6 @@
 import { requireSupabase, throwOnError } from './client'
 import { currentCompanyId } from './masterData'
-import type { BranchTransferShipment } from '../types/orders'
+import type { BranchTransferShipment, InTransitStockRow } from '../types/orders'
 
 type RpcResult<T = unknown> = { data: T; error: { message: string } | null }
 const callRpc = <T = unknown>(name: string, args?: Record<string, unknown>) =>
@@ -21,6 +21,7 @@ export async function fetchBranchTransferShipments(
       items:branch_transfer_shipment_items (
         id, product_variant_id, dispatched_quantity, received_quantity, unit_cost,
         discrepancy_quantity, discrepancy_reason,
+        discrepancy_resolution, discrepancy_resolved_at, discrepancy_resolved_by,
         variant:product_variant_id (
           id, variant_name, sku, barcode,
           product:product_id (id, name, product_code)
@@ -53,6 +54,7 @@ export async function fetchShipmentDetails(shipmentId: string): Promise<BranchTr
       items:branch_transfer_shipment_items (
         id, product_variant_id, dispatched_quantity, received_quantity, unit_cost,
         discrepancy_quantity, discrepancy_reason,
+        discrepancy_resolution, discrepancy_resolved_at, discrepancy_resolved_by,
         variant:product_variant_id (
           id, variant_name, sku, barcode,
           product:product_id (id, name, product_code)
@@ -84,67 +86,22 @@ export async function createBranchTransferShipment(payload: {
   transfer_number: string
   status: string
 }> {
-  try {
-    const res = await callRpc<{
-      success: boolean
-      shipment_id: string
-      transfer_number: string
-      status: string
-    }>('create_branch_transfer_shipment', {
-      p_shipment: payload,
-    })
-    if (!res.error && res.data) {
-      return res.data
-    }
-  } catch {
-    // proceed to direct fallback
+  const res = await callRpc<{
+    success: boolean
+    shipment_id: string
+    transfer_number: string
+    status: string
+  }>('create_branch_transfer_shipment', {
+    p_shipment: payload,
+  })
+  if (res.error) {
+    console.error('create_branch_transfer_shipment RPC failed:', res.error)
+    throw new Error(res.error.message || 'Failed to dispatch branch transfer shipment')
   }
-
-  // Direct table insert fallback
-  const client = requireSupabase()
-  const companyId = await currentCompanyId()
-  const transferNum = `TRF-SHP-${Date.now().toString().slice(-6)}`
-
-  const { data: shipment, error: sErr } = await client
-    .from('branch_transfer_shipments')
-    .insert({
-      company_id: companyId,
-      transfer_number: transferNum,
-      source_branch_id: payload.source_branch_id,
-      source_warehouse_id: payload.source_warehouse_id,
-      source_location_id: payload.source_location_id,
-      destination_branch_id: payload.destination_branch_id,
-      destination_warehouse_id: payload.destination_warehouse_id,
-      destination_location_id: payload.destination_location_id,
-      carrier_name: payload.carrier_name || 'Internal Fleet',
-      tracking_number: payload.tracking_number || null,
-      notes: payload.notes || null,
-      status: 'in_transit',
-      dispatched_at: new Date().toISOString(),
-    } as never)
-    .select('id')
-    .single()
-  throwOnError(sErr)
-  const shipmentId = (shipment as unknown as { id: string }).id
-
-  if (payload.items.length > 0) {
-    const itemRows = payload.items.map((it) => ({
-      company_id: companyId,
-      shipment_id: shipmentId,
-      product_variant_id: it.product_variant_id,
-      dispatched_quantity: it.quantity,
-      received_quantity: 0,
-    }))
-    const { error: iErr } = await client.from('branch_transfer_shipment_items').insert(itemRows as never)
-    throwOnError(iErr)
+  if (!res.data) {
+    throw new Error('create_branch_transfer_shipment returned no data')
   }
-
-  return {
-    success: true,
-    shipment_id: shipmentId,
-    transfer_number: transferNum,
-    status: 'in_transit',
-  }
+  return res.data
 }
 
 export async function confirmBranchTransferReceipt(
@@ -160,64 +117,98 @@ export async function confirmBranchTransferReceipt(
   status: string
   has_discrepancy: boolean
 }> {
-  try {
-    const res = await callRpc<{
-      success: boolean
-      shipment_id: string
-      status: string
-      has_discrepancy: boolean
-    }>('confirm_branch_transfer_receipt', {
-      p_shipment_id: shipmentId,
-      p_received_items: receivedItems,
-    })
-    if (!res.error && res.data) {
-      return res.data
-    }
-  } catch {
-    // proceed to direct fallback
+  const res = await callRpc<{
+    success: boolean
+    shipment_id: string
+    status: string
+    has_discrepancy: boolean
+  }>('confirm_branch_transfer_receipt', {
+    p_shipment_id: shipmentId,
+    p_received_items: receivedItems,
+  })
+  if (res.error) {
+    console.error('confirm_branch_transfer_receipt RPC failed:', res.error)
+    throw new Error(res.error.message || 'Failed to confirm branch transfer receipt')
+  }
+  if (!res.data) {
+    throw new Error('confirm_branch_transfer_receipt returned no data')
+  }
+  return res.data
+}
+
+export async function cancelBranchTransferShipment(
+  shipmentId: string,
+  reason?: string
+): Promise<{
+  success: boolean
+  shipment_id: string
+  status: string
+}> {
+  const res = await callRpc<{
+    success: boolean
+    shipment_id: string
+    status: string
+  }>('cancel_branch_transfer_shipment', {
+    p_shipment_id: shipmentId,
+    p_reason: reason ?? null,
+  })
+  if (res.error) {
+    console.error('cancel_branch_transfer_shipment RPC failed:', res.error)
+    throw new Error(res.error.message || 'Failed to cancel branch transfer shipment')
+  }
+  if (!res.data) {
+    throw new Error('cancel_branch_transfer_shipment returned no data')
+  }
+  return res.data
+}
+
+export async function resolveBranchTransferDiscrepancy(
+  shipmentId: string,
+  productVariantId: string,
+  resolution: 'write_off' | 'return_to_source',
+  notes?: string
+): Promise<{
+  success: boolean
+  shipment_id: string
+  product_variant_id: string
+  resolution: string
+  inventory_document_id: string | null
+}> {
+  const res = await callRpc<{
+    success: boolean
+    shipment_id: string
+    product_variant_id: string
+    resolution: string
+    inventory_document_id: string | null
+  }>('resolve_branch_transfer_discrepancy', {
+    p_shipment_id: shipmentId,
+    p_product_variant_id: productVariantId,
+    p_resolution: resolution,
+    p_notes: notes ?? null,
+  })
+  if (res.error) {
+    console.error('resolve_branch_transfer_discrepancy RPC failed:', res.error)
+    throw new Error(res.error.message || 'Failed to resolve branch transfer discrepancy')
+  }
+  if (!res.data) {
+    throw new Error('resolve_branch_transfer_discrepancy returned no data')
+  }
+  return res.data
+}
+
+export async function fetchInTransitStock(branchId?: string): Promise<InTransitStockRow[]> {
+  const companyId = await currentCompanyId()
+  let query = getTable('v_in_transit_stock')
+    .select('*')
+    .eq('company_id', companyId)
+    .order('dispatched_at', { ascending: false })
+
+  if (branchId && branchId !== 'all') {
+    query = query.or(`source_branch_id.eq.${branchId},destination_branch_id.eq.${branchId}`)
   }
 
-  // Fallback direct table updates
-  const client = requireSupabase()
-  let hasDiscrepancy = false
-
-  for (const item of receivedItems) {
-    const { data: itemRows } = await client
-      .from('branch_transfer_shipment_items')
-      .select('dispatched_quantity')
-      .eq('shipment_id', shipmentId)
-      .eq('product_variant_id', item.product_variant_id)
-      .limit(1)
-
-    const dispatched = (itemRows?.[0] as unknown as { dispatched_quantity: number })?.dispatched_quantity ?? item.received_quantity
-    const discrepancy = Number(dispatched) - Number(item.received_quantity)
-    if (discrepancy !== 0) hasDiscrepancy = true
-
-    await client
-      .from('branch_transfer_shipment_items')
-      .update({
-        received_quantity: item.received_quantity,
-        discrepancy_quantity: discrepancy,
-        discrepancy_reason: item.discrepancy_reason || null,
-      } as never)
-      .eq('shipment_id', shipmentId)
-      .eq('product_variant_id', item.product_variant_id)
-  }
-
-  const finalStatus = hasDiscrepancy ? 'discrepancy_reported' : 'received_fully'
-  await client
-    .from('branch_transfer_shipments')
-    .update({
-      status: finalStatus,
-      received_at: new Date().toISOString(),
-    } as never)
-    .eq('id', shipmentId)
-
-  return {
-    success: true,
-    shipment_id: shipmentId,
-    status: finalStatus,
-    has_discrepancy: hasDiscrepancy,
-  }
+  const { data, error } = await query
+  throwOnError(error)
+  return (data || []) as unknown as InTransitStockRow[]
 }
 

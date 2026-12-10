@@ -141,7 +141,7 @@ export function CustomerOrdersPage() {
   const [qoTrackingNumber, setQoTrackingNumber] = useState('')
   const [qoAddress, setQoAddress] = useState('')
   const [qoPhone, setQoPhone] = useState('')
-  const [qoExpectedDate, setQoExpectedDate] = useState(
+  const [qoExpectedDate, setQoExpectedDate] = useState(() =>
     new Date(Date.now() + 2 * 86400000).toISOString().split('T')[0]!
   )
   const [qoAdvancePaid, setQoAdvancePaid] = useState<number>(0)

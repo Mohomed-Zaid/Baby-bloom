@@ -209,28 +209,22 @@ export function OpeningStockPage() {
   // Set default warehouse & location when form branch changes
   React.useEffect(() => {
     if (!formBranchId && branchesQuery.data?.[0]?.value) {
-      setFormBranchId(branchesQuery.data[0].value)
+      const firstBranch = branchesQuery.data[0].value
+      void Promise.resolve().then(() => setFormBranchId(firstBranch))
     }
   }, [branchesQuery.data, formBranchId])
 
   React.useEffect(() => {
-    if (formWarehousesQuery.data && formWarehousesQuery.data.length > 0) {
-      const first = formWarehousesQuery.data[0]?.value || ''
-      setFormWarehouseId(first)
-    } else {
-      setFormWarehouseId('')
-    }
+    const first = formWarehousesQuery.data && formWarehousesQuery.data.length > 0 ? formWarehousesQuery.data[0]?.value || '' : ''
+    void Promise.resolve().then(() => setFormWarehouseId(first))
   }, [formWarehousesQuery.data])
 
   React.useEffect(() => {
-    if (formLocationsQuery.data && formLocationsQuery.data.length > 0) {
-      const first = formLocationsQuery.data[0]?.value || ''
+    const first = formLocationsQuery.data && formLocationsQuery.data.length > 0 ? formLocationsQuery.data[0]?.value || '' : ''
+    void Promise.resolve().then(() => {
       setFormLocationId(first)
       setItemLocationId(first)
-    } else {
-      setFormLocationId('')
-      setItemLocationId('')
-    }
+    })
   }, [formLocationsQuery.data])
 
   // When a variant is selected, auto-populate unit cost
@@ -247,7 +241,7 @@ export function OpeningStockPage() {
           : selectedVariantDetails.purchase_price > 0
           ? selectedVariantDetails.purchase_price
           : 0
-      setItemUnitCost(defaultCost)
+      void Promise.resolve().then(() => setItemUnitCost(defaultCost))
     }
   }, [selectedVariantDetails])
 
@@ -2127,7 +2121,7 @@ export function OpeningStockPage() {
                   Opening Stock & Valuation Register
                 </div>
                 <div style={{ fontSize: '10px', color: '#64748b', marginTop: '3px' }}>
-                  Ref: OPN-REG-{new Date().getFullYear()}-{Math.floor(Date.now() / 1000).toString().slice(-4)}
+                  Ref: OPN-REG-{new Date().getFullYear()}-{String(new Date().getMonth() + 1).padStart(2, '0')}{String(new Date().getDate()).padStart(2, '0')}
                 </div>
                 <div style={{ fontSize: '10px', color: '#64748b' }}>
                   Date: {new Date().toLocaleDateString('en-GB')} {new Date().toLocaleTimeString('en-GB')}

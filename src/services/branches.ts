@@ -137,8 +137,7 @@ export async function listBranches(): Promise<Branch[]> {
       .select('*')
       .order('is_head_office', { ascending: false })
       .order('name')
-    if (!error && data && data.length > 0) {
-      // Sync local cache
+    if (!error && data) {
       saveStoredBranchesList(data as unknown as Branch[])
       return data as unknown as Branch[]
     }

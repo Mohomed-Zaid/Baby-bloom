@@ -2247,7 +2247,7 @@ export function StockWriteOffPage() {
                     Stock Write-Off &amp; Disposal Register
                   </span>
                   <div className="text-[10px] font-mono text-gray-600">
-                    REF: SWO-REG-{new Date().getFullYear()}-{Math.floor(Date.now() / 1000).toString().slice(-4)}
+                    REF: SWO-REG-{new Date().getFullYear()}-{String(new Date().getMonth() + 1).padStart(2, '0')}{String(new Date().getDate()).padStart(2, '0')}
                   </div>
                   <div className="text-[10px] text-gray-500">
                     Generated: {new Date().toLocaleDateString('en-GB')} {new Date().toLocaleTimeString('en-GB')}

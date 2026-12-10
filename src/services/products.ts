@@ -175,31 +175,19 @@ export async function listProductsFiltered(params: ListProductsParams): Promise<
       query = query.range(from, from + pageSize - 1)
 
       const { data, count, error } = await query
-      if (!error && data && data.length > 0) {
-        // Also combine any locally created products that haven't synced to DB yet
-        const localList = getStoredProductsList()
-        const dbIds = new Set(data.map((r: { id: string }) => r.id))
-        const unSyncedLocal = localList.filter(l => !dbIds.has(l.id) && l.id.startsWith('prod-'))
-
-        let combined = [...(data as ProductRowItem[]), ...unSyncedLocal]
-        if (categoryFilter !== 'all') {
-          combined = combined.filter(c => c.category_id === categoryFilter)
-        }
-        if (statusFilter !== 'all') {
-          combined = combined.filter(c => c.product_status === statusFilter)
-        }
-        if (search.trim()) {
-          const q = search.trim().toLowerCase()
-          combined = combined.filter(c => c.name.toLowerCase().includes(q) || c.product_code.toLowerCase().includes(q))
-        }
-
+      if (!error && data) {
         return {
-          rows: combined.slice(0, pageSize),
-          count: (count ?? data.length) + unSyncedLocal.length,
+          rows: data as ProductRowItem[],
+          count: count ?? data.length,
         }
       }
-    } catch {
-      // Backend error (401 / offline / network) -> fallback to local storage
+      if (error) {
+        console.error('listProducts failed:', error)
+        throw new Error(error.message)
+      }
+    } catch (err) {
+      console.error('listProducts error:', err)
+      throw err
     }
   }
 
@@ -267,18 +255,83 @@ export interface CreateProductInput {
   }
 }
 
+const isUuidValue = (str: string | null | undefined): boolean =>
+  typeof str === 'string' &&
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(str.trim())
+
 export async function saveNewProduct(input: CreateProductInput): Promise<string> {
   let createdId = `prod-${Date.now()}`
-  const variantId = `pv-${Date.now()}`
+  let variantId = `pv-${Date.now()}`
+  const cleanBarcode = input.variant.barcode?.trim() || null
 
   if (!isBackendOffline()) {
     try {
-      const { data, error } = await (requireSupabase().rpc as unknown as (name: string, args: Record<string, unknown>) => Promise<{ data: unknown; error: unknown }>)('create_product_with_default_variant', {
-        p_product: input.product as unknown as Record<string, unknown>,
-        p_variant: input.variant as unknown as Record<string, unknown>,
+      const supabase = requireSupabase()
+      let resolvedCategoryId = isUuidValue(input.product.category_id) ? input.product.category_id : ''
+      let resolvedUnitId = isUuidValue(input.product.base_unit_id) ? (input.product.base_unit_id as string) : ''
+      const resolvedBrandId = isUuidValue(input.product.brand_id) ? input.product.brand_id : null
+      const resolvedVendorId = isUuidValue(input.product.preferred_vendor_id)
+        ? input.product.preferred_vendor_id
+        : null
+
+      // Ensure valid DB UUIDs for category_id and base_unit_id so create_product_with_default_variant succeeds
+      if (!resolvedCategoryId) {
+        const { data: catRow } = await supabase
+          .from('categories')
+          .select('id')
+          .is('deleted_at', null)
+          .eq('is_active', true)
+          .limit(1)
+          .maybeSingle()
+        if (catRow && (catRow as { id?: string }).id) {
+          resolvedCategoryId = (catRow as { id: string }).id
+        }
+      }
+      if (!resolvedUnitId) {
+        const { data: unitRow } = await supabase
+          .from('units')
+          .select('id')
+          .is('deleted_at', null)
+          .eq('is_active', true)
+          .limit(1)
+          .maybeSingle()
+        if (unitRow && (unitRow as { id?: string }).id) {
+          resolvedUnitId = (unitRow as { id: string }).id
+        }
+      }
+
+      const sanitizedProduct = {
+        ...input.product,
+        category_id: resolvedCategoryId || input.product.category_id,
+        brand_id: resolvedBrandId,
+        base_unit_id: resolvedUnitId || input.product.base_unit_id,
+        preferred_vendor_id: resolvedVendorId,
+      }
+      const sanitizedVariant = {
+        ...input.variant,
+        barcode: cleanBarcode,
+      }
+
+      const { data, error } = await (supabase.rpc as unknown as (
+        name: string,
+        args: Record<string, unknown>
+      ) => Promise<{ data: unknown; error: unknown }>)('create_product_with_default_variant', {
+        p_product: sanitizedProduct as unknown as Record<string, unknown>,
+        p_variant: sanitizedVariant as unknown as Record<string, unknown>,
       })
+
       if (!error && typeof data === 'string' && data) {
         createdId = data
+        // Fetch the real created variant UUID so local cache & purchase lookups share the exact DB variant ID
+        const { data: varRow } = await supabase
+          .from('product_variants')
+          .select('id')
+          .eq('product_id', createdId)
+          .limit(1)
+          .maybeSingle()
+        if (varRow && (varRow as { id?: string }).id) {
+          variantId = (varRow as { id: string }).id
+        }
       }
     } catch {
       // fallback to local save
@@ -308,7 +361,7 @@ export async function saveNewProduct(input: CreateProductInput): Promise<string>
     variants: [{
       id: variantId,
       sku: input.variant.sku,
-      barcode: input.variant.barcode || null,
+      barcode: cleanBarcode,
       retail_price: input.variant.retail_price || 0,
       purchase_price: input.variant.purchase_price || 0,
       average_cost: input.variant.average_cost || 0,

@@ -1,11 +1,11 @@
 import type { Branch } from '../types/domain'
-import { requireSupabase } from './client'
+import { requireUntypedDb } from './client'
 import { isBackendOffline } from '../lib/supabase'
 import { MOCK_BRANCHES } from './mockData'
 import { listBranches } from './branches'
 import { currentCompanyId } from './masterData'
 
-const db = () => requireSupabase() as any
+const db = () => requireUntypedDb()
 
 const isUuid = (str: string | null | undefined): boolean =>
   Boolean(str && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(str))
@@ -216,7 +216,7 @@ export function buildDefaultMockSequences(): NumberSequenceRow[] {
   MOCK_BRANCHES.forEach((branch, bIdx) => {
     types.forEach((type) => {
       const meta = SEQUENCE_TYPE_METADATA[type]
-      const isHeadOffice = Boolean((branch as any).is_head_office ?? (branch.code === 'COL' || bIdx === 0))
+      const isHeadOffice = Boolean((branch as Branch & { is_head_office?: boolean }).is_head_office ?? (branch.code === 'COL' || bIdx === 0))
       const prefix = isHeadOffice ? meta.defaultPrefix : `${branch.code || 'KDY'}-${meta.defaultPrefix}`
       list.push({
         id: `seq-${bIdx + 1}-${type}`,
@@ -248,14 +248,18 @@ export function getStoredNumberSequencesList(): NumberSequenceRow[] {
       const parsed = JSON.parse(raw)
       if (Array.isArray(parsed) && parsed.length > 0) return parsed as NumberSequenceRow[]
     }
-  } catch {}
+  } catch (err) {
+    console.warn('localStorage read number sequences failed:', err)
+  }
   return buildDefaultMockSequences()
 }
 
 export function saveStoredNumberSequencesList(list: NumberSequenceRow[]): void {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(list))
-  } catch {}
+  } catch (err) {
+    console.warn('localStorage save number sequences failed:', err)
+  }
 }
 
 // ── Company Context Helper ──────────────────────────────────────────────────
@@ -273,9 +277,12 @@ async function resolveCompanyId(): Promise<string> {
         .eq('id', currentUserId)
         .maybeSingle()
 
-      if (profile?.company_id) return profile.company_id as string
+      const companyId = (profile as { company_id?: string } | null)?.company_id
+      if (companyId) return companyId
     }
-  } catch {}
+  } catch (err) {
+    console.warn('resolveCompanyId fallback:', err)
+  }
 
   return currentCompanyId()
 }
@@ -326,7 +333,18 @@ export async function listNumberSequences(
 
       const { data, error } = await q
       if (!error && data && data.length > 0) {
-        rows = (data as any[]).map((r) => {
+        rows = (data as Array<{
+          id: string
+          company_id: string
+          branch_id: string
+          sequence_type: string
+          prefix: string
+          next_number: number
+          padding_length: number
+          reset_frequency: NumberSequenceRow['reset_frequency']
+          last_reset_date: string | null
+          updated_at: string
+        }>).map((r) => {
           const seqType = r.sequence_type as SequenceType
           const meta = SEQUENCE_TYPE_METADATA[seqType] || {
             label: seqType,
@@ -424,7 +442,7 @@ export async function updateNumberSequence(
     payload.reset_frequency = input.reset_frequency
   }
 
-  let dbRow: any = null
+  let dbRow: NumberSequenceRow | null = null
 
   if (!isBackendOffline() && isUuid(id)) {
     try {
@@ -456,7 +474,7 @@ export async function updateNumberSequence(
         .single()
 
       if (!error && data) {
-        dbRow = data
+        dbRow = data as unknown as NumberSequenceRow
       }
     } catch (err) {
       console.warn('Supabase number_sequences update failed:', err)
@@ -481,20 +499,20 @@ export async function updateNumberSequence(
   const branch = branchMap.get(r.branch_id)
 
   const updatedRow: NumberSequenceRow = {
-    id: r.id,
-    company_id: r.company_id,
-    branch_id: r.branch_id,
+    id: String(r.id),
+    company_id: String(r.company_id),
+    branch_id: String(r.branch_id),
     branch_name: branch?.name || current?.branch_name || 'Main Branch',
     is_head_office: Boolean(branch?.is_head_office ?? current?.is_head_office),
     sequence_type: seqType,
-    prefix: r.prefix || '',
+    prefix: String(r.prefix || ''),
     next_number: Number(r.next_number) || 1,
     padding_length: Number(r.padding_length) || 6,
-    reset_frequency: r.reset_frequency || 'never',
-    last_reset_date: r.last_reset_date,
-    updated_at: r.updated_at,
+    reset_frequency: (r.reset_frequency || 'never') as NumberSequenceRow['reset_frequency'],
+    last_reset_date: r.last_reset_date ? String(r.last_reset_date) : null,
+    updated_at: String(r.updated_at),
     preview_sample: previewSequenceNumber(
-      r.prefix || '',
+      String(r.prefix || ''),
       Number(r.next_number) || 1,
       Number(r.padding_length) || 6
     ),
@@ -533,7 +551,7 @@ export async function createNumberSequence(
     payload.company_id = companyId
   }
 
-  let dbRow: any = null
+  let dbRow: NumberSequenceRow | null = null
 
   if (!isBackendOffline() && isUuid(input.branch_id)) {
     try {
@@ -556,7 +574,7 @@ export async function createNumberSequence(
         .single()
 
       if (!error && data) {
-        dbRow = data
+        dbRow = data as unknown as NumberSequenceRow
       }
     } catch (err) {
       console.warn('Supabase number_sequences insert failed:', err)
@@ -581,20 +599,20 @@ export async function createNumberSequence(
   const branch = branchMap.get(r.branch_id)
 
   const createdRow: NumberSequenceRow = {
-    id: r.id,
-    company_id: r.company_id,
-    branch_id: r.branch_id,
+    id: String(r.id),
+    company_id: String(r.company_id),
+    branch_id: String(r.branch_id),
     branch_name: branch?.name || 'Main Branch',
     is_head_office: Boolean(branch?.is_head_office),
     sequence_type: seqType,
-    prefix: r.prefix || '',
+    prefix: String(r.prefix || ''),
     next_number: Number(r.next_number) || 1,
     padding_length: Number(r.padding_length) || 6,
-    reset_frequency: r.reset_frequency || 'never',
-    last_reset_date: r.last_reset_date,
-    updated_at: r.updated_at,
+    reset_frequency: (r.reset_frequency || 'never') as NumberSequenceRow['reset_frequency'],
+    last_reset_date: r.last_reset_date ? String(r.last_reset_date) : null,
+    updated_at: String(r.updated_at),
     preview_sample: previewSequenceNumber(
-      r.prefix || '',
+      String(r.prefix || ''),
       Number(r.next_number) || 1,
       Number(r.padding_length) || 6
     ),

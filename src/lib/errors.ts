@@ -24,7 +24,9 @@ export const getErrorMessage = (error: unknown, fallback?: string): string => {
           })
           .join('; ')
       }
-    } catch {}
+    } catch (err) {
+      console.warn('Could not parse JSON error message:', err)
+    }
   }
   return raw
 }

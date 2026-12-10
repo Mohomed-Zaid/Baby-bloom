@@ -125,18 +125,18 @@ export const CategoriesPage: React.FC = () => {
       if (isEditing && formData.id) {
         return updateCategory({
           id: formData.id,
-          code: formData.code.trim(),
-          name: formData.name.trim(),
+          code: formData.code.trim().toUpperCase(),
+          name: formData.name.trim().toUpperCase(),
           parent_id: formData.parent_id || null,
-          description: formData.description.trim(),
+          description: formData.description.trim().toUpperCase(),
           is_active: formData.is_active,
         })
       } else {
         return createCategory({
-          code: formData.code.trim() || undefined,
-          name: formData.name.trim(),
+          code: formData.code.trim().toUpperCase() || undefined,
+          name: formData.name.trim().toUpperCase(),
           parent_id: formData.parent_id || null,
-          description: formData.description.trim(),
+          description: formData.description.trim().toUpperCase(),
           is_active: formData.is_active,
         })
       }
@@ -682,7 +682,7 @@ export const CategoriesPage: React.FC = () => {
                   <input
                     type="text"
                     value={formData.code}
-                    onChange={(e) => setFormData({ ...formData, code: e.target.value })}
+                    onChange={(e) => setFormData({ ...formData, code: e.target.value.toUpperCase() })}
                     style={{
                       width: '100%',
                       backgroundColor: '#0c2e2a',
@@ -692,6 +692,7 @@ export const CategoriesPage: React.FC = () => {
                       padding: '9px 12px',
                       fontSize: '13px',
                       fontWeight: 700,
+                      textTransform: 'uppercase',
                       outline: 'none',
                       boxSizing: 'border-box',
                     }}
@@ -704,9 +705,9 @@ export const CategoriesPage: React.FC = () => {
                   </label>
                   <input
                     type="text"
-                    placeholder="Category Name"
+                    placeholder="CATEGORY NAME"
                     value={formData.name}
-                    onChange={(e) => setFormData({ ...formData, name: e.target.value })}
+                    onChange={(e) => setFormData({ ...formData, name: e.target.value.toUpperCase() })}
                     style={{
                       width: '100%',
                       backgroundColor: '#0c2e2a',
@@ -715,6 +716,7 @@ export const CategoriesPage: React.FC = () => {
                       color: '#ffffff',
                       padding: '9px 12px',
                       fontSize: '13px',
+                      textTransform: 'uppercase',
                       outline: 'none',
                       boxSizing: 'border-box',
                     }}
@@ -761,9 +763,9 @@ export const CategoriesPage: React.FC = () => {
                 </label>
                 <textarea
                   rows={3}
-                  placeholder="Optional description of this category..."
+                  placeholder="OPTIONAL DESCRIPTION OF THIS CATEGORY..."
                   value={formData.description}
-                  onChange={(e) => setFormData({ ...formData, description: e.target.value })}
+                  onChange={(e) => setFormData({ ...formData, description: e.target.value.toUpperCase() })}
                   style={{
                     width: '100%',
                     backgroundColor: '#0c2e2a',
@@ -772,6 +774,7 @@ export const CategoriesPage: React.FC = () => {
                     color: '#ffffff',
                     padding: '9px 12px',
                     fontSize: '13px',
+                    textTransform: 'uppercase',
                     outline: 'none',
                     resize: 'none',
                     boxSizing: 'border-box',

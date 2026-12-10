@@ -27,6 +27,9 @@ import {
   fetchBranchTransferShipments,
   createBranchTransferShipment,
   confirmBranchTransferReceipt,
+  cancelBranchTransferShipment,
+  resolveBranchTransferDiscrepancy,
+  fetchInTransitStock,
 } from '../services/transferService'
 import {
   fetchBranchesLookup,
@@ -137,6 +140,12 @@ export function InTransitTransfersPage() {
     refetchInterval: 15000,
   })
 
+  const { data: inTransitStock } = useQuery({
+    queryKey: ['in-transit-stock', selectedBranch],
+    queryFn: () => fetchInTransitStock(selectedBranch),
+    refetchInterval: 15000,
+  })
+
   // Set default source and destination branch when branches load
   React.useEffect(() => {
     if (branches && branches.length > 0) {
@@ -227,7 +236,11 @@ export function InTransitTransfersPage() {
     }) => confirmBranchTransferReceipt(shipmentId, items),
     onSuccess: (res) => {
       queryClient.invalidateQueries({ queryKey: ['branch-transfer-shipments'] })
+      queryClient.invalidateQueries({ queryKey: ['in-transit-stock'] })
       queryClient.invalidateQueries({ queryKey: ['current-stock'] })
+      queryClient.invalidateQueries({ queryKey: ['stock-movements'] })
+      queryClient.invalidateQueries({ queryKey: ['products'] })
+      queryClient.invalidateQueries({ queryKey: ['products-emark-list'] })
       setReceiveModal(false)
       setSelectedShipment(null)
       if (res.has_discrepancy) {
@@ -243,6 +256,7 @@ export function InTransitTransfersPage() {
     mutationFn: (payload: Parameters<typeof createBranchTransferShipment>[0]) => createBranchTransferShipment(payload),
     onSuccess: (res) => {
       queryClient.invalidateQueries({ queryKey: ['branch-transfer-shipments'] })
+      queryClient.invalidateQueries({ queryKey: ['in-transit-stock'] })
       queryClient.invalidateQueries({ queryKey: ['current-stock'] })
       setDispatchModal(false)
       setNewLines([])
@@ -251,6 +265,63 @@ export function InTransitTransfersPage() {
       showToast(`Transfer shipment #${res.transfer_number} dispatched in-transit!`, 'success')
     },
     onError: (err) => showToast('Dispatch failed: ' + getErrorMessage(err), 'error'),
+  })
+
+  const cancelMutation = useMutation({
+    mutationFn: ({ shipmentId, reason }: { shipmentId: string; reason?: string }) =>
+      cancelBranchTransferShipment(shipmentId, reason),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['branch-transfer-shipments'] })
+      queryClient.invalidateQueries({ queryKey: ['in-transit-stock'] })
+      queryClient.invalidateQueries({ queryKey: ['current-stock'] })
+      showToast('In-transit shipment cancelled and stock reservations released.', 'info')
+    },
+    onError: (err) => showToast('Cancel failed: ' + getErrorMessage(err), 'error'),
+  })
+
+  const resolveDiscrepancyMutation = useMutation({
+    mutationFn: ({
+      shipmentId,
+      productVariantId,
+      resolution,
+      notes,
+    }: {
+      shipmentId: string
+      productVariantId: string
+      resolution: 'write_off' | 'return_to_source'
+      notes?: string
+    }) => resolveBranchTransferDiscrepancy(shipmentId, productVariantId, resolution, notes),
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ['branch-transfer-shipments'] })
+      queryClient.invalidateQueries({ queryKey: ['in-transit-stock'] })
+      queryClient.invalidateQueries({ queryKey: ['current-stock'] })
+      queryClient.invalidateQueries({ queryKey: ['stock-movements'] })
+      queryClient.invalidateQueries({ queryKey: ['products'] })
+      queryClient.invalidateQueries({ queryKey: ['products-emark-list'] })
+      setSelectedShipment((prev) =>
+        prev
+          ? {
+              ...prev,
+              items: prev.items?.map((item) =>
+                item.product_variant_id === res.product_variant_id
+                  ? {
+                      ...item,
+                      discrepancy_resolution: res.resolution as 'write_off' | 'return_to_source',
+                      discrepancy_resolved_at: new Date().toISOString(),
+                    }
+                  : item
+              ),
+            }
+          : null
+      )
+      showToast(
+        res.resolution === 'write_off'
+          ? 'Shortfall written off at source branch and reservation released.'
+          : 'Shortfall marked returned to source and reservation released.',
+        'success'
+      )
+    },
+    onError: (err) => showToast('Resolution failed: ' + getErrorMessage(err), 'error'),
   })
 
   // ── Open Receive Wizard ──────────────────────────────────────────────────────
@@ -750,13 +821,35 @@ export function InTransitTransfersPage() {
                       </button>
 
                       {shipment.status === 'in_transit' && (
-                        <button
-                          type="button"
-                          onClick={() => handleOpenReceive(shipment)}
-                          className="inline-flex items-center gap-1 px-3 py-1.5 bg-gradient-to-r from-[#10b981] to-[#059669] hover:from-[#059669] hover:to-[#047857] text-white rounded-lg text-xs font-semibold shadow-sm transition-all"
-                        >
-                          <Check size={13} /> Receive Stock
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => handleOpenReceive(shipment)}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 bg-gradient-to-r from-[#10b981] to-[#059669] hover:from-[#059669] hover:to-[#047857] text-white rounded-lg text-xs font-semibold shadow-sm transition-all"
+                          >
+                            <Check size={13} /> Receive Stock
+                          </button>
+                          <button
+                            type="button"
+                            disabled={cancelMutation.isPending}
+                            onClick={() => {
+                              if (
+                                window.confirm(
+                                  `Cancel in-transit shipment ${shipment.transfer_number} and release its source stock reservations?`
+                                )
+                              ) {
+                                cancelMutation.mutate({
+                                  shipmentId: shipment.id,
+                                  reason: 'Cancelled from In-Transit Transfers register',
+                                })
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-rose-950/70 hover:bg-rose-900 text-rose-200 border border-rose-700/50 rounded-lg text-xs font-semibold transition-all disabled:opacity-50"
+                            title="Cancel Shipment"
+                          >
+                            <XCircle size={13} /> Cancel
+                          </button>
+                        </>
                       )}
 
                       <button
@@ -783,6 +876,56 @@ export function InTransitTransfersPage() {
           </div>
         )}
       </div>
+
+      {/* ── In-Transit & Unresolved Shortfall Stock (v_in_transit_stock) ─── */}
+      {inTransitStock && inTransitStock.length > 0 && (
+        <div className="bg-[#061e1c]/90 border border-[#164e48] rounded-2xl overflow-hidden shadow-lg">
+          <div className="px-4 py-3 border-b border-[#164e48] bg-[#082926]/70 flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Boxes size={16} className="text-teal-400" />
+              <h3 className="text-sm font-bold text-white">In-Transit &amp; Unresolved Discrepancy Stock</h3>
+            </div>
+            <span className="text-xs text-slate-400">
+              {inTransitStock.length} active line{inTransitStock.length === 1 ? '' : 's'}
+            </span>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs text-left">
+              <thead className="bg-[#082926]/50 text-slate-400 border-b border-[#164e48]">
+                <tr>
+                  <th className="py-2.5 px-4">Transfer #</th>
+                  <th className="py-2.5 px-4">Route</th>
+                  <th className="py-2.5 px-4">Product / Variant</th>
+                  <th className="py-2.5 px-4 text-right">In-Transit Qty</th>
+                  <th className="py-2.5 px-4 text-right">Value</th>
+                  <th className="py-2.5 px-4 text-center">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#164e48]/40 text-slate-200">
+                {inTransitStock.map((row) => (
+                  <tr key={`${row.shipment_id}-${row.product_variant_id}`}>
+                    <td className="py-2.5 px-4 font-mono text-teal-300">{row.transfer_number}</td>
+                    <td className="py-2.5 px-4">
+                      {row.source_branch_name} &rarr; {row.destination_branch_name}
+                    </td>
+                    <td className="py-2.5 px-4">
+                      <span className="font-medium text-white">{row.product_name}</span>{' '}
+                      <span className="text-slate-400 font-mono">({row.sku})</span>
+                    </td>
+                    <td className="py-2.5 px-4 text-right font-mono font-bold text-amber-300">
+                      {row.in_transit_quantity}
+                    </td>
+                    <td className="py-2.5 px-4 text-right font-mono text-slate-300">
+                      {row.total_value !== null ? `Rs. ${Number(row.total_value).toLocaleString()}` : 'Masked'}
+                    </td>
+                    <td className="py-2.5 px-4 text-center">{getStatusBadge(row.shipment_status)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       {/* ── MODAL: Receive Stock Wizard ─────────────────────────────────── */}
       {receiveModal && selectedShipment && (
@@ -887,7 +1030,15 @@ export function InTransitTransfersPage() {
             </div>
 
             {/* Footer */}
-            <div className="flex justify-end gap-3 p-4 border-t border-[#164e48] bg-[#082926]/70">
+            <div className="px-4 pt-3 pb-2 border-t border-[#164e48] bg-[#041816]">
+              <p className="text-[11px] text-teal-200/80">
+                <span className="font-semibold text-teal-300">Access requirement:</span> Confirming receipt posts a{' '}
+                <code className="text-teal-200">stock_transfer</code> inventory document and requires transact access to
+                both the source and destination branches plus <code className="text-teal-200">inventory.approve</code> and{' '}
+                <code className="text-teal-200">inventory.post</code> permissions.
+              </p>
+            </div>
+            <div className="flex justify-end gap-3 p-4 border-t border-[#164e48]/60 bg-[#082926]/70">
               <button
                 type="button"
                 className="px-4 py-2 bg-[#061e1c] hover:bg-[#164e48] rounded-xl text-xs font-medium text-slate-300"
@@ -1166,7 +1317,15 @@ export function InTransitTransfersPage() {
             </div>
 
             {/* Footer */}
-            <div className="flex justify-end gap-3 p-4 border-t border-[#164e48] bg-[#082926]/70">
+            <div className="px-4 pt-3 pb-2 border-t border-[#164e48] bg-[#041816]">
+              <p className="text-[11px] text-teal-200/80">
+                <span className="font-semibold text-teal-300">Access requirement:</span> Confirming receipt posts a{' '}
+                <code className="text-teal-200">stock_transfer</code> inventory document and requires transact access to
+                both the source and destination branches plus <code className="text-teal-200">inventory.approve</code> and{' '}
+                <code className="text-teal-200">inventory.post</code> permissions.
+              </p>
+            </div>
+            <div className="flex justify-end gap-3 p-4 border-t border-[#164e48]/60 bg-[#082926]/70">
               <button
                 type="button"
                 className="px-4 py-2 bg-[#061e1c] hover:bg-[#164e48] rounded-xl text-xs font-medium text-slate-300"
@@ -1319,13 +1478,70 @@ export function InTransitTransfersPage() {
                           )}
                         </td>
                         <td className="p-2.5 text-[11px]">
-                          {it.discrepancy_reason ? (
-                            <span className="text-amber-300 font-medium">
-                              ⚠️ {it.discrepancy_reason} ({it.discrepancy_quantity} units)
-                            </span>
-                          ) : (
-                            <span className="text-slate-500">—</span>
-                          )}
+                          <div className="space-y-1.5">
+                            {it.discrepancy_reason ? (
+                              <span className="text-amber-300 font-medium block">
+                                ⚠️ {it.discrepancy_reason} ({it.discrepancy_quantity} units)
+                              </span>
+                            ) : (it.discrepancy_quantity ?? 0) > 0 ? (
+                              <span className="text-amber-300 font-medium block">
+                                Shortfall: {it.discrepancy_quantity} units
+                              </span>
+                            ) : (
+                              <span className="text-slate-500">—</span>
+                            )}
+                            {it.discrepancy_resolution && (
+                              <span className="inline-block px-2 py-0.5 rounded bg-emerald-950/70 border border-emerald-700/50 text-emerald-300 text-[10px] font-semibold">
+                                Resolved: {it.discrepancy_resolution === 'write_off' ? 'Written off' : 'Returned to source'}
+                              </span>
+                            )}
+                            {selectedShipment.status === 'discrepancy_reported' &&
+                              (it.discrepancy_quantity ?? 0) > 0 &&
+                              !it.discrepancy_resolution && (
+                                <div className="flex flex-wrap gap-1.5 pt-1">
+                                  <button
+                                    type="button"
+                                    disabled={resolveDiscrepancyMutation.isPending}
+                                    onClick={() => {
+                                      if (
+                                        window.confirm(
+                                          `Write off ${it.discrepancy_quantity} missing unit(s) of ${it.variant?.sku ?? it.product_variant_id} at source branch?`
+                                        )
+                                      ) {
+                                        resolveDiscrepancyMutation.mutate({
+                                          shipmentId: selectedShipment.id,
+                                          productVariantId: it.product_variant_id,
+                                          resolution: 'write_off',
+                                        })
+                                      }
+                                    }}
+                                    className="px-2 py-1 rounded bg-rose-950/80 hover:bg-rose-900 text-rose-200 border border-rose-700/50 text-[10px] font-semibold disabled:opacity-50"
+                                  >
+                                    Write off
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={resolveDiscrepancyMutation.isPending}
+                                    onClick={() => {
+                                      if (
+                                        window.confirm(
+                                          `Mark ${it.discrepancy_quantity} unit(s) of ${it.variant?.sku ?? it.product_variant_id} as returned to source and release reservation?`
+                                        )
+                                      ) {
+                                        resolveDiscrepancyMutation.mutate({
+                                          shipmentId: selectedShipment.id,
+                                          productVariantId: it.product_variant_id,
+                                          resolution: 'return_to_source',
+                                        })
+                                      }
+                                    }}
+                                    className="px-2 py-1 rounded bg-teal-950/80 hover:bg-teal-900 text-teal-200 border border-teal-700/50 text-[10px] font-semibold disabled:opacity-50"
+                                  >
+                                    Return to source
+                                  </button>
+                                </div>
+                              )}
+                          </div>
                         </td>
                       </tr>
                     ))}
@@ -1581,7 +1797,7 @@ export function InTransitTransfersPage() {
                   Inter-Branch In-Transit Stock Transfers Register
                 </div>
                 <div style={{ fontSize: '10px', color: '#64748b', marginTop: '3px' }}>
-                  Ref: TRN-REG-{new Date().getFullYear()}-{Math.floor(Date.now() / 1000).toString().slice(-4)}
+                  Ref: TRN-REG-{new Date().getFullYear()}-{String(new Date().getMonth() + 1).padStart(2, '0')}{String(new Date().getDate()).padStart(2, '0')}
                 </div>
                 <div style={{ fontSize: '10px', color: '#64748b' }}>
                   Date: {new Date().toLocaleDateString('en-GB')} {new Date().toLocaleTimeString('en-GB')}

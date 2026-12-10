@@ -1,9 +1,9 @@
 import type { ChartOfAccount, AccountType, NormalBalance } from '../types/domain'
-import { requireSupabase } from './client'
+import { requireUntypedDb } from './client'
 import { isBackendOffline } from '../lib/supabase'
 import { currentCompanyId } from './masterData'
 
-const db = () => requireSupabase() as any
+const db = () => requireUntypedDb()
 
 const isUuid = (str: string | null | undefined): boolean =>
   Boolean(str && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(str))
@@ -19,7 +19,6 @@ export interface CreateChartAccountInput {
   account_code: string
   account_name: string
   account_type: AccountType
-  subtype?: string | null
   normal_balance: NormalBalance
   parent_account_id?: string | null
   is_control_account?: boolean
@@ -540,14 +539,18 @@ export function getStoredChartAccountsList(): ChartOfAccountNode[] {
       const parsed = JSON.parse(raw)
       if (Array.isArray(parsed) && parsed.length > 0) return parsed as ChartOfAccountNode[]
     }
-  } catch {}
+  } catch (err) {
+    console.warn('localStorage read chart of accounts failed:', err)
+  }
   return [...DEFAULT_MOCK_CHART_OF_ACCOUNTS]
 }
 
 export function saveStoredChartAccountsList(list: ChartOfAccountNode[]): void {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(list))
-  } catch {}
+  } catch (err) {
+    console.warn('localStorage save chart of accounts failed:', err)
+  }
 }
 
 // ── Company Context Helper ──────────────────────────────────────────────────
@@ -565,9 +568,12 @@ async function resolveCompanyId(): Promise<string> {
         .eq('id', currentUserId)
         .maybeSingle()
 
-      if (profile?.company_id) return profile.company_id as string
+      const companyId = (profile as { company_id?: string } | null)?.company_id
+      if (companyId) return companyId
     }
-  } catch {}
+  } catch (err) {
+    console.warn('resolveCompanyId fallback:', err)
+  }
 
   return currentCompanyId()
 }
@@ -655,7 +661,9 @@ export async function listChartOfAccounts(
     for (const s of summary) {
       liveBalanceMap.set(s.id, Number(s.closing_balance || 0))
     }
-  } catch {}
+  } catch (err) {
+    console.warn('fetchLedgerSummaryByAccount failed:', err)
+  }
 
   // Enrich with parent codes/names
   const accountIdMap = new Map<string, ChartOfAccount>()
@@ -758,8 +766,8 @@ export async function createChartAccount(input: CreateChartAccountInput): Promis
       } else if (error) {
         console.warn('Supabase chart_of_accounts insert failed, using fallback:', error.message)
       }
-    } catch (err: any) {
-      if (err.message && err.message.includes('already exists')) {
+    } catch (err: unknown) {
+      if (err instanceof Error && err.message.includes('already exists')) {
         throw err
       }
       console.warn('Supabase chart_of_accounts call failed:', err)
@@ -837,7 +845,7 @@ export async function updateChartAccount(
     }
   }
 
-  if (input.allow_manual_entries !== undefined && !Boolean(payload.is_control_account ?? current?.is_control_account)) {
+  if (input.allow_manual_entries !== undefined && !(payload.is_control_account ?? current?.is_control_account)) {
     payload.allow_manual_entries = input.allow_manual_entries
   }
 
@@ -939,10 +947,11 @@ export async function deleteChartAccount(id: string): Promise<void> {
 
       if (isUuid(companyId)) q = q.eq('company_id', companyId)
       const { data: account, error: accErr } = await q.single()
+      const accountInfo = account as { is_system_account?: boolean; account_code?: string; account_name?: string } | null
 
-      if (!accErr && account?.is_system_account) {
+      if (!accErr && accountInfo?.is_system_account) {
         throw new Error(
-          `Account "${account.account_code} - ${account.account_name}" is a protected core system account and cannot be deleted.`
+          `Account "${accountInfo.account_code} - ${accountInfo.account_name}" is a protected core system account and cannot be deleted.`
         )
       }
 
@@ -1003,8 +1012,8 @@ export async function deleteChartAccount(id: string): Promise<void> {
       let delQ = supabase.from('chart_of_accounts').delete().eq('id', id)
       if (isUuid(companyId)) delQ = delQ.eq('company_id', companyId)
       await delQ
-    } catch (err: any) {
-      if (err.message && (err.message.includes('Cannot delete') || err.message.includes('protected'))) {
+    } catch (err: unknown) {
+      if (err instanceof Error && (err.message.includes('Cannot delete') || err.message.includes('protected'))) {
         throw err
       }
       console.warn('Supabase chart_of_accounts delete call error:', err)
@@ -1016,7 +1025,7 @@ export async function deleteChartAccount(id: string): Promise<void> {
 
 // ── 6. Account Mappings Management ──────────────────────────────────────────
 export async function listAccountMappings(): Promise<AccountMappingRow[]> {
-  const existingMap = new Map<string, any>()
+  const existingMap = new Map<string, { id: string; mapping_key: string; account_id: string }>()
 
   if (!isBackendOffline()) {
     try {
@@ -1033,7 +1042,7 @@ export async function listAccountMappings(): Promise<AccountMappingRow[]> {
 
       const { data, error } = await q
       if (!error && data) {
-        for (const item of (data as any[]) || []) {
+        for (const item of (data as Array<{ id: string; mapping_key: string; account_id: string }>) || []) {
           existingMap.set(item.mapping_key, item)
         }
       }
@@ -1145,7 +1154,13 @@ export async function fetchAccountLedgerDetails(
         .limit(40)
 
       if (!error && data && data.length > 0) {
-        return ((data ?? []) as any[]).map((r) => ({
+        return ((data ?? []) as Array<{
+          id: string
+          description: string
+          debit: number
+          credit: number
+          journal_entries?: { entry_date?: string; journal_number?: string; entry_type?: string }
+        }>).map((r) => ({
           id: r.id,
           entry_date: r.journal_entries?.entry_date || '',
           journal_number: r.journal_entries?.journal_number || 'JV-AUTO',

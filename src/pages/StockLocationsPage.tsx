@@ -1743,7 +1743,7 @@ export const StockLocationsPage: React.FC = () => {
                   Warehouse Locations & Bin Register
                 </div>
                 <div style={{ fontSize: '10px', color: '#64748b', marginTop: '3px' }}>
-                  Ref: LOC-REG-{new Date().getFullYear()}-{Math.floor(Date.now() / 1000).toString().slice(-4)}
+                  Ref: LOC-REG-{new Date().getFullYear()}-{String(new Date().getMonth() + 1).padStart(2, '0')}{String(new Date().getDate()).padStart(2, '0')}
                 </div>
                 <div style={{ fontSize: '10px', color: '#64748b' }}>
                   Date: {new Date().toLocaleDateString('en-GB')} {new Date().toLocaleTimeString('en-GB')}

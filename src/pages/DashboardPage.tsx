@@ -22,11 +22,13 @@ import {
   ShieldCheck,
 } from 'lucide-react'
 import { PageHeader } from '../components/common/PageHeader'
+import { SalesProfitChartCard } from '../components/dashboard/SalesProfitChartCard'
 import { useAuthStore } from '../stores/authStore'
 import { useBranchStore } from '../stores/branchStore'
 import {
   fetchCashierCommissionSummary,
   fetchDashboardSummary,
+  fetchSalesAndProfitChartData,
   type UpcomingPayableCheque,
 } from '../services/dashboardService'
 import { transitionCheque } from '../services/bankingService'
@@ -60,6 +62,18 @@ export const DashboardPage: React.FC = () => {
   } = useQuery({
     queryKey: ['executive-dashboard', branchId],
     queryFn: () => fetchDashboardSummary(branchId || undefined),
+    refetchInterval: 30000,
+  })
+
+  // 12-Month Sales & Profit Chart query
+  const {
+    data: salesProfitData,
+    isLoading: isSalesProfitLoading,
+    refetch: refetchSalesProfit,
+  } = useQuery({
+    queryKey: ['dashboard-sales-profit', branchId],
+    queryFn: () => fetchSalesAndProfitChartData(branchId || undefined),
+    staleTime: 15000,
     refetchInterval: 30000,
   })
 
@@ -134,6 +148,7 @@ export const DashboardPage: React.FC = () => {
               className="button secondary flex items-center gap-1.5 min-h-[34px] px-3 text-xs font-semibold rounded-xl cursor-pointer"
               onClick={() => {
                 void refetch()
+                void refetchSalesProfit()
                 if (isCashier) void refetchCommission()
               }}
               disabled={isLoading || isRefetching}
@@ -451,6 +466,12 @@ export const DashboardPage: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {/* 12-MONTH SALES & PROFIT CHART */}
+      <SalesProfitChartCard
+        data={salesProfitData}
+        isLoading={isSalesProfitLoading}
+      />
 
       {/* MAIN TWO-COLUMN SPLIT: PAYABLE CHEQUES SCHEDULE (ADMIN) + FAST OPERATIONS LAUNCHER */}
       <div className={`grid grid-cols-1 ${isCashier ? '' : 'lg:grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)]'} gap-4 items-start`}>

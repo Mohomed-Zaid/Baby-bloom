@@ -21,8 +21,6 @@ import {
   Wallet,
   Building2,
   Banknote,
-  Coins,
-  Receipt,
 } from 'lucide-react'
 import { listLookup } from '../services/masterData'
 import {
@@ -104,8 +102,11 @@ export const AdjustmentNotesPage: React.FC = () => {
   // Auto-select first branch
   React.useEffect(() => {
     if (!formBranchId && branches.length > 0) {
-      const first = branches[0] as any
-      setFormBranchId(first.value || first.id || '')
+      const first = branches[0] as unknown as { value?: string; id?: string }
+      const nextId = first.value || first.id || ''
+      if (nextId) {
+        void Promise.resolve().then(() => setFormBranchId(nextId))
+      }
     }
   }, [branches, formBranchId])
 
@@ -531,7 +532,7 @@ export const AdjustmentNotesPage: React.FC = () => {
               {/* Status Filter */}
               <select
                 value={statusFilter}
-                onChange={(e) => setStatusFilter(e.target.value as any)}
+                onChange={(e) => setStatusFilter(e.target.value as 'all' | 'draft' | 'posted' | 'cancelled')}
                 className="bg-[#0c2e2a] border border-[#164e48] text-white text-xs rounded-lg px-3 py-2 focus:outline-none"
               >
                 <option value="all">All Statuses</option>
@@ -543,7 +544,7 @@ export const AdjustmentNotesPage: React.FC = () => {
               {/* Entity Filter */}
               <select
                 value={entityFilter}
-                onChange={(e) => setEntityFilter(e.target.value as any)}
+                onChange={(e) => setEntityFilter(e.target.value as 'all' | 'customer' | 'vendor')}
                 className="bg-[#0c2e2a] border border-[#164e48] text-white text-xs rounded-lg px-3 py-2 focus:outline-none"
               >
                 <option value="all">All Parties</option>
@@ -558,7 +559,7 @@ export const AdjustmentNotesPage: React.FC = () => {
                 className="bg-[#0c2e2a] border border-[#164e48] text-white text-xs rounded-lg px-3 py-2 focus:outline-none"
               >
                 <option value="all">All Branches</option>
-                {branches.map((b: any) => (
+                {(branches as unknown as Array<{ value?: string; id?: string; label?: string; name?: string }>).map((b) => (
                   <option key={b.value || b.id} value={b.value || b.id}>
                     {b.label || b.name}
                   </option>
@@ -827,7 +828,7 @@ export const AdjustmentNotesPage: React.FC = () => {
                   onChange={(e) => setFormBranchId(e.target.value)}
                   className="w-full bg-[#0c2e2a] border border-[#164e48] text-white text-xs rounded-lg px-3 py-2.5 focus:outline-none focus:ring-1 focus:ring-[#38d4c5]"
                 >
-                  {branches.map((b: any) => (
+                  {(branches as unknown as Array<{ value?: string; id?: string; label?: string; name?: string }>).map((b) => (
                     <option key={b.value || b.id} value={b.value || b.id}>
                       {b.label || b.name}
                     </option>
@@ -858,12 +859,12 @@ export const AdjustmentNotesPage: React.FC = () => {
               >
                 <option value="">-- Choose {formEntityType === 'customer' ? 'Customer' : 'Supplier'} --</option>
                 {formEntityType === 'customer'
-                  ? customers.map((c: any) => (
+                  ? (customers as unknown as Array<{ value?: string; id?: string; label?: string; name?: string; code?: string }>).map((c) => (
                       <option key={c.value || c.id} value={c.value || c.id}>
                         {c.label || c.name} {c.code ? `(${c.code})` : ''}
                       </option>
                     ))
-                  : vendors.map((v: any) => (
+                  : (vendors as unknown as Array<{ value?: string; id?: string; label?: string; name?: string; code?: string }>).map((v) => (
                       <option key={v.value || v.id} value={v.value || v.id}>
                         {v.label || v.name} {v.code ? `(${v.code})` : ''}
                       </option>

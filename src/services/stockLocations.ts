@@ -75,7 +75,9 @@ export function getStoredStockLocationsList(): StockLocationRow[] {
       const parsed = JSON.parse(raw)
       if (Array.isArray(parsed) && parsed.length > 0) return parsed as StockLocationRow[]
     }
-  } catch { }
+  } catch (err) {
+    console.error('Failed to read stored stock locations:', err)
+  }
 
   const defaultCompanyId = 'company-babybloom'
   const warehouses = getStoredWarehousesList()
@@ -111,7 +113,9 @@ export function getStoredStockLocationsList(): StockLocationRow[] {
 export function saveStoredStockLocationsList(list: StockLocationRow[]) {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(list))
-  } catch { }
+  } catch (err) {
+    console.error('Failed to save stored stock locations:', err)
+  }
 }
 
 export async function listStockLocationsPaginated(params: {
@@ -167,26 +171,11 @@ export async function listStockLocationsPaginated(params: {
       }
 
       const { data, error, count: dbCount } = await query
-      if (!error && data && data.length > 0) {
-        const localList = getStoredStockLocationsList()
-        const dbIds = new Set(data.map((r: { id: string }) => r.id))
-        const unSyncedLocal = localList.filter((l) => !dbIds.has(l.id))
-
-        let combined = [...(data as StockLocationRow[]), ...unSyncedLocal]
-        if (params.status === 'active') combined = combined.filter((c) => c.is_active)
-        else if (params.status === 'inactive') combined = combined.filter((c) => !c.is_active)
-        if (params.branchId) combined = combined.filter((c) => c.branch_id === params.branchId)
-        if (params.warehouseId) combined = combined.filter((c) => c.warehouse_id === params.warehouseId)
-        if (params.search?.trim()) {
-          const q = params.search.trim().toLowerCase()
-          combined = combined.filter(
-            (c) =>
-              c.code.toLowerCase().includes(q) ||
-              c.name.toLowerCase().includes(q) ||
-              (c.description && c.description.toLowerCase().includes(q))
-          )
-        }
-
+      if (error) {
+        console.error('Failed to list stock locations:', error)
+        throw error
+      }
+      if (data) {
         const branches = await listBranchesForLocation()
         const branchMap = new Map<string, string>()
         branches.forEach(b => branchMap.set(b.id, b.name))
@@ -195,9 +184,7 @@ export async function listStockLocationsPaginated(params: {
         const warehouses = getStoredWarehousesList()
         const whMap = new Map(warehouses.map(w => [w.id, w]))
 
-        const total = Math.max(dbCount ?? 0, combined.length)
-        const from = (page - 1) * pageSize
-        const rows: StockLocationRow[] = combined.slice(from, from + pageSize).map((row) => {
+        const rows: StockLocationRow[] = (data as StockLocationRow[]).map((row) => {
           const wh = whMap.get(row.warehouse_id)
           return {
             id: row.id,
@@ -220,11 +207,12 @@ export async function listStockLocationsPaginated(params: {
 
         return {
           rows,
-          count: total,
+          count: dbCount ?? rows.length,
         }
       }
-    } catch {
-      // Backend error -> fallback to local storage
+    } catch (err) {
+      console.error('listStockLocationsPaginated failed:', err)
+      throw err
     }
   }
 
@@ -290,18 +278,17 @@ export async function listBranchesForLocation(): Promise<BranchOption[]> {
     return MOCK_BRANCHES.map(b => ({ id: b.id, name: b.name, code: '001' }))
   }
 
-  try {
-    const { data, error } = await supabase
-      .from('branches')
-      .select('id, name, code')
-      .is('deleted_at', null)
-      .order('name', { ascending: true })
+  const { data, error } = await supabase
+    .from('branches')
+    .select('id, name, code')
+    .is('deleted_at', null)
+    .order('name', { ascending: true })
 
-    if (!error && data) return data as BranchOption[]
-  } catch {
-    // fallback
+  if (error) {
+    console.error('Failed to list branches for stock locations:', error)
+    throw error
   }
-  return MOCK_BRANCHES.map(b => ({ id: b.id, name: b.name, code: '001' }))
+  return (data || []) as BranchOption[]
 }
 
 export async function listWarehousesForLocation(branchId?: string): Promise<WarehouseOption[]> {
@@ -309,25 +296,25 @@ export async function listWarehousesForLocation(branchId?: string): Promise<Ware
   let result: WarehouseOption[] = []
 
   if (!isBackendOffline()) {
-    try {
-      const supabase = db()
-      let query = supabase
-        .from('warehouses')
-        .select('id, name, code, branch_id')
-        .is('deleted_at', null)
-        .eq('is_active', true)
-        .order('name', { ascending: true })
+    const supabase = db()
+    let query = supabase
+      .from('warehouses')
+      .select('id, name, code, branch_id')
+      .is('deleted_at', null)
+      .eq('is_active', true)
+      .order('name', { ascending: true })
 
-      if (branchId && isUuid(branchId)) {
-        query = query.eq('branch_id', branchId)
-      }
+    if (branchId && isUuid(branchId)) {
+      query = query.eq('branch_id', branchId)
+    }
 
-      const { data, error } = await query
-      if (!error && data && Array.isArray(data)) {
-        result = data as WarehouseOption[]
-      }
-    } catch {
-      // fallback
+    const { data, error } = await query
+    if (error) {
+      console.error('Failed to list warehouses for stock locations:', error)
+      throw error
+    }
+    if (data && Array.isArray(data)) {
+      result = data as WarehouseOption[]
     }
   }
 
@@ -362,18 +349,21 @@ export async function getStockLocationKpis(): Promise<StockLocationKpis> {
   let totalSkusStored = 0
 
   if (!isBackendOffline()) {
-    try {
-      const supabase = db()
-      const { data: stockData } = await supabase
-        .from('current_stock')
-        .select('quantity_on_hand')
+    const supabase = db()
+    const { data: stockData, error: stockErr } = await supabase
+      .from('current_stock')
+      .select('quantity_on_hand')
 
-      if (stockData && Array.isArray(stockData)) {
-        totalSkusStored = stockData.length
-        totalStockUnits = stockData.reduce((acc: number, curr: any) => acc + (Number(curr.quantity_on_hand) || 0), 0)
-      }
-    } catch {
-      // Current stock calculation fallback
+    if (stockErr) {
+      console.error('Failed to fetch current_stock KPIs:', stockErr)
+      throw stockErr
+    }
+    if (stockData && Array.isArray(stockData)) {
+      totalSkusStored = stockData.length
+      totalStockUnits = (stockData as Array<{ quantity_on_hand?: number | null }>).reduce(
+        (acc, curr) => acc + (Number(curr.quantity_on_hand) || 0),
+        0
+      )
     }
   }
 
@@ -399,34 +389,34 @@ export async function createStockLocation(input: CreateStockLocationInput): Prom
   let dbRow: StockLocationRow | null = null
 
   if (!isBackendOffline()) {
-    try {
-      const supabase = db()
-      const companyId = await currentCompanyId()
+    const supabase = db()
+    const companyId = await currentCompanyId()
 
-      if (isUuid(input.branch_id) && isUuid(input.warehouse_id) && isUuid(companyId)) {
-        const payload: Record<string, unknown> = {
-          company_id: companyId,
-          branch_id: input.branch_id,
-          warehouse_id: input.warehouse_id,
-          code,
-          name: input.name.trim(),
-          description: input.description?.trim() || null,
-          is_active: input.is_active ?? true,
-        }
-
-        const { data, error } = await supabase
-          .from('stock_locations')
-          .insert(payload)
-          .select()
-          .single()
-
-        if (!error && data) {
-          dbRow = data as StockLocationRow
-          createdId = data.id
-        }
+    if (isUuid(input.branch_id) && isUuid(input.warehouse_id) && isUuid(companyId)) {
+      const payload: Record<string, unknown> = {
+        company_id: companyId,
+        branch_id: input.branch_id,
+        warehouse_id: input.warehouse_id,
+        code,
+        name: input.name.trim(),
+        description: input.description?.trim() || null,
+        is_active: input.is_active ?? true,
       }
-    } catch {
-      // Continue to local save
+
+      const { data, error } = await supabase
+        .from('stock_locations')
+        .insert(payload)
+        .select()
+        .single()
+
+      if (error) {
+        console.error('Failed to create stock location:', error)
+        throw error
+      }
+      if (data) {
+        dbRow = data as StockLocationRow
+        createdId = data.id
+      }
     }
   }
 
@@ -464,23 +454,23 @@ export async function createStockLocation(input: CreateStockLocationInput): Prom
 
 export async function updateStockLocation(input: UpdateStockLocationInput): Promise<StockLocationRow> {
   if (!isBackendOffline()) {
-    try {
-      const supabase = db()
-      const payload: Record<string, unknown> = {}
+    const supabase = db()
+    const payload: Record<string, unknown> = {}
 
-      if (input.branch_id !== undefined && isUuid(input.branch_id)) payload.branch_id = input.branch_id
-      if (input.warehouse_id !== undefined && isUuid(input.warehouse_id)) payload.warehouse_id = input.warehouse_id
-      if (input.name !== undefined) payload.name = input.name.trim()
-      if (input.code !== undefined) payload.code = input.code.trim()
-      if (input.description !== undefined) payload.description = input.description.trim() || null
-      if (input.is_active !== undefined) payload.is_active = input.is_active
-      payload.updated_at = new Date().toISOString()
+    if (input.branch_id !== undefined && isUuid(input.branch_id)) payload.branch_id = input.branch_id
+    if (input.warehouse_id !== undefined && isUuid(input.warehouse_id)) payload.warehouse_id = input.warehouse_id
+    if (input.name !== undefined) payload.name = input.name.trim()
+    if (input.code !== undefined) payload.code = input.code.trim()
+    if (input.description !== undefined) payload.description = input.description.trim() || null
+    if (input.is_active !== undefined) payload.is_active = input.is_active
+    payload.updated_at = new Date().toISOString()
 
-      if (isUuid(input.id)) {
-        await supabase.from('stock_locations').update(payload).eq('id', input.id)
+    if (isUuid(input.id)) {
+      const { error } = await supabase.from('stock_locations').update(payload).eq('id', input.id)
+      if (error) {
+        console.error('Failed to update stock location:', error)
+        throw error
       }
-    } catch {
-      // Continue to local update
     }
   }
 
@@ -532,13 +522,15 @@ export async function toggleStockLocationStatus(id: string, currentStatus: boole
 
 export async function deleteStockLocation(id: string): Promise<void> {
   if (!isBackendOffline() && isUuid(id)) {
-    try {
-      const supabase = db()
-      await supabase
-        .from('stock_locations')
-        .update({ deleted_at: new Date().toISOString(), is_active: false })
-        .eq('id', id)
-    } catch { }
+    const supabase = db()
+    const { error } = await supabase
+      .from('stock_locations')
+      .update({ deleted_at: new Date().toISOString(), is_active: false })
+      .eq('id', id)
+    if (error) {
+      console.error('Failed to delete stock location:', error)
+      throw error
+    }
   }
 
   const list = getStoredStockLocationsList()

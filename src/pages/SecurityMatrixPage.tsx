@@ -9,7 +9,6 @@ import {
   XCircle,
   MinusCircle,
   Search,
-  ExternalLink,
   Download,
   Printer,
   RotateCcw,
@@ -21,19 +20,12 @@ import {
   Mail,
   User,
   BadgeCheck,
-  Check,
-  Sliders,
   FolderTree,
   BookOpen,
   FileText,
   Wallet,
   Landmark,
   Scale,
-  Receipt,
-  CreditCard,
-  ArrowDownLeft,
-  ArrowUpRight,
-  Sparkles,
 } from 'lucide-react'
 import {
   fetchUserPrivilegeMatrix,
@@ -41,7 +33,6 @@ import {
   batchSetUserPermissionOverrides,
   fetchStaffUsersForPrivilegeMatrix,
 } from '../services/adminService'
-import type { PrivilegeMatrixRow } from '../types/admin'
 
 export const SecurityMatrixPage: React.FC = () => {
   const queryClient = useQueryClient()
@@ -72,7 +63,10 @@ export const SecurityMatrixPage: React.FC = () => {
   // Automatically select first staff member if none selected
   React.useEffect(() => {
     if (!selectedUserId && staffUsers.length > 0) {
-      setSelectedUserId(staffUsers[0]?.value || '')
+      const nextId = staffUsers[0]?.value || ''
+      if (nextId) {
+        void Promise.resolve().then(() => setSelectedUserId(nextId))
+      }
     }
   }, [staffUsers, selectedUserId])
 
@@ -653,7 +647,7 @@ export const SecurityMatrixPage: React.FC = () => {
           <span className="text-xs font-semibold text-[#9cbab6] uppercase tracking-wider">Filter:</span>
           <select
             value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value as any)}
+            onChange={(e) => setStatusFilter(e.target.value as 'all' | 'overrides_only' | 'allowed_only' | 'denied_only')}
             className="px-3 py-1.5 bg-[#061e1c] border border-[#164e48] rounded-xl text-xs text-white focus:ring-2 focus:ring-[#38d4c5] focus:outline-none"
           >
             <option value="all">All Permissions ({matrix.length})</option>

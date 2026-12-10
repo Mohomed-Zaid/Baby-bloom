@@ -103,12 +103,7 @@ export function PosShiftPage() {
   const [openTerminal, setOpenTerminal] = useState('Main Register / POS 01')
   const [openFloat, setOpenFloat] = useState<number>(10000)
   const [openNote, setOpenNote] = useState('')
-
-  useEffect(() => {
-    if (!openBranchId && branchOptions.length > 0 && branchOptions[0]?.value) {
-      setOpenBranchId(branchOptions[0].value)
-    }
-  }, [branchOptions, openBranchId])
+  const effectiveOpenBranchId = openBranchId || branchOptions[0]?.value || ''
 
   // ── Form States: Cash Movements (Cash In / Cash Out / Cash Deposit) ───────
   const [movementKind, setMovementKind] = useState<'deposit' | 'cash_in' | 'cash_out'>('deposit')
@@ -185,13 +180,16 @@ export function PosShiftPage() {
 
   const effectiveCountedCash = manualCountedOverride !== null ? manualCountedOverride : calculatedDenomTotal
   const targetShiftForClosing = shiftToClose || activeShift
+  const closingRecord = targetShiftForClosing as unknown as Record<string, unknown> | null
+  const shiftMetric = (keys: string[]) => {
+    if (!closingRecord) return 0
+    for (const k of keys) {
+      if (closingRecord[k] !== undefined && closingRecord[k] !== null) return Number(closingRecord[k])
+    }
+    return 0
+  }
   const expectedDrawerCash = targetShiftForClosing
-    ? Number(
-        (targetShiftForClosing as any).expected_cash ??
-        (targetShiftForClosing as any).expected_cash_balance ??
-        (targetShiftForClosing as any).current_drawer_cash ??
-        0
-      )
+    ? shiftMetric(['expected_cash', 'expected_cash_balance', 'current_drawer_cash'])
     : 0
   const currentVariance = effectiveCountedCash - expectedDrawerCash
 
@@ -1044,7 +1042,7 @@ export function PosShiftPage() {
                 <label className="block text-xs font-semibold text-teal-300 mb-1.5 uppercase tracking-wider">Branch Location</label>
                 <select
                   className="w-full px-3.5 py-2.5 border border-[#164e48] rounded-xl text-sm bg-[#031413] text-white focus:border-teal-400 outline-none"
-                  value={openBranchId}
+                  value={effectiveOpenBranchId}
                   onChange={(e) => setOpenBranchId(e.target.value)}
                 >
                   {branchOptions.map((b) => (
@@ -1398,49 +1396,49 @@ export function PosShiftPage() {
                     <div className="flex justify-between text-slate-300">
                       <span>Opening Cash:</span>
                       <strong className="text-white">
-                        {cash(Number((targetShiftForClosing as any).opening_cash ?? (targetShiftForClosing as any).opening_cash_float ?? 0))}
+                        {cash(shiftMetric(['opening_cash', 'opening_cash_float']))}
                       </strong>
                     </div>
                     <div className="flex justify-between text-emerald-400">
                       <span>+ Cash Sales:</span>
                       <strong>
-                        +{cash(Number((targetShiftForClosing as any).cash_sales ?? (targetShiftForClosing as any).total_sales_cash ?? 0))}
+                        +{cash(shiftMetric(['cash_sales', 'total_sales_cash']))}
                       </strong>
                     </div>
                     <div className="flex justify-between text-cyan-400">
                       <span>+ Customer Payments:</span>
                       <strong>
-                        +{cash(Number((targetShiftForClosing as any).customer_payments ?? (targetShiftForClosing as any).total_customer_payments_cash ?? 0))}
+                        +{cash(shiftMetric(['customer_payments', 'total_customer_payments_cash']))}
                       </strong>
                     </div>
                     <div className="flex justify-between text-teal-300">
                       <span>+ Other Cash In:</span>
                       <strong>
-                        +{cash(Number((targetShiftForClosing as any).other_cash_in ?? (targetShiftForClosing as any).total_cash_in ?? (targetShiftForClosing as any).cash_in ?? 0))}
+                        +{cash(shiftMetric(['other_cash_in', 'total_cash_in', 'cash_in']))}
                       </strong>
                     </div>
                     <div className="flex justify-between text-rose-400">
                       <span>- Refunds:</span>
                       <strong>
-                        -{cash(Number((targetShiftForClosing as any).refunds ?? (targetShiftForClosing as any).total_refunds_cash ?? 0))}
+                        -{cash(shiftMetric(['refunds', 'total_refunds_cash']))}
                       </strong>
                     </div>
                     <div className="flex justify-between text-amber-400">
                       <span>- Expenses:</span>
                       <strong>
-                        -{cash(Number((targetShiftForClosing as any).expenses ?? (targetShiftForClosing as any).total_expenses_cash ?? 0))}
+                        -{cash(shiftMetric(['expenses', 'total_expenses_cash']))}
                       </strong>
                     </div>
                     <div className="flex justify-between text-indigo-400">
                       <span>- Cash Deposits:</span>
                       <strong>
-                        -{cash(Number((targetShiftForClosing as any).cash_deposits ?? (targetShiftForClosing as any).total_cash_deposits ?? (targetShiftForClosing as any).safe_drops ?? 0))}
+                        -{cash(shiftMetric(['cash_deposits', 'total_cash_deposits', 'safe_drops']))}
                       </strong>
                     </div>
                     <div className="flex justify-between text-orange-400">
                       <span>- Other Cash Out:</span>
                       <strong>
-                        -{cash(Number((targetShiftForClosing as any).other_cash_out ?? (targetShiftForClosing as any).total_cash_out ?? (targetShiftForClosing as any).cash_out ?? 0))}
+                        -{cash(shiftMetric(['other_cash_out', 'total_cash_out', 'cash_out']))}
                       </strong>
                     </div>
                     <hr className="my-2 border-[#164e48]" />
@@ -1501,42 +1499,42 @@ export function PosShiftPage() {
 
                     <span className="text-slate-400">Opening Cash:</span>
                     <strong className="text-right text-white">
-                      {cash(Number((targetShiftForClosing as any).opening_cash ?? (targetShiftForClosing as any).opening_cash_float ?? 0))}
+                      {cash(shiftMetric(['opening_cash', 'opening_cash_float']))}
                     </strong>
 
                     <span className="text-slate-400">Cash Sales:</span>
                     <strong className="text-right text-emerald-400">
-                      +{cash(Number((targetShiftForClosing as any).cash_sales ?? (targetShiftForClosing as any).total_sales_cash ?? 0))}
+                      +{cash(shiftMetric(['cash_sales', 'total_sales_cash']))}
                     </strong>
 
                     <span className="text-slate-400">Customer Payments:</span>
                     <strong className="text-right text-cyan-400">
-                      +{cash(Number((targetShiftForClosing as any).customer_payments ?? (targetShiftForClosing as any).total_customer_payments_cash ?? 0))}
+                      +{cash(shiftMetric(['customer_payments', 'total_customer_payments_cash']))}
                     </strong>
 
                     <span className="text-slate-400">Refunds:</span>
                     <strong className="text-right text-rose-400">
-                      -{cash(Number((targetShiftForClosing as any).refunds ?? (targetShiftForClosing as any).total_refunds_cash ?? 0))}
+                      -{cash(shiftMetric(['refunds', 'total_refunds_cash']))}
                     </strong>
 
                     <span className="text-slate-400">Expenses:</span>
                     <strong className="text-right text-amber-400">
-                      -{cash(Number((targetShiftForClosing as any).expenses ?? (targetShiftForClosing as any).total_expenses_cash ?? 0))}
+                      -{cash(shiftMetric(['expenses', 'total_expenses_cash']))}
                     </strong>
 
                     <span className="text-slate-400">Deposits:</span>
                     <strong className="text-right text-indigo-400">
-                      -{cash(Number((targetShiftForClosing as any).cash_deposits ?? (targetShiftForClosing as any).total_cash_deposits ?? (targetShiftForClosing as any).safe_drops ?? 0))}
+                      -{cash(shiftMetric(['cash_deposits', 'total_cash_deposits', 'safe_drops']))}
                     </strong>
 
                     <span className="text-slate-400">Other Cash In:</span>
                     <strong className="text-right text-teal-300">
-                      +{cash(Number((targetShiftForClosing as any).other_cash_in ?? (targetShiftForClosing as any).total_cash_in ?? (targetShiftForClosing as any).cash_in ?? 0))}
+                      +{cash(shiftMetric(['other_cash_in', 'total_cash_in', 'cash_in']))}
                     </strong>
 
                     <span className="text-slate-400">Other Cash Out:</span>
                     <strong className="text-right text-orange-400">
-                      -{cash(Number((targetShiftForClosing as any).other_cash_out ?? (targetShiftForClosing as any).total_cash_out ?? (targetShiftForClosing as any).cash_out ?? 0))}
+                      -{cash(shiftMetric(['other_cash_out', 'total_cash_out', 'cash_out']))}
                     </strong>
                   </div>
 
@@ -1887,7 +1885,7 @@ export function PosShiftPage() {
                       variance: s.cash_difference || 0,
                       invoice_count: 0,
                       notes: s.closing_note || s.notes,
-                      closing_type: (s.closing_type as any) || 'manual',
+                      closing_type: s.closing_type || 'manual',
                     })
                     setShowA4ReportView(true)
                   }}

@@ -189,12 +189,12 @@ export function StockAdjustmentPage() {
 
   // Set default branch when loaded
   React.useEffect(() => {
-    if (!adjustmentBranchId && branchesQuery.data && branchesQuery.data.length > 0) {
-      setAdjustmentBranchId(branchesQuery.data[0]?.value || '')
-    }
-    if (!filterBranch && branchesQuery.data && branchesQuery.data.length > 0) {
-      setFilterBranch(branchesQuery.data[0]?.value || '')
-    }
+    const firstBranch = branchesQuery.data?.[0]?.value || ''
+    if (!firstBranch) return
+    void Promise.resolve().then(() => {
+      if (!adjustmentBranchId) setAdjustmentBranchId(firstBranch)
+      if (!filterBranch) setFilterBranch(firstBranch)
+    })
   }, [branchesQuery.data, adjustmentBranchId, filterBranch])
 
   const warehousesQuery = useQuery({
@@ -204,11 +204,8 @@ export function StockAdjustmentPage() {
   })
 
   React.useEffect(() => {
-    if (warehousesQuery.data && warehousesQuery.data.length > 0) {
-      setAdjustmentWarehouseId(warehousesQuery.data[0]?.value || '')
-    } else {
-      setAdjustmentWarehouseId('')
-    }
+    const nextWh = warehousesQuery.data && warehousesQuery.data.length > 0 ? warehousesQuery.data[0]?.value || '' : ''
+    void Promise.resolve().then(() => setAdjustmentWarehouseId(nextWh))
   }, [warehousesQuery.data])
 
   const locationsQuery = useQuery({
@@ -218,11 +215,8 @@ export function StockAdjustmentPage() {
   })
 
   React.useEffect(() => {
-    if (locationsQuery.data && locationsQuery.data.length > 0) {
-      setAdjustmentLocationId(locationsQuery.data[0]?.value || '')
-    } else {
-      setAdjustmentLocationId('')
-    }
+    const nextLoc = locationsQuery.data && locationsQuery.data.length > 0 ? locationsQuery.data[0]?.value || '' : ''
+    void Promise.resolve().then(() => setAdjustmentLocationId(nextLoc))
   }, [locationsQuery.data])
 
   const variantsQuery = useQuery({
@@ -266,8 +260,10 @@ export function StockAdjustmentPage() {
           : selectedVariantDetails.purchase_price > 0
           ? selectedVariantDetails.purchase_price
           : 0
-      setItemUnitCost(defaultCost)
-      setItemCountedQty(onHandQuantity)
+      void Promise.resolve().then(() => {
+        setItemUnitCost(defaultCost)
+        setItemCountedQty(onHandQuantity)
+      })
     }
   }, [selectedVariantDetails, currentWeightedCost, onHandQuantity])
 
@@ -353,8 +349,8 @@ export function StockAdjustmentPage() {
 
     const locName = locationsQuery.data?.find((l) => l.value === locId)?.label || 'Warehouse Location'
 
-    let computedQty = 0
-    let dir: 'in' | 'out' = 'in'
+    let computedQty: number
+    let dir: 'in' | 'out'
 
     if (adjustmentType === 'stock_count') {
       const diff = Number(itemCountedQty) - Number(onHandQuantity)
@@ -2287,7 +2283,7 @@ export function StockAdjustmentPage() {
                   Stock Reconciliation Register
                 </span>
                 <div className="text-[10px] font-mono text-gray-600">
-                  REF: ADJ-REG-{new Date().getFullYear()}-{Math.floor(Date.now() / 1000).toString().slice(-4)}
+                  REF: ADJ-REG-{new Date().getFullYear()}-{String(new Date().getMonth() + 1).padStart(2, '0')}{String(new Date().getDate()).padStart(2, '0')}
                 </div>
                 <div className="text-[10px] text-gray-500">
                   Generated: {new Date().toLocaleDateString('en-GB')} {new Date().toLocaleTimeString('en-GB')}

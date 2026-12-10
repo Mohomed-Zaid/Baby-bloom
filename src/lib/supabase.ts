@@ -9,7 +9,9 @@ export function getSupabaseConfig() {
       url = window.localStorage.getItem('bb_supabase_url')?.trim() || ''
       key = window.localStorage.getItem('bb_supabase_key')?.trim() || ''
     }
-  } catch {}
+  } catch (err) {
+    console.warn('Could not read Supabase config from localStorage:', err)
+  }
 
   if (!url) {
     url = (import.meta.env.VITE_SUPABASE_URL || '').trim()
@@ -28,7 +30,9 @@ export function updateSupabaseConfig(url: string, key: string) {
       if (key) window.localStorage.setItem('bb_supabase_key', key.trim())
       else window.localStorage.removeItem('bb_supabase_key')
     }
-  } catch {}
+  } catch (err) {
+    console.warn('Could not update Supabase config in localStorage:', err)
+  }
 }
 
 const config = getSupabaseConfig()

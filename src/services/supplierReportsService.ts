@@ -26,7 +26,8 @@ interface VendorDirectoryEntry {
   phone?: string | null
   email?: string | null
   contact_person?: string | null
-  payment_terms_days?: number | null
+  credit_days?: number | null
+  status?: string | null
   is_active?: boolean
 }
 
@@ -115,18 +116,29 @@ const METHOD_LABELS: Record<string, string> = {
 
 async function fetchVendorMasterDirectory(): Promise<VendorDirectoryEntry[]> {
   if (!isBackendOffline()) {
-    try {
-      const { data, error } = await requireSupabase()
-        .from('vendors')
-        .select('id, vendor_code, name, phone, email, contact_person, payment_terms_days, is_active')
-        .order('name')
-        .limit(1000)
-      if (!error && data && data.length > 0) {
-        return data as unknown as VendorDirectoryEntry[]
-      }
-    } catch {
-      // Fallback to mock vendors
+    const { data, error } = await requireSupabase()
+      .from('vendors')
+      .select('id, vendor_code, name, phone, email, contact_person, credit_days, status')
+      .order('name')
+      .limit(1000)
+    if (error) {
+      console.error('Failed to fetch vendor directory:', error)
+      throw error
     }
+    return ((data || []) as Array<{
+      id: string
+      vendor_code: string
+      name: string
+      phone?: string | null
+      email?: string | null
+      contact_person?: string | null
+      credit_days?: number | null
+      status?: string | null
+    }>).map((v) => ({
+      ...v,
+      credit_days: v.credit_days ?? 0,
+      is_active: v.status === 'active',
+    }))
   }
   return MOCK_VENDORS.map((v) => ({
     id: v.id,
@@ -135,7 +147,8 @@ async function fetchVendorMasterDirectory(): Promise<VendorDirectoryEntry[]> {
     phone: v.phone,
     email: v.email,
     contact_person: 'Procurement Desk',
-    payment_terms_days: 30,
+    credit_days: 30,
+    status: v.is_active ? 'active' : 'inactive',
     is_active: v.is_active,
   }))
 }
@@ -220,7 +233,7 @@ export async function fetchSupplierReportData(
     const phone = master?.phone || bal?.phone || aging?.phone || '—'
     const email = master?.email || bal?.email || aging?.email || '—'
     const contactPerson = master?.contact_person || 'Account Manager'
-    const paymentTermsDays = Number(master?.payment_terms_days ?? 30)
+    const paymentTermsDays = Number(master?.credit_days ?? 0)
     const isActive = master?.is_active !== false
 
     const periodPos = pp?.poCount ?? 0

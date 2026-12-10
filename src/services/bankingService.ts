@@ -1,6 +1,7 @@
 import { requireSupabase } from './client'
 import { currentCompanyId, listLookup } from './masterData'
 import { isBackendOffline } from '../lib/supabase'
+import { findAccount } from '../lib/coaLookup'
 import { getStoredChartAccountsList, saveStoredChartAccountsList } from './chartOfAccounts'
 import { getStoredGlEntries, saveStoredGlEntries } from './generalLedger'
 import { logSystemAction } from './auditService'
@@ -231,14 +232,18 @@ export function getStoredCheques(): Cheque[] {
       const parsed = JSON.parse(raw)
       if (Array.isArray(parsed)) return parsed as Cheque[]
     }
-  } catch {}
+  } catch (err) {
+    console.warn('localStorage read cheques failed:', err)
+  }
   return []
 }
 
 export function saveStoredCheques(list: Cheque[]): void {
   try {
     localStorage.setItem(STORAGE_KEY_CHEQUES, JSON.stringify(list))
-  } catch {}
+  } catch (err) {
+    console.warn('localStorage save cheques failed:', err)
+  }
 }
 
 export function getStoredChequeBooks(): ChequeBook[] {
@@ -248,14 +253,18 @@ export function getStoredChequeBooks(): ChequeBook[] {
       const parsed = JSON.parse(raw)
       if (Array.isArray(parsed)) return parsed as ChequeBook[]
     }
-  } catch {}
+  } catch (err) {
+    console.warn('localStorage read cheque books failed:', err)
+  }
   return []
 }
 
 export function saveStoredChequeBooks(list: ChequeBook[]): void {
   try {
     localStorage.setItem(STORAGE_KEY_BOOKS, JSON.stringify(list))
-  } catch {}
+  } catch (err) {
+    console.warn('localStorage save cheque books failed:', err)
+  }
 }
 
 export function getStoredBankCards(): BankCard[] {
@@ -265,14 +274,18 @@ export function getStoredBankCards(): BankCard[] {
       const parsed = JSON.parse(raw)
       if (Array.isArray(parsed)) return parsed as BankCard[]
     }
-  } catch {}
+  } catch (err) {
+    console.warn('localStorage read bank cards failed:', err)
+  }
   return []
 }
 
 export function saveStoredBankCards(list: BankCard[]): void {
   try {
     localStorage.setItem(STORAGE_KEY_CARDS, JSON.stringify(list))
-  } catch {}
+  } catch (err) {
+    console.warn('localStorage save bank cards failed:', err)
+  }
 }
 
 // ── 1. Cheque Books ──────────────────────────────────────────────────────────
@@ -297,21 +310,15 @@ export async function fetchChequeBooks(branchId?: string): Promise<ChequeBook[]>
         }
 
         const { data, error } = await query
-        if (!error && data && data.length > 0) {
+        if (!error && data) {
           const remoteRows = (data as unknown as Array<ChequeBook & { bank_accounts?: { account_name?: string } }>).map(
             (b) => ({
               ...b,
               bank_account_name: b.bank_accounts?.account_name || b.bank_account_name,
             })
           )
-          const merged: ChequeBook[] = [...remoteRows]
-          for (const loc of localList) {
-            if (!merged.some((m) => m.id === loc.id || m.book_number === loc.book_number)) {
-              merged.push(loc)
-            }
-          }
-          saveStoredChequeBooks(merged)
-          return branchId ? merged.filter((b) => b.branch_id === branchId) : merged
+          saveStoredChequeBooks(remoteRows)
+          return remoteRows
         }
       }
     } catch {
@@ -415,21 +422,15 @@ export async function fetchCheques(filters?: { branchId?: string; direction?: st
         if (filters?.status && filters.status !== 'all') query = query.eq('status', filters.status)
 
         const { data, error } = await query
-        if (!error && data && data.length > 0) {
+        if (!error && data) {
           const remoteRows = (data as unknown as Array<Cheque & { bank_accounts?: { account_name?: string } }>).map(
             (c) => ({
               ...c,
               bank_account_name: c.bank_accounts?.account_name || c.bank_account_name,
             })
           )
-          const merged: Cheque[] = [...remoteRows]
-          for (const loc of localList) {
-            if (!merged.some((m) => m.id === loc.id || m.cheque_number === loc.cheque_number)) {
-              merged.push(loc)
-            }
-          }
-          saveStoredCheques(merged)
-          return filterCheques(merged, filters)
+          saveStoredCheques(remoteRows)
+          return filterCheques(remoteRows, filters)
         }
       }
     } catch {
@@ -612,18 +613,10 @@ export async function transitionCheque(
       new Date().toISOString().split('T')[0] ||
       ''
     const coaList = getStoredChartAccountsList()
-    const bankCoa = coaList.find(
-      (a) => a.account_code === '1020' || a.subtype === 'bank' || a.account_name.toLowerCase().includes('bank')
-    )
-    const chqInHandCoa = coaList.find(
-      (a) => a.account_name.toLowerCase().includes('cheque') || a.account_code === '1030' || a.account_code === '1010'
-    )
-    const arCoa = coaList.find(
-      (a) => a.account_code === '1100' || a.subtype === 'accounts_receivable' || a.account_name.toLowerCase().includes('receivable')
-    )
-    const apCoa = coaList.find(
-      (a) => a.account_code === '2100' || a.account_code === '2000' || a.subtype === 'accounts_payable'
-    )
+    const bankCoa = findAccount(coaList, { codes: ['1020', '1300'], nameIncludes: ['bank'], accountTypes: ['asset'] })
+    const chqInHandCoa = findAccount(coaList, { codes: ['1030', '1050', '1010'], nameIncludes: ['cheque'], accountTypes: ['asset'] })
+    const arCoa = findAccount(coaList, { codes: ['1100'], nameIncludes: ['receivable'], accountTypes: ['asset'] })
+    const apCoa = findAccount(coaList, { codes: ['2100', '2000'], nameIncludes: ['payable'], accountTypes: ['liability'] })
 
     if (newStatus === 'cleared' && bankCoa) {
       const counterAcc = chq.direction === 'inbound' ? (chqInHandCoa || arCoa) : apCoa
@@ -746,21 +739,15 @@ export async function fetchBankCards(branchId?: string): Promise<BankCard[]> {
         }
 
         const { data, error } = await query
-        if (!error && data && data.length > 0) {
+        if (!error && data) {
           const remoteRows = (data as unknown as Array<BankCard & { bank_accounts?: { account_name?: string } }>).map(
             (card) => ({
               ...card,
               bank_account_name: card.bank_accounts?.account_name || card.bank_account_name,
             })
           )
-          const merged: BankCard[] = [...remoteRows]
-          for (const loc of localList) {
-            if (!merged.some((m) => m.id === loc.id || (m.card_holder === loc.card_holder && m.card_number_last4 === loc.card_number_last4))) {
-              merged.push(loc)
-            }
-          }
-          saveStoredBankCards(merged)
-          return branchId ? merged.filter((c) => c.branch_id === branchId) : merged
+          saveStoredBankCards(remoteRows)
+          return remoteRows
         }
       }
     } catch {

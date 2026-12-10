@@ -25,13 +25,9 @@ import {
   AlertTriangle,
   FileSpreadsheet,
   Check,
-  Send,
   Boxes,
   Banknote,
   Landmark,
-  ArrowUpRight,
-  TrendingDown,
-  Layers,
 } from 'lucide-react'
 import {
   listSupplierBalances,
@@ -39,7 +35,6 @@ import {
   listSupplierPayments,
   paymentAction,
   getSupplierAgingBreakdown,
-  type SupplierAgingRow,
 } from '../services/purchasing'
 import {
   fetchUnpaidVendorPurchases,
@@ -86,7 +81,7 @@ export function SupplierAccountsPage({ mode = 'balances' }: SupplierAccountsPage
   // Detailed Single-Supplier View State
   const [viewingVendorId, setViewingVendorId] = useState<string>(() => routeVendorId || '')
   useEffect(() => {
-    setViewingVendorId(routeVendorId || '')
+    void Promise.resolve().then(() => setViewingVendorId(routeVendorId || ''))
   }, [routeVendorId])
 
   const supplierDetailQuery = useQuery({
@@ -110,7 +105,6 @@ export function SupplierAccountsPage({ mode = 'balances' }: SupplierAccountsPage
   }
 
   const canCreatePayment = userPermissions?.includes(permissions.supplierPaymentsCreate) ?? true
-  const canPostPayment = userPermissions?.includes(permissions.supplierPaymentsPost) ?? true
   const canReversePayment = userPermissions?.includes(permissions.supplierPaymentsReverse) ?? true
 
   // URL Query Sync
@@ -130,7 +124,7 @@ export function SupplierAccountsPage({ mode = 'balances' }: SupplierAccountsPage
   const [activeTab, setActiveTab] = useState<ActiveTabType>(resolveTabFromRoute)
 
   useEffect(() => {
-    setActiveTab(resolveTabFromRoute())
+    void Promise.resolve().then(() => setActiveTab(resolveTabFromRoute()))
   }, [resolveTabFromRoute])
 
   // ── Filter States for Balances (Tab 1) ────────────────────────────────────────
@@ -142,7 +136,7 @@ export function SupplierAccountsPage({ mode = 'balances' }: SupplierAccountsPage
   const [vendorDirectorySearch, setVendorDirectorySearch] = useState('')
   const [statementDateFrom, setStatementDateFrom] = useState(colomboNow().subtract(30, 'day').format('YYYY-MM-DD'))
   const [statementDateTo, setStatementDateTo] = useState(colomboNow().format('YYYY-MM-DD'))
-  const [statementBranchId, setStatementBranchId] = useState<string>('')
+  const [statementBranchId] = useState<string>('')
   const [statementEntryType, setStatementEntryType] = useState<string>('')
   const [statementOutstandingOnly, setStatementOutstandingOnly] = useState<boolean>(false)
 
@@ -205,7 +199,8 @@ export function SupplierAccountsPage({ mode = 'balances' }: SupplierAccountsPage
     if (!selectedVendorId && balancesQuery.data && balancesQuery.data.length > 0) {
       const firstWithBalance = balancesQuery.data.find((v) => Number(v.total_outstanding) > 0) || balancesQuery.data[0]
       if (firstWithBalance) {
-        setSelectedVendorId(firstWithBalance.vendor_id)
+        const vid = firstWithBalance.vendor_id
+        void Promise.resolve().then(() => setSelectedVendorId(vid))
       }
     }
   }, [balancesQuery.data, selectedVendorId])

@@ -551,7 +551,7 @@ function adjustReservedAndOnHandStock(
     const mockProd = (
       storedProducts.find((p) => p.id === item.product_variant_id) ||
       MOCK_PRODUCTS.find((p) => p.id === item.product_variant_id)
-    ) as any
+    ) as { available_quantity?: number; cost_price?: number; retail_price?: number } | undefined
 
     const currentOnHand = existing?.quantity_on_hand ?? mockProd?.available_quantity ?? 50
     const currentReserved = existing?.reserved_quantity ?? 0
@@ -646,50 +646,48 @@ export async function fetchCustomerOrders(
   limit = 100
 ): Promise<CustomerOrder[]> {
   if (!isBackendOffline()) {
-    try {
-      const companyId = await currentCompanyId()
-      let query = getTable('customer_orders')
-        .select(`
-          *,
-          customer:customer_id (id, name, customer_code, phone, email, address, credit_limit, is_credit_blocked),
-          branch:branch_id (id, name, code),
-          assigned_rep:assigned_rep_id (id, full_name),
-          items:customer_order_items (
-            id, product_variant_id, ordered_quantity, allocated_quantity, delivered_quantity,
-            unit_price, discount_amount, tax_amount, line_total, remarks,
-            variant:product_variant_id (
-              id, variant_name, sku, barcode, retail_price, wholesale_price, special_price,
-              product:product_id (id, name, product_code)
-            )
+    const companyId = await currentCompanyId()
+    let query = getTable('customer_orders')
+      .select(`
+        *,
+        customer:customer_id (id, name, customer_code, phone, email, address, credit_limit, status),
+        branch:branch_id (id, name, code),
+        assigned_rep:assigned_rep_id (id, full_name),
+        items:customer_order_items (
+          id, product_variant_id, ordered_quantity, allocated_quantity, delivered_quantity,
+          unit_price, discount_amount, tax_amount, line_total, remarks,
+          variant:product_variant_id (
+            id, variant_name, sku, barcode, retail_price, wholesale_price, special_price,
+            product:product_id (id, name, product_code)
           )
-        `)
-        .eq('company_id', companyId)
-        .order('created_at', { ascending: false })
-        .limit(limit)
+        )
+      `)
+      .eq('company_id', companyId)
+      .order('created_at', { ascending: false })
+      .limit(limit)
 
-      if (filters?.branch_id && filters.branch_id !== 'all') {
-        query = query.eq('branch_id', filters.branch_id)
-      }
-      if (filters?.order_status && filters.order_status !== 'all') {
-        query = query.eq('order_status', filters.order_status)
-      }
-      if (filters?.delivery_type && filters.delivery_type !== 'all') {
-        query = query.eq('delivery_type', filters.delivery_type)
-      }
-      if (filters?.date_from) {
-        query = query.gte('order_date', filters.date_from)
-      }
-      if (filters?.date_to) {
-        query = query.lte('order_date', filters.date_to)
-      }
-
-      const { data, error } = await query
-      if (!error && data && data.length > 0) {
-        return filterOrdersList(data as unknown as CustomerOrder[], { search: filters?.search })
-      }
-    } catch {
-      // fallback to local store
+    if (filters?.branch_id && filters.branch_id !== 'all') {
+      query = query.eq('branch_id', filters.branch_id)
     }
+    if (filters?.order_status && filters.order_status !== 'all') {
+      query = query.eq('order_status', filters.order_status)
+    }
+    if (filters?.delivery_type && filters.delivery_type !== 'all') {
+      query = query.eq('delivery_type', filters.delivery_type)
+    }
+    if (filters?.date_from) {
+      query = query.gte('order_date', filters.date_from)
+    }
+    if (filters?.date_to) {
+      query = query.lte('order_date', filters.date_to)
+    }
+
+    const { data, error } = await query
+    if (error) {
+      console.error('fetchCustomerOrders failed:', error)
+      throw new Error(error.message)
+    }
+    return filterOrdersList((data ?? []) as unknown as CustomerOrder[], { search: filters?.search })
   }
 
   const stored = loadStoredOrders()
@@ -698,33 +696,31 @@ export async function fetchCustomerOrders(
 
 export async function fetchCustomerOrderById(orderId: string): Promise<CustomerOrder | null> {
   if (!isBackendOffline()) {
-    try {
-      const companyId = await currentCompanyId()
-      const { data, error } = await getTable('customer_orders')
-        .select(`
-          *,
-          customer:customer_id (id, name, customer_code, phone, email, address, credit_limit, is_credit_blocked),
-          branch:branch_id (id, name, code),
-          assigned_rep:assigned_rep_id (id, full_name),
-          items:customer_order_items (
-            id, product_variant_id, ordered_quantity, allocated_quantity, delivered_quantity,
-            unit_price, discount_amount, tax_amount, line_total, remarks,
-            variant:product_variant_id (
-              id, variant_name, sku, barcode, retail_price, wholesale_price, special_price,
-              product:product_id (id, name, product_code)
-            )
+    const companyId = await currentCompanyId()
+    const { data, error } = await getTable('customer_orders')
+      .select(`
+        *,
+        customer:customer_id (id, name, customer_code, phone, email, address, credit_limit, status),
+        branch:branch_id (id, name, code),
+        assigned_rep:assigned_rep_id (id, full_name),
+        items:customer_order_items (
+          id, product_variant_id, ordered_quantity, allocated_quantity, delivered_quantity,
+          unit_price, discount_amount, tax_amount, line_total, remarks,
+          variant:product_variant_id (
+            id, variant_name, sku, barcode, retail_price, wholesale_price, special_price,
+            product:product_id (id, name, product_code)
           )
-        `)
-        .eq('company_id', companyId)
-        .eq('id', orderId)
-        .single()
+        )
+      `)
+      .eq('company_id', companyId)
+      .eq('id', orderId)
+      .maybeSingle()
 
-      if (!error && data) {
-        return data as unknown as CustomerOrder
-      }
-    } catch {
-      // fallback
+    if (error) {
+      console.error('fetchCustomerOrderById failed:', error)
+      throw new Error(error.message)
     }
+    return (data as unknown as CustomerOrder) ?? null
   }
 
   const stored = loadStoredOrders()
@@ -733,16 +729,14 @@ export async function fetchCustomerOrderById(orderId: string): Promise<CustomerO
 
 export async function fetchCustomerCreditStatus(customerId: string): Promise<CustomerCreditStatus> {
   if (!isBackendOffline()) {
-    try {
-      const res = await callRpc<CustomerCreditStatus>('get_customer_credit_status', {
-        p_customer_id: customerId,
-      })
-      if (!res.error && res.data) {
-        return res.data
-      }
-    } catch {
-      // fallback
+    const res = await callRpc<CustomerCreditStatus>('get_customer_credit_status', {
+      p_customer_id: customerId,
+    })
+    if (res.error || !res.data) {
+      console.error('get_customer_credit_status failed:', res.error)
+      throw new Error(res.error?.message || 'Failed to fetch customer credit status')
     }
+    return res.data
   }
 
   const allCustomers = getAllLocalCustomers()
@@ -776,17 +770,15 @@ export async function fetchCustomerCreditStatus(customerId: string): Promise<Cus
 
 export async function fetchCustomerTierPrice(customerId: string, variantId: string): Promise<number> {
   if (!isBackendOffline()) {
-    try {
-      const res = await callRpc<number>('get_customer_tier_price', {
-        p_customer_id: customerId,
-        p_product_variant_id: variantId,
-      })
-      if (!res.error && Number(res.data) > 0) {
-        return Number(res.data)
-      }
-    } catch {
-      // fallback
+    const res = await callRpc<number>('get_customer_tier_price', {
+      p_customer_id: customerId,
+      p_product_variant_id: variantId,
+    })
+    if (res.error) {
+      console.error('get_customer_tier_price failed:', res.error)
+      throw new Error(res.error.message)
     }
+    return Number(res.data || 0)
   }
 
   const allCustomers = getAllLocalCustomers()
@@ -812,24 +804,22 @@ export async function createCustomerOrder(orderPayload: Record<string, unknown>)
   balance_amount: number
 }> {
   if (!isBackendOffline()) {
-    try {
-      const res = await callRpc<{
-        success: boolean
-        order_id: string
-        order_number: string
-        order_status: string
-        grand_total: number
-        advance_paid: number
-        balance_amount: number
-      }>('create_customer_order', {
-        p_order: orderPayload,
-      })
-      if (!res?.error && res?.data) {
-        return res.data
-      }
-    } catch {
-      // fallback
+    const res = await callRpc<{
+      success: boolean
+      order_id: string
+      order_number: string
+      order_status: string
+      grand_total: number
+      advance_paid: number
+      balance_amount: number
+    }>('create_customer_order', {
+      p_order: orderPayload,
+    })
+    if (res.error || !res.data) {
+      console.error('create_customer_order failed:', res.error)
+      throw new Error(res.error?.message || 'Failed to create customer order')
     }
+    return res.data
   }
 
   const stored = loadStoredOrders()
@@ -1156,20 +1146,18 @@ export async function dispatchCustomerOrder(
   trackingData: { courier_name?: string; tracking_number?: string; dispatch_notes?: string }
 ): Promise<{ success: boolean; order_id: string; order_status: string }> {
   if (!isBackendOffline()) {
-    try {
-      const res = await callRpc<{ success: boolean; order_id: string; order_status: string }>(
-        'dispatch_customer_order',
-        {
-          p_order_id: orderId,
-          p_tracking_data: trackingData,
-        }
-      )
-      if (!res?.error && res?.data) {
-        return res.data
+    const res = await callRpc<{ success: boolean; order_id: string; order_status: string }>(
+      'dispatch_customer_order',
+      {
+        p_order_id: orderId,
+        p_tracking_data: trackingData,
       }
-    } catch {
-      // fallback
+    )
+    if (res.error || !res.data) {
+      console.error('dispatch_customer_order failed:', res.error)
+      throw new Error(res.error?.message || 'Failed to dispatch customer order')
     }
+    return res.data
   }
 
   const stored = loadStoredOrders()
@@ -1210,25 +1198,23 @@ export async function deliverCustomerOrder(
   balance_amount: number
 }> {
   if (!isBackendOffline()) {
-    try {
-      const res = await callRpc<{
-        success: boolean
-        order_id: string
-        order_status: string
-        invoice_id: string
-        invoice_number: string
-        paid_amount: number
-        balance_amount: number
-      }>('deliver_customer_order', {
-        p_order_id: orderId,
-        p_payment_data: paymentData,
-      })
-      if (!res?.error && res?.data) {
-        return res.data
-      }
-    } catch {
-      // fallback
+    const res = await callRpc<{
+      success: boolean
+      order_id: string
+      order_status: string
+      invoice_id: string
+      invoice_number: string
+      paid_amount: number
+      balance_amount: number
+    }>('deliver_customer_order', {
+      p_order_id: orderId,
+      p_payment_data: paymentData,
+    })
+    if (res.error || !res.data) {
+      console.error('deliver_customer_order failed:', res.error)
+      throw new Error(res.error?.message || 'Failed to deliver customer order')
     }
+    return res.data
   }
 
   const stored = loadStoredOrders()
@@ -1293,20 +1279,18 @@ export async function cancelCustomerOrder(
   reason: string
 ): Promise<{ success: boolean; order_id: string; order_status: string }> {
   if (!isBackendOffline()) {
-    try {
-      const res = await callRpc<{ success: boolean; order_id: string; order_status: string }>(
-        'cancel_customer_order',
-        {
-          p_order_id: orderId,
-          p_reason: reason,
-        }
-      )
-      if (!res?.error && res?.data) {
-        return res.data
+    const res = await callRpc<{ success: boolean; order_id: string; order_status: string }>(
+      'cancel_customer_order',
+      {
+        p_order_id: orderId,
+        p_reason: reason,
       }
-    } catch {
-      // fallback
+    )
+    if (res.error || !res.data) {
+      console.error('cancel_customer_order failed:', res.error)
+      throw new Error(res.error?.message || 'Failed to cancel customer order')
     }
+    return res.data
   }
 
   const stored = loadStoredOrders()
@@ -1348,17 +1332,23 @@ export async function fetchCustomersLookup(): Promise<CustomerLookupRecord[]> {
     try {
       const companyId = await currentCompanyId()
       const { data, error } = await getTable('customers')
-        .select('id, name, customer_code, phone, address, credit_limit, pricing_tier, is_credit_blocked')
+        .select('id, name, customer_code, phone, address, credit_limit, price_level')
         .eq('company_id', companyId)
         .eq('is_active', true)
         .order('name')
 
       throwOnError(error)
       if (data && data.length > 0) {
-        return [...loadCustomCustomers(), ...(data as unknown as CustomerLookupRecord[])]
+        const mapped = (data as unknown as Array<Omit<CustomerLookupRecord, 'pricing_tier' | 'is_credit_blocked'> & { price_level?: string }>).map((row) => ({
+          ...row,
+          pricing_tier: row.price_level || 'retail',
+          is_credit_blocked: false,
+        }))
+        return [...loadCustomCustomers(), ...mapped]
       }
-    } catch {
-      // fallback
+    } catch (err) {
+      console.error('fetchCustomersLookup failed:', err)
+      throw err
     }
   }
 
@@ -1490,7 +1480,18 @@ export async function fetchVariantsLookup(
   const baseProducts = storedProducts.length > 0 ? storedProducts : MOCK_PRODUCTS
 
   return baseProducts.map((rawP, idx) => {
-    const p = rawP as any
+    const p = rawP as {
+      id: string
+      variant_name: string
+      sku: string
+      barcode?: string
+      retail_price: number
+      wholesale_price?: number | null
+      product_id: string
+      product_name: string
+      product_code?: string
+      available_quantity?: number
+    }
     const ov = overrides[`${locId}:${p.id}`] || overrides[p.id]
     const retail = ov?.retail_price ?? p.retail_price
     const wholesale = ov?.wholesale_price ?? Math.round(retail * 0.88)

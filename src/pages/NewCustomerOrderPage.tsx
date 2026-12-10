@@ -94,7 +94,7 @@ export function NewCustomerOrderPage() {
   const [trackingNumber, setTrackingNumber] = useState('')
   const [deliveryAddress, setDeliveryAddress] = useState('')
   const [contactPhone, setContactPhone] = useState('')
-  const [expectedDeliveryDate, setExpectedDeliveryDate] = useState(
+  const [expectedDeliveryDate, setExpectedDeliveryDate] = useState(() =>
     new Date(Date.now() + 86400000 * 2).toISOString().split('T')[0]!
   )
   const [notes, setNotes] = useState('')

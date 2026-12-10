@@ -22,11 +22,6 @@ import {
   Coins,
   Receipt,
   Banknote,
-  ChevronRight,
-  Filter,
-  CheckCircle2,
-  ArrowRight,
-  Sliders,
   Sparkles,
 } from 'lucide-react'
 import { listLookup } from '../services/masterData'
@@ -136,12 +131,7 @@ export const GeneralLedgerPage: React.FC = () => {
 
   const { data: accountSummaries = [], isLoading: loadingSummaries } = useQuery({
     queryKey: ['general-ledger-summaries', dateFrom, dateTo, selectedBranchId],
-    queryFn: () =>
-      fetchLedgerSummaryByAccount(
-        dateFrom,
-        dateTo,
-        selectedBranchId === 'all' ? undefined : selectedBranchId
-      ),
+    queryFn: () => fetchLedgerSummaryByAccount(dateFrom, dateTo),
     enabled: activeTab === 'accounts',
   })
 
@@ -156,7 +146,7 @@ export const GeneralLedgerPage: React.FC = () => {
 
   // Reset page on search/filter changes
   React.useEffect(() => {
-    setPage(1)
+    void Promise.resolve().then(() => setPage(1))
   }, [selectedAccountId, selectedBranchId, selectedEntryType, search, dateFrom, dateTo])
 
   // ── Print Voucher Handler ──────────────────────────────────────────────────
@@ -180,6 +170,8 @@ export const GeneralLedgerPage: React.FC = () => {
         return <span className="px-2 py-0.5 text-[10px] rounded-md font-bold uppercase tracking-wider bg-[#261538] text-[#c084fc] border border-[#581c87]">Supplier Pmt</span>
       case 'journal':
         return <span className="px-2 py-0.5 text-[10px] rounded-md font-bold uppercase tracking-wider bg-[#1b1e38] text-[#818cf8] border border-[#3730a3]">Journal Voucher</span>
+      case 'inventory':
+        return <span className="px-2 py-0.5 text-[10px] rounded-md font-bold uppercase tracking-wider bg-[#0b2733] text-[#67e8f9] border border-[#155e75]">Inventory</span>
       case 'expense':
         return <span className="px-2 py-0.5 text-[10px] rounded-md font-bold uppercase tracking-wider bg-[#3b1219] text-[#fb7185] border border-[#881337]">Direct Expense</span>
       case 'petty_cash':
@@ -468,6 +460,7 @@ export const GeneralLedgerPage: React.FC = () => {
               <option value="vendor_payment">Supplier Payment</option>
               <option value="petty_cash">Petty Cash</option>
               <option value="expense">Direct Expense</option>
+              <option value="inventory">Inventory</option>
               <option value="journal">Journal Voucher</option>
               <option value="reversal">Reversal</option>
             </select>

@@ -135,6 +135,9 @@ export interface BranchTransferShipment {
   tracking_number?: string | null
   notes?: string | null
   inventory_document_id?: string | null
+  cancelled_at?: string | null
+  cancelled_by?: string | null
+  cancel_reason?: string | null
   created_at: string
   updated_at: string
   // Joins
@@ -161,6 +164,9 @@ export interface BranchTransferShipmentItem {
   unit_cost: number
   discrepancy_quantity?: number
   discrepancy_reason?: string | null
+  discrepancy_resolution?: 'write_off' | 'return_to_source' | null
+  discrepancy_resolved_at?: string | null
+  discrepancy_resolved_by?: string | null
   variant?: {
     id: string
     variant_name: string
@@ -172,6 +178,33 @@ export interface BranchTransferShipmentItem {
       product_code: string
     }
   }
+}
+
+export interface InTransitStockRow {
+  shipment_id: string
+  company_id: string
+  transfer_number: string
+  shipment_status: TransferShipmentStatus
+  dispatched_at: string
+  source_branch_id: string
+  source_branch_name: string
+  source_warehouse_id: string
+  source_location_id: string
+  destination_branch_id: string
+  destination_branch_name: string
+  destination_warehouse_id: string
+  destination_location_id: string
+  product_id: string
+  product_variant_id: string
+  product_code: string
+  product_name: string
+  variant_name: string
+  sku: string
+  dispatched_quantity: number
+  received_quantity: number
+  in_transit_quantity: number
+  unit_cost: number | null
+  total_value: number | null
 }
 
 export interface CustomerOrderFilterState {

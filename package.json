@@ -8,7 +8,10 @@
     "lint": "eslint .",
     "preview": "vite preview",
     "verify:ui": "node scripts/verify-ui.mjs",
-    "verify:ledger": "node --experimental-strip-types scripts/verify-ledger-cycle.ts"
+    "verify:ledger": "node --experimental-strip-types scripts/verify-ledger-cycle.ts",
+    "verify:permissions": "node scripts/verify-permissions.mjs",
+    "verify:schema": "node scripts/verify-schema-refs.mjs",
+    "test:db": "bash scripts/test-db.sh"
   },
   "keywords": [],
   "author": "",

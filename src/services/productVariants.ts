@@ -25,7 +25,7 @@ export async function listProductVariants(productId: string): Promise<ProductVar
           .eq('product_id', productId),
       ])
 
-      if (!variantsRes.error && variantsRes.data && variantsRes.data.length > 0) {
+      if (!variantsRes.error && variantsRes.data) {
         const variants = (variantsRes.data ?? []) as ProductVariant[]
         const stockMap = new Map(
           (stockRes.data ?? []).map((s: { product_variant_id: string; quantity_on_hand: number; available_quantity: number }) => [
@@ -40,8 +40,13 @@ export async function listProductVariants(productId: string): Promise<ProductVar
           available_quantity: Number(stockMap.get(v.id)?.available_quantity ?? 0),
         }))
       }
-    } catch {
-      // Fallback
+      if (variantsRes.error) {
+        console.error('listProductVariants failed:', variantsRes.error)
+        throw new Error(variantsRes.error.message)
+      }
+    } catch (err) {
+      console.error('listProductVariants error:', err)
+      throw err
     }
   }
 

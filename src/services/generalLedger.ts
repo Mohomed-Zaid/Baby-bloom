@@ -1,6 +1,7 @@
 import { requireSupabase } from './client'
 import { isBackendOffline } from '../lib/supabase'
 import { currentCompanyId } from './masterData'
+import { findAccount } from '../lib/coaLookup'
 import { getStoredChartAccountsList } from './chartOfAccounts'
 import { getStoredInvoices, getStoredCustomerReceipts } from './sales'
 import { getAllLocalPurchases, getStoredSupplierPayments } from './purchasing'
@@ -72,7 +73,7 @@ export interface AccountLedgerSummaryItem {
 const GL_STORAGE_KEY = 'bb_general_ledger_entries_v1'
 
 // ── Realistic Seed General Ledger Double-Entry Dataset ────────────────────────
-const DEFAULT_GL_ENTRIES: Array<{
+export interface StoredGlEntry {
   id: string
   entry_date: string
   entry_type: string
@@ -90,7 +91,9 @@ const DEFAULT_GL_ENTRIES: Array<{
   credit: number
   narration: string
   created_at: string
-}> = [
+}
+
+export const DEFAULT_GL_ENTRIES: StoredGlEntry[] = [
   // 1. Sales & Revenue Transactions
   {
     id: 'gl-001',
@@ -176,7 +179,7 @@ const DEFAULT_GL_ENTRIES: Array<{
     id: 'gl-005',
     entry_date: '2026-10-08',
     entry_type: 'purchases',
-    reference_type: 'purchase_order',
+    reference_type: 'purchase',
     reference_id: 'pur-001',
     reference_number: 'PUR-2026-0081',
     account_id: 'coa-1300',
@@ -195,7 +198,7 @@ const DEFAULT_GL_ENTRIES: Array<{
     id: 'gl-006',
     entry_date: '2026-10-08',
     entry_type: 'purchases',
-    reference_type: 'purchase_order',
+    reference_type: 'purchase',
     reference_id: 'pur-001',
     reference_number: 'PUR-2026-0081',
     account_id: 'coa-2000',
@@ -296,7 +299,7 @@ const DEFAULT_GL_ENTRIES: Array<{
     id: 'gl-011',
     entry_date: '2026-10-22',
     entry_type: 'petty_cash',
-    reference_type: 'replenishment',
+    reference_type: 'petty_cash',
     reference_id: 'rep-002',
     reference_number: 'REP-2026-0041',
     account_id: 'coa-1010',
@@ -315,7 +318,7 @@ const DEFAULT_GL_ENTRIES: Array<{
     id: 'gl-012',
     entry_date: '2026-10-22',
     entry_type: 'petty_cash',
-    reference_type: 'replenishment',
+    reference_type: 'petty_cash',
     reference_id: 'rep-002',
     reference_number: 'REP-2026-0041',
     account_id: 'coa-1020',
@@ -335,8 +338,8 @@ const DEFAULT_GL_ENTRIES: Array<{
   {
     id: 'gl-013',
     entry_date: '2026-10-24',
-    entry_type: 'expense',
-    reference_type: 'petty_cash_voucher',
+    entry_type: 'petty_cash',
+    reference_type: 'petty_cash',
     reference_id: 'pcv-001',
     reference_number: 'PCV-2026-0082',
     account_id: 'coa-6110',
@@ -354,8 +357,8 @@ const DEFAULT_GL_ENTRIES: Array<{
   {
     id: 'gl-014',
     entry_date: '2026-10-24',
-    entry_type: 'expense',
-    reference_type: 'petty_cash_voucher',
+    entry_type: 'petty_cash',
+    reference_type: 'petty_cash',
     reference_id: 'pcv-001',
     reference_number: 'PCV-2026-0082',
     account_id: 'coa-1010',
@@ -376,7 +379,7 @@ const DEFAULT_GL_ENTRIES: Array<{
     id: 'gl-015',
     entry_date: '2026-10-25',
     entry_type: 'expense',
-    reference_type: 'direct_payment',
+    reference_type: 'income_expense',
     reference_id: 'exp-001',
     reference_number: 'EXP-2026-0044',
     account_id: 'coa-6010',
@@ -395,7 +398,7 @@ const DEFAULT_GL_ENTRIES: Array<{
     id: 'gl-016',
     entry_date: '2026-10-25',
     entry_type: 'expense',
-    reference_type: 'direct_payment',
+    reference_type: 'income_expense',
     reference_id: 'exp-001',
     reference_number: 'EXP-2026-0044',
     account_id: 'coa-1020',
@@ -416,7 +419,7 @@ const DEFAULT_GL_ENTRIES: Array<{
     id: 'gl-017',
     entry_date: '2026-10-28',
     entry_type: 'journal',
-    reference_type: 'journal_entry',
+    reference_type: 'manual_journal',
     reference_id: 'jv-001',
     reference_number: 'JV-2026-0008',
     account_id: 'coa-6020',
@@ -435,7 +438,7 @@ const DEFAULT_GL_ENTRIES: Array<{
     id: 'gl-018',
     entry_date: '2026-10-28',
     entry_type: 'journal',
-    reference_type: 'journal_entry',
+    reference_type: 'manual_journal',
     reference_id: 'jv-001',
     reference_number: 'JV-2026-0008',
     account_id: 'coa-1020',
@@ -456,7 +459,7 @@ const DEFAULT_GL_ENTRIES: Array<{
     id: 'gl-019',
     entry_date: '2026-10-30',
     entry_type: 'expense',
-    reference_type: 'direct_payment',
+    reference_type: 'income_expense',
     reference_id: 'exp-002',
     reference_number: 'EXP-2026-0049',
     account_id: 'coa-6030',
@@ -475,7 +478,7 @@ const DEFAULT_GL_ENTRIES: Array<{
     id: 'gl-020',
     entry_date: '2026-10-30',
     entry_type: 'expense',
-    reference_type: 'direct_payment',
+    reference_type: 'income_expense',
     reference_id: 'exp-002',
     reference_number: 'EXP-2026-0049',
     account_id: 'coa-1020',
@@ -492,13 +495,14 @@ const DEFAULT_GL_ENTRIES: Array<{
   },
 ]
 
-export function getStoredGlEntries(): typeof DEFAULT_GL_ENTRIES {
+export function getStoredGlEntries(): StoredGlEntry[] {
   try {
     const raw = localStorage.getItem(GL_STORAGE_KEY)
     if (!raw) return []
     const parsed = JSON.parse(raw)
     return Array.isArray(parsed) ? parsed : []
-  } catch {
+  } catch (err) {
+    console.error('Failed to read stored GL entries:', err)
     return []
   }
 }
@@ -507,18 +511,23 @@ function resolveCoa(
   accounts: ChartOfAccount[],
   preferredCodes: string[],
   fallbackType: ChartOfAccount['account_type'],
-  fallbackName: string
+  fallbackName: string,
+  nameIncludes: string[] = []
 ): { id: string; code: string; name: string; type: string; normal: 'debit' | 'credit' } {
-  for (const code of preferredCodes) {
-    const found = accounts.find((a) => a.account_code === code)
-    if (found) {
-      return {
-        id: found.id,
-        code: found.account_code || code,
-        name: found.account_name || fallbackName,
-        type: found.account_type,
-        normal: (found.normal_balance as 'debit' | 'credit') || (fallbackType === 'asset' || fallbackType === 'expense' ? 'debit' : 'credit'),
-      }
+  const found = findAccount(accounts, {
+    codes: preferredCodes,
+    nameIncludes,
+    accountTypes: [fallbackType],
+  })
+  if (found) {
+    return {
+      id: found.id,
+      code: found.account_code || preferredCodes[0] || '0000',
+      name: found.account_name || fallbackName,
+      type: found.account_type,
+      normal:
+        (found.normal_balance as 'debit' | 'credit') ||
+        (fallbackType === 'asset' || fallbackType === 'expense' || fallbackType === 'cost_of_sales' ? 'debit' : 'credit'),
     }
   }
   const byType = accounts.find((a) => a.account_type === fallbackType)
@@ -540,8 +549,8 @@ function resolveCoa(
   }
 }
 
-function buildLiveDoubleEntryGlLines(accounts: ChartOfAccount[]): typeof DEFAULT_GL_ENTRIES {
-  const lines: typeof DEFAULT_GL_ENTRIES = [...getStoredGlEntries()]
+function buildLiveDoubleEntryGlLines(accounts: ChartOfAccount[]): StoredGlEntry[] {
+  const lines: StoredGlEntry[] = [...getStoredGlEntries()]
   const seen = new Set(lines.map((l) => l.id))
 
   const cashAcc = resolveCoa(accounts, ['1000', '1010'], 'asset', 'Cash in Hand')
@@ -554,7 +563,7 @@ function buildLiveDoubleEntryGlLines(accounts: ChartOfAccount[]): typeof DEFAULT
   const incAcc = resolveCoa(accounts, ['4100', '4000'], 'income', 'Other Income')
   const expAcc = resolveCoa(accounts, ['6000', '6100'], 'expense', 'Operating Expenses')
 
-  const pushLine = (entry: typeof DEFAULT_GL_ENTRIES[number]) => {
+  const pushLine = (entry: StoredGlEntry) => {
     if (!seen.has(entry.id)) {
       seen.add(entry.id)
       lines.push(entry)
@@ -640,7 +649,9 @@ function buildLiveDoubleEntryGlLines(accounts: ChartOfAccount[]): typeof DEFAULT
         })
       }
     }
-  } catch {}
+  } catch (err) {
+    console.warn('Could not build GL lines from invoices:', err)
+  }
 
   // 2. Posted Purchases / GRNs (Dr Inventory Asset, Cr Cash & Accounts Payable)
   try {
@@ -659,7 +670,7 @@ function buildLiveDoubleEntryGlLines(accounts: ChartOfAccount[]): typeof DEFAULT
         pushLine({
           id: `gl-pur-dr-inv-${hdr.id}`,
           entry_date: dt,
-          entry_type: 'purchase',
+          entry_type: 'purchases',
           reference_type: 'purchase',
           reference_id: hdr.id,
           reference_number: hdr.purchase_number,
@@ -680,7 +691,7 @@ function buildLiveDoubleEntryGlLines(accounts: ChartOfAccount[]): typeof DEFAULT
         pushLine({
           id: `gl-pur-cr-cash-${hdr.id}`,
           entry_date: dt,
-          entry_type: 'purchase',
+          entry_type: 'purchases',
           reference_type: 'purchase',
           reference_id: hdr.id,
           reference_number: hdr.purchase_number,
@@ -701,7 +712,7 @@ function buildLiveDoubleEntryGlLines(accounts: ChartOfAccount[]): typeof DEFAULT
         pushLine({
           id: `gl-pur-cr-ap-${hdr.id}`,
           entry_date: dt,
-          entry_type: 'purchase',
+          entry_type: 'purchases',
           reference_type: 'purchase',
           reference_id: hdr.id,
           reference_number: hdr.purchase_number,
@@ -719,7 +730,9 @@ function buildLiveDoubleEntryGlLines(accounts: ChartOfAccount[]): typeof DEFAULT
         })
       }
     }
-  } catch {}
+  } catch (err) {
+    console.warn('Could not build GL lines from purchases:', err)
+  }
 
   // 3. Customer Receipts (Dr Cash/Bank, Cr Accounts Receivable)
   try {
@@ -734,7 +747,7 @@ function buildLiveDoubleEntryGlLines(accounts: ChartOfAccount[]): typeof DEFAULT
       pushLine({
         id: `gl-rec-dr-${rec.id}`,
         entry_date: dt,
-        entry_type: 'receipt',
+        entry_type: 'customer_payment',
         reference_type: 'customer_receipt',
         reference_id: rec.id,
         reference_number: rec.receipt_number,
@@ -753,7 +766,7 @@ function buildLiveDoubleEntryGlLines(accounts: ChartOfAccount[]): typeof DEFAULT
       pushLine({
         id: `gl-rec-cr-${rec.id}`,
         entry_date: dt,
-        entry_type: 'receipt',
+        entry_type: 'customer_payment',
         reference_type: 'customer_receipt',
         reference_id: rec.id,
         reference_number: rec.receipt_number,
@@ -770,7 +783,9 @@ function buildLiveDoubleEntryGlLines(accounts: ChartOfAccount[]): typeof DEFAULT
         created_at: ts,
       })
     }
-  } catch {}
+  } catch (err) {
+    console.warn('Could not build GL lines from customer receipts:', err)
+  }
 
   // 4. Supplier Payments (Dr Accounts Payable, Cr Cash/Bank)
   try {
@@ -821,7 +836,9 @@ function buildLiveDoubleEntryGlLines(accounts: ChartOfAccount[]): typeof DEFAULT
         created_at: ts,
       })
     }
-  } catch {}
+  } catch (err) {
+    console.warn('Could not build GL lines from supplier payments:', err)
+  }
 
   // 5. Posted Petty Cash Vouchers & Imprest Replenishments
   try {
@@ -916,7 +933,9 @@ function buildLiveDoubleEntryGlLines(accounts: ChartOfAccount[]): typeof DEFAULT
         created_at: ts,
       })
     }
-  } catch {}
+  } catch (err) {
+    console.warn('Could not build GL lines from petty cash:', err)
+  }
 
   // 6. Direct Income & Expenses (localStorage vouchers)
   try {
@@ -924,7 +943,21 @@ function buildLiveDoubleEntryGlLines(accounts: ChartOfAccount[]): typeof DEFAULT
     if (rawDirect) {
       const parsed = JSON.parse(rawDirect)
       if (Array.isArray(parsed)) {
-        parsed.forEach((v: any, idx: number) => {
+        parsed.forEach((v: {
+          id?: string
+          entry_date?: string
+          date?: string
+          amount?: number
+          voucher_type?: string
+          type?: string
+          payment_method?: string
+          voucher_number?: string
+          branch_id?: string
+          branch_name?: string
+          description?: string
+          category?: string
+          created_at?: string
+        }, idx: number) => {
           const dt = (v.entry_date || v.date || new Date().toISOString()).slice(0, 10)
           const amt = Number(v.amount || 0)
           if (amt <= 0) return
@@ -974,12 +1007,14 @@ function buildLiveDoubleEntryGlLines(accounts: ChartOfAccount[]): typeof DEFAULT
         })
       }
     }
-  } catch {}
+  } catch (err) {
+    console.warn('Could not build GL lines from direct vouchers:', err)
+  }
 
   return lines
 }
 
-export function saveStoredGlEntries(entries: typeof DEFAULT_GL_ENTRIES): void {
+export function saveStoredGlEntries(entries: StoredGlEntry[]): void {
   try {
     localStorage.setItem(GL_STORAGE_KEY, JSON.stringify(entries))
   } catch (err) {
@@ -1000,18 +1035,20 @@ export async function fetchAccountsForLedger(): Promise<ChartOfAccount[]> {
 
     const { data, error } = await supabase
       .from('chart_of_accounts')
-      .select('id, company_id, account_code, account_name, account_type, subtype, normal_balance, is_control_account, is_active, created_at, updated_at')
+      .select('id, company_id, account_code, account_name, account_type, normal_balance, is_control_account, is_active, created_at, updated_at')
       .eq('company_id', companyId)
       .eq('is_active', true)
       .order('account_code', { ascending: true })
 
-    if (error || !data || data.length === 0) {
-      return localList as unknown as ChartOfAccount[]
+    if (error) {
+      console.error('Failed to fetch chart_of_accounts for general ledger:', error)
+      throw error
     }
 
     return (data || []) as ChartOfAccount[]
-  } catch {
-    return localList as unknown as ChartOfAccount[]
+  } catch (err) {
+    console.error('fetchAccountsForLedger error:', err)
+    throw err
   }
 }
 
@@ -1063,8 +1100,9 @@ export async function fetchGeneralLedgerReport(
 
       const { data: openingData, error: openingErr } = await openingQuery
       if (!openingErr && openingData) {
-        const sumDebit = (openingData as any[]).reduce((acc, row) => acc + (Number(row.debit_amount) || 0), 0)
-        const sumCredit = (openingData as any[]).reduce((acc, row) => acc + (Number(row.credit_amount) || 0), 0)
+        const typedOpening = openingData as unknown as Array<{ debit_amount?: number | null; credit_amount?: number | null }>
+        const sumDebit = typedOpening.reduce((acc, row) => acc + (Number(row.debit_amount) || 0), 0)
+        const sumCredit = typedOpening.reduce((acc, row) => acc + (Number(row.credit_amount) || 0), 0)
         openingBalance = selectedAccount.normal_balance === 'debit'
           ? sumDebit - sumCredit
           : sumCredit - sumDebit
@@ -1092,12 +1130,27 @@ export async function fetchGeneralLedgerReport(
     }
 
     const { data: glEntries, error: glErr } = await glQuery
-    if (glErr || !glEntries || glEntries.length === 0) {
-      return computeReportFromStored(params, selectedAccount, accountMap, dateFrom, dateTo)
+    if (glErr) {
+      console.error('Failed to fetch general_ledger_entries:', glErr)
+      throw glErr
     }
 
     // Build merged lines
-    const mergedLines: GeneralLedgerLine[] = (glEntries || []).map((row: any) => {
+    const mergedLines: GeneralLedgerLine[] = ((glEntries || []) as unknown as Array<{
+      id: string
+      entry_date: string
+      entry_type: string
+      reference_type: string
+      reference_id: string
+      reference_number?: string | null
+      account_id: string
+      branch_id: string
+      debit_amount?: number | null
+      credit_amount?: number | null
+      narration?: string | null
+      created_at: string
+      created_by?: string | null
+    }>).map((row) => {
       const acc = accountMap.get(row.account_id)
       return {
         id: row.id,
@@ -1122,8 +1175,9 @@ export async function fetchGeneralLedgerReport(
     })
 
     return finalizeReport(mergedLines, openingBalance, selectedAccount, dateFrom, dateTo, params.search)
-  } catch {
-    return computeReportFromStored(params, selectedAccount, accountMap, dateFrom, dateTo)
+  } catch (err) {
+    console.error('fetchGeneralLedgerReport error:', err)
+    throw err
   }
 }
 
@@ -1261,8 +1315,7 @@ function finalizeReport(
 // ── 3. Fetch Overview Summary by Account ──────────────────────────────────────
 export async function fetchLedgerSummaryByAccount(
   dateFrom: string,
-  dateTo: string,
-  _branchId?: string
+  dateTo: string
 ): Promise<AccountLedgerSummaryItem[]> {
   const accounts = await fetchAccountsForLedger()
   const stored = buildLiveDoubleEntryGlLines(accounts)

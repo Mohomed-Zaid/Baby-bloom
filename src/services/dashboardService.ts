@@ -3,7 +3,8 @@ import { currentCompanyId } from './masterData'
 import { isBackendOffline } from '../lib/supabase'
 import { colomboNow, formatBusinessDate } from '../lib/dates'
 import { fetchCheques } from './bankingService'
-import { getStoredInvoices } from './sales'
+import { getStoredInvoices, listInvoices, listSalesReturns } from './sales'
+import { listPurchases, listReturns } from './purchasing'
 import { getStoredStaffList } from './staffService'
 
 export interface UpcomingPayableCheque {
@@ -437,5 +438,210 @@ export async function fetchCashierCommissionSummary(params: {
     displayName: params.displayName,
     branchId: params.branchId,
     commissionRate,
+  })
+}
+
+export interface SalesProfitMonthPoint {
+  monthKey: string // YYYY-MM
+  label: string // Jan .. Dec
+  fullLabel: string // e.g. Apr 2026
+  sales: number
+  purchase: number
+  profit: number
+  profitPlot: number
+}
+
+export interface SalesProfitChartData {
+  months: SalesProfitMonthPoint[]
+  currentMonthLabel: string
+  currentMonthSales: number
+  currentMonthPurchase: number
+  currentMonthProfit: number
+  profitPercentage: number
+}
+
+const SHORT_MONTH_LABELS = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sept',
+  'Oct',
+  'Nov',
+  'Dec',
+] as const
+
+const isExcludedDocStatus = (status?: string | null, reversalOfId?: string | null): boolean => {
+  if (reversalOfId) return true
+  const s = String(status || '').toLowerCase()
+  return s === 'draft' || s === 'cancelled' || s === 'void' || s === 'rejected' || s === 'reversed'
+}
+
+const extractMonthKey = (rawDate?: string | null): string => {
+  if (!rawDate) return ''
+  const trimmed = rawDate.trim()
+  if (/^\d{4}-\d{2}/.test(trimmed)) return trimmed.slice(0, 7)
+  const formatted = formatBusinessDate(trimmed, 'YYYY-MM-DD')
+  return /^\d{4}-\d{2}/.test(formatted) ? formatted.slice(0, 7) : ''
+}
+
+export function computeSalesAndProfitChartData(params: {
+  invoices: Array<{
+    invoice_date?: string | null
+    grand_total?: number | null
+    status?: string | null
+    reversal_of_id?: string | null
+    branch_id?: string | null
+  }>
+  salesReturns?: Array<{
+    return_date?: string | null
+    grand_total?: number | null
+    status?: string | null
+    reversal_of_id?: string | null
+    branch_id?: string | null
+  }>
+  purchases: Array<{
+    purchase_date?: string | null
+    grand_total?: number | null
+    status?: string | null
+    reversal_of_id?: string | null
+    branch_id?: string | null
+  }>
+  purchaseReturns?: Array<{
+    return_date?: string | null
+    grand_total?: number | null
+    status?: string | null
+    reversal_of_id?: string | null
+    branch_id?: string | null
+  }>
+  branchId?: string | null
+  referenceDate?: ReturnType<typeof colomboNow>
+}): SalesProfitChartData {
+  const now = params.referenceDate ?? colomboNow()
+  const branchScope = params.branchId && params.branchId !== 'all' ? params.branchId : null
+
+  // Build rolling last 12 months ending in the current business month
+  const buckets = new Map<string, { label: string; fullLabel: string; sales: number; purchase: number }>()
+  const orderedKeys: string[] = []
+
+  for (let offset = 11; offset >= 0; offset--) {
+    const cursor = now.startOf('month').subtract(offset, 'month')
+    const key = cursor.format('YYYY-MM')
+    const monthIdx = cursor.month()
+    const label = SHORT_MONTH_LABELS[monthIdx] ?? cursor.format('MMM')
+    const fullLabel = `${label} ${cursor.year()}`
+    orderedKeys.push(key)
+    buckets.set(key, { label, fullLabel, sales: 0, purchase: 0 })
+  }
+
+  for (const inv of params.invoices) {
+    if (isExcludedDocStatus(inv.status, inv.reversal_of_id)) continue
+    if (branchScope && inv.branch_id && inv.branch_id !== branchScope) continue
+    const key = extractMonthKey(inv.invoice_date)
+    const bucket = buckets.get(key)
+    if (bucket) {
+      bucket.sales += Math.max(0, Number(inv.grand_total || 0))
+    }
+  }
+
+  for (const ret of params.salesReturns ?? []) {
+    if (isExcludedDocStatus(ret.status, ret.reversal_of_id)) continue
+    if (branchScope && ret.branch_id && ret.branch_id !== branchScope) continue
+    const key = extractMonthKey(ret.return_date)
+    const bucket = buckets.get(key)
+    if (bucket) {
+      bucket.sales = Math.max(0, bucket.sales - Math.max(0, Number(ret.grand_total || 0)))
+    }
+  }
+
+  for (const pur of params.purchases) {
+    if (isExcludedDocStatus(pur.status, pur.reversal_of_id)) continue
+    if (branchScope && pur.branch_id && pur.branch_id !== branchScope) continue
+    const key = extractMonthKey(pur.purchase_date)
+    const bucket = buckets.get(key)
+    if (bucket) {
+      bucket.purchase += Math.max(0, Number(pur.grand_total || 0))
+    }
+  }
+
+  for (const pret of params.purchaseReturns ?? []) {
+    if (isExcludedDocStatus(pret.status, pret.reversal_of_id)) continue
+    if (branchScope && pret.branch_id && pret.branch_id !== branchScope) continue
+    const key = extractMonthKey(pret.return_date)
+    const bucket = buckets.get(key)
+    if (bucket) {
+      bucket.purchase = Math.max(0, bucket.purchase - Math.max(0, Number(pret.grand_total || 0)))
+    }
+  }
+
+  const months: SalesProfitMonthPoint[] = orderedKeys.map((monthKey) => {
+    const b = buckets.get(monthKey)!
+    const sales = roundMoney(b.sales)
+    const purchase = roundMoney(b.purchase)
+    const profit = roundMoney(sales - purchase)
+    return {
+      monthKey,
+      label: b.label,
+      fullLabel: b.fullLabel,
+      sales,
+      purchase,
+      profit,
+      profitPlot: Math.max(0, profit),
+    }
+  })
+
+  const currentMonth = months[months.length - 1]
+  const currentMonthSales = currentMonth?.sales ?? 0
+  const currentMonthPurchase = currentMonth?.purchase ?? 0
+  const currentMonthProfit = currentMonth?.profit ?? 0
+  const profitPercentage =
+    currentMonthSales > 0 ? roundMoney((currentMonthProfit / currentMonthSales) * 100) : 0
+
+  return {
+    months,
+    currentMonthLabel: currentMonth?.fullLabel ?? now.format('MMM YYYY'),
+    currentMonthSales,
+    currentMonthPurchase,
+    currentMonthProfit,
+    profitPercentage,
+  }
+}
+
+export async function fetchSalesAndProfitChartData(branchId?: string): Promise<SalesProfitChartData> {
+  const now = colomboNow()
+  const dateFrom = now.startOf('month').subtract(11, 'month').format('YYYY-MM-DD')
+  const dateTo = now.endOf('month').format('YYYY-MM-DD')
+  const scopedBranch = branchId && branchId !== 'all' ? branchId : undefined
+
+  const [invoicesRes, salesReturnsRes, purchasesRes, purchaseReturnsRes] = await Promise.all([
+    listInvoices({ page: 1, pageSize: 1000, status: 'posted', branchId: scopedBranch, dateFrom, dateTo }).catch(() => ({
+      rows: [],
+      count: 0,
+    })),
+    listSalesReturns({ page: 1, pageSize: 500, branchId: scopedBranch, dateFrom, dateTo }).catch(() => ({
+      rows: [],
+      count: 0,
+    })),
+    listPurchases({ page: 1, pageSize: 1000, status: 'posted', branchId: scopedBranch, dateFrom, dateTo }).catch(() => ({
+      rows: [],
+      count: 0,
+    })),
+    listReturns({ page: 1, pageSize: 500, branchId: scopedBranch }).catch(() => ({
+      rows: [],
+      count: 0,
+    })),
+  ])
+
+  return computeSalesAndProfitChartData({
+    invoices: invoicesRes.rows,
+    salesReturns: salesReturnsRes.rows,
+    purchases: purchasesRes.rows,
+    purchaseReturns: purchaseReturnsRes.rows,
+    branchId: scopedBranch,
+    referenceDate: now,
   })
 }

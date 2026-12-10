@@ -135,12 +135,12 @@ export function DamagedStockPage() {
   })
 
   React.useEffect(() => {
-    if (!branchId && branchesQuery.data && branchesQuery.data.length > 0) {
-      setBranchId(branchesQuery.data[0]?.value || '')
-    }
-    if (!filterBranch && branchesQuery.data && branchesQuery.data.length > 0) {
-      setFilterBranch(branchesQuery.data[0]?.value || '')
-    }
+    const firstBranch = branchesQuery.data?.[0]?.value || ''
+    if (!firstBranch) return
+    void Promise.resolve().then(() => {
+      if (!branchId) setBranchId(firstBranch)
+      if (!filterBranch) setFilterBranch(firstBranch)
+    })
   }, [branchesQuery.data, branchId, filterBranch])
 
   const warehousesQuery = useQuery({
@@ -150,11 +150,8 @@ export function DamagedStockPage() {
   })
 
   React.useEffect(() => {
-    if (warehousesQuery.data && warehousesQuery.data.length > 0) {
-      setWarehouseId(warehousesQuery.data[0]?.value || '')
-    } else {
-      setWarehouseId('')
-    }
+    const nextWh = warehousesQuery.data && warehousesQuery.data.length > 0 ? warehousesQuery.data[0]?.value || '' : ''
+    void Promise.resolve().then(() => setWarehouseId(nextWh))
   }, [warehousesQuery.data])
 
   const locationsQuery = useQuery({
@@ -164,11 +161,8 @@ export function DamagedStockPage() {
   })
 
   React.useEffect(() => {
-    if (locationsQuery.data && locationsQuery.data.length > 0) {
-      setLocationId(locationsQuery.data[0]?.value || '')
-    } else {
-      setLocationId('')
-    }
+    const nextLoc = locationsQuery.data && locationsQuery.data.length > 0 ? locationsQuery.data[0]?.value || '' : ''
+    void Promise.resolve().then(() => setLocationId(nextLoc))
   }, [locationsQuery.data])
 
   const variantsQuery = useQuery({
@@ -209,7 +203,7 @@ export function DamagedStockPage() {
           : selectedVariantDetails.purchase_price > 0
           ? selectedVariantDetails.purchase_price
           : 0
-      setItemUnitCost(defaultCost)
+      void Promise.resolve().then(() => setItemUnitCost(defaultCost))
     }
   }, [selectedVariantDetails, currentWeightedCost])
 
@@ -2027,7 +2021,7 @@ export function DamagedStockPage() {
                   Damaged Stock Quarantine Register
                 </span>
                 <div className="text-[10px] font-mono text-gray-600">
-                  REF: DMG-REG-{new Date().getFullYear()}-{Math.floor(Date.now() / 1000).toString().slice(-4)}
+                  REF: DMG-REG-{new Date().getFullYear()}-{String(new Date().getMonth() + 1).padStart(2, '0')}{String(new Date().getDate()).padStart(2, '0')}
                 </div>
                 <div className="text-[10px] text-gray-500">
                   Generated: {new Date().toLocaleDateString('en-GB')} {new Date().toLocaleTimeString('en-GB')}

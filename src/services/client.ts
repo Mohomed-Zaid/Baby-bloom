@@ -6,6 +6,42 @@ export function requireSupabase() {
   return supabase
 }
 
+type LooseResult<T = unknown> = Promise<{ data: T; error: { message: string } | null; count?: number | null }>
+
+export interface LooseTableQuery
+  extends PromiseLike<{ data: Array<Record<string, unknown>> | null; error: { message: string } | null; count?: number | null }> {
+  select: (columns?: string, opts?: { count?: 'exact' | 'planned' | 'estimated'; head?: boolean }) => LooseTableQuery
+  insert: (values: Record<string, unknown> | Array<Record<string, unknown>>, opts?: Record<string, unknown>) => LooseTableQuery
+  update: (values: Record<string, unknown>, opts?: Record<string, unknown>) => LooseTableQuery
+  upsert: (values: Record<string, unknown> | Array<Record<string, unknown>>, opts?: Record<string, unknown>) => LooseTableQuery
+  delete: () => LooseTableQuery
+  eq: (column: string, value: unknown) => LooseTableQuery
+  neq: (column: string, value: unknown) => LooseTableQuery
+  gt: (column: string, value: unknown) => LooseTableQuery
+  gte: (column: string, value: unknown) => LooseTableQuery
+  lt: (column: string, value: unknown) => LooseTableQuery
+  lte: (column: string, value: unknown) => LooseTableQuery
+  in: (column: string, values: unknown[]) => LooseTableQuery
+  is: (column: string, value: null | boolean) => LooseTableQuery
+  ilike: (column: string, pattern: string) => LooseTableQuery
+  or: (filters: string) => LooseTableQuery
+  order: (column: string, opts?: { ascending?: boolean }) => LooseTableQuery
+  range: (from: number, to: number) => LooseTableQuery
+  limit: (count: number) => LooseTableQuery
+  single: () => LooseResult<Record<string, unknown> | null>
+  maybeSingle: () => LooseResult<Record<string, unknown> | null>
+}
+
+export function requireUntypedDb() {
+  const client = requireSupabase()
+  return {
+    auth: client.auth,
+    from: (table: string) => client.from(table as 'customers') as unknown as LooseTableQuery,
+    rpc: (fn: string, args?: Record<string, unknown>) =>
+      (client.rpc as unknown as (f: string, a?: Record<string, unknown>) => LooseResult)(fn, args),
+  }
+}
+
 export function throwOnError(error: { message: string } | null): void {
   if (error) throw new Error(error.message)
 }

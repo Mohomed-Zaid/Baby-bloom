@@ -121,7 +121,7 @@ function getMockMasterPage(options: ListOptions): PageResult {
   return { rows: list, count: list.length }
 }
 
-function getMockLookup(tableName: MasterTable, _labelField = 'name') {
+function getMockLookup(tableName: MasterTable) {
   if (tableName === 'branches') {
     return MOCK_BRANCHES.map((b) => ({ value: b.id, label: b.name }))
   }
@@ -285,8 +285,8 @@ export async function createMasterRecord(tableName: MasterTable, values: Record<
     const account = await createChartAccount({
       account_code: String(values.account_code || ''),
       account_name: String(values.account_name || ''),
-      account_type: (values.account_type || 'expense') as any,
-      normal_balance: (values.normal_balance || 'debit') as any,
+      account_type: (values.account_type || 'expense') as Parameters<typeof createChartAccount>[0]['account_type'],
+      normal_balance: (values.normal_balance || 'debit') as 'debit' | 'credit',
       parent_account_id: values.parent_account_id ? String(values.parent_account_id) : undefined,
       is_control_account: Boolean(values.is_control_account),
       is_system_account: Boolean(values.is_system_account),
@@ -298,11 +298,11 @@ export async function createMasterRecord(tableName: MasterTable, values: Record<
   if (tableName === 'number_sequences') {
     const seq = await createNumberSequence({
       branch_id: String(values.branch_id || 'branch-colombo'),
-      sequence_type: (values.sequence_type || 'invoice') as any,
+      sequence_type: (values.sequence_type || 'invoice') as Parameters<typeof createNumberSequence>[0]['sequence_type'],
       prefix: String(values.prefix || 'INV-'),
       next_number: Number(values.next_number || 1),
       padding_length: Number(values.padding_length || 6),
-      reset_frequency: (values.reset_frequency || 'never') as any,
+      reset_frequency: (values.reset_frequency || 'never') as Parameters<typeof createNumberSequence>[0]['reset_frequency'],
     })
     return seq.id
   }
@@ -330,7 +330,9 @@ export async function createMasterRecord(tableName: MasterTable, values: Record<
       .insert(payload as never)
       .select('id').single()
     if (!error && data) return (data as unknown as { id: string }).id
-  } catch { }
+  } catch (err) {
+    console.error(`createMasterRecord(${tableName}) failed:`, err)
+  }
   return `${tableName}-${Date.now()}`
 }
 
@@ -357,26 +359,33 @@ export async function setMasterActive(tableName: MasterTable, id: string, active
   try {
     const { error } = await table(tableName).update({ [statusField]: value } as never).eq('id', id)
     if (!error) return
-  } catch { }
+  } catch (err) {
+    console.error(`setMasterActive(${tableName}) failed:`, err)
+  }
 }
 
 export async function listLookup(tableName: MasterTable, labelField = 'name', filters: Record<string, string | boolean> = {}) {
-  if (isBackendOffline()) return getMockLookup(tableName, labelField)
+  if (isBackendOffline()) return getMockLookup(tableName)
   const session = (await requireSupabase().auth.getSession()).data.session
-  if (!session) return getMockLookup(tableName, labelField)
+  if (!session) return getMockLookup(tableName)
 
   try {
     let query = table(tableName).select(`id,${labelField}`).order(labelField).limit(500)
     for (const [column, value] of Object.entries(filters)) query = query.eq(column, value)
     const { data, error } = await query
-    if (!error && data && data.length > 0) {
+    if (!error && data) {
       return ((data ?? []) as unknown as MasterRecord[]).map((row) => ({ value: row.id, label: String(row[labelField] ?? '') }))
     }
-  } catch {
-    // fallback to mock data
+    if (error) {
+      console.error(`listLookup(${tableName}) failed:`, error)
+      return []
+    }
+  } catch (err) {
+    console.error(`listLookup(${tableName}) threw:`, err)
+    return []
   }
 
-  return getMockLookup(tableName, labelField)
+  return []
 }
 
 export async function nextMasterCode(branchId: string, sequenceType: 'customer' | 'vendor' | 'product'): Promise<string> {
@@ -386,7 +395,9 @@ export async function nextMasterCode(branchId: string, sequenceType: 'customer' 
       p_company_id: companyId, p_branch_id: branchId, p_sequence_type: sequenceType,
     })
     if (!error && typeof data === 'string') return data
-  } catch { }
+  } catch (err) {
+    console.warn(`nextMasterCode(${sequenceType}) failed:`, err)
+  }
   const prefix = sequenceType === 'customer' ? 'CUST' : sequenceType === 'vendor' ? 'VEND' : 'PRD'
   return `${prefix}-${Math.floor(1000 + Math.random() * 9000)}`
 }
@@ -409,7 +420,9 @@ export async function resolveBarcode(barcode: string) {
     if (!error && data && Array.isArray(data) && data.length > 0) {
       return data as { product_variant_id: string; product_id: string; sku: string; variant_name: string; pack_quantity: number }[]
     }
-  } catch { }
+  } catch (err) {
+    console.warn('resolveBarcode RPC failed:', err)
+  }
   const clean = barcode.trim().toLowerCase()
   const matched = MOCK_PRODUCTS.filter((p) => p.barcode === clean || p.sku.toLowerCase() === clean)
   return matched.map((p) => ({

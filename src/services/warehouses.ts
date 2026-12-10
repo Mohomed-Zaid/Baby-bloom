@@ -53,7 +53,9 @@ export function getStoredWarehousesList(): WarehouseRow[] {
       const parsed = JSON.parse(raw)
       if (Array.isArray(parsed) && parsed.length > 0) return parsed as WarehouseRow[]
     }
-  } catch { }
+  } catch (err) {
+    console.error('Failed to read stored warehouses list:', err)
+  }
 
   const defaultCompanyId = 'company-babybloom'
   const branchMap = new Map(MOCK_BRANCHES.map(b => [b.id, b.name]))
@@ -78,7 +80,9 @@ export function getStoredWarehousesList(): WarehouseRow[] {
 export function saveStoredWarehousesList(list: WarehouseRow[]) {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(list))
-  } catch { }
+  } catch (err) {
+    console.error('Failed to save stored warehouses list:', err)
+  }
 }
 
 export async function listWarehousesPaginated(params: {
@@ -129,52 +133,42 @@ export async function listWarehousesPaginated(params: {
       }
 
       const { data, error, count: dbCount } = await query
-      if (!error && data && data.length > 0) {
-        const localList = getStoredWarehousesList()
-        const dbIds = new Set(data.map((r: { id: string }) => r.id))
-        const unSyncedLocal = localList.filter((l) => !dbIds.has(l.id))
-
-        let combined = [...(data as WarehouseRow[]), ...unSyncedLocal]
-        if (params.status === 'active') combined = combined.filter((c) => c.is_active)
-        else if (params.status === 'inactive') combined = combined.filter((c) => !c.is_active)
-        if (params.branchId) combined = combined.filter((c) => c.branch_id === params.branchId)
-        if (params.search?.trim()) {
-          const q = params.search.trim().toLowerCase()
-          combined = combined.filter(
-            (c) =>
-              c.code.toLowerCase().includes(q) ||
-              c.name.toLowerCase().includes(q) ||
-              (c.address && c.address.toLowerCase().includes(q))
-          )
-        }
+      if (error) {
+        console.error('Failed to list warehouses:', error)
+        throw error
+      }
+      if (data) {
+        const rows: WarehouseRow[] = (data as WarehouseRow[]).map((row) => {
+          const branchesList = MOCK_BRANCHES
+          const branchMap = new Map<string, string>()
+          branchesList.forEach(b => branchMap.set(b.id, b.name))
+          return {
+            id: row.id,
+            company_id: row.company_id,
+            branch_id: row.branch_id,
+            code: row.code,
+            name: row.name,
+            address: row.address || null,
+            is_default: Boolean(row.is_default),
+            is_active: Boolean(row.is_active),
+            created_at: row.created_at,
+            branch_name: branchMap.get(row.branch_id) || 'All Branches',
+          }
+        })
 
         const branches = await listBranchesForWarehouse()
         const branchMap = new Map<string, string>()
         branches.forEach(b => branchMap.set(b.id, b.name))
         MOCK_BRANCHES.forEach(b => branchMap.set(b.id, b.name))
 
-        const total = Math.max(dbCount ?? 0, combined.length)
-        const from = (page - 1) * pageSize
-        const rows: WarehouseRow[] = combined.slice(from, from + pageSize).map((row) => ({
-          id: row.id,
-          company_id: row.company_id,
-          branch_id: row.branch_id,
-          code: row.code,
-          name: row.name,
-          address: row.address || null,
-          is_default: Boolean(row.is_default),
-          is_active: Boolean(row.is_active),
-          created_at: row.created_at,
-          branch_name: branchMap.get(row.branch_id) || 'All Branches',
-        }))
-
         return {
-          rows,
-          count: total,
+          rows: rows.map((r) => ({ ...r, branch_name: branchMap.get(r.branch_id) || r.branch_name })),
+          count: dbCount ?? rows.length,
         }
       }
-    } catch {
-      // Backend error (400, 401, offline) -> fallback to local storage
+    } catch (err) {
+      console.error('listWarehousesPaginated failed:', err)
+      throw err
     }
   }
 
@@ -228,19 +222,18 @@ export async function listBranchesForWarehouse(): Promise<BranchOption[]> {
     return MOCK_BRANCHES.map(b => ({ id: b.id, name: b.name, code: '001' }))
   }
 
-  try {
-    const { data, error } = await supabase
-      .from('branches')
-      .select('id, name, code')
-      .is('deleted_at', null)
-      .eq('is_active', true)
-      .order('name', { ascending: true })
+  const { data, error } = await supabase
+    .from('branches')
+    .select('id, name, code')
+    .is('deleted_at', null)
+    .eq('is_active', true)
+    .order('name', { ascending: true })
 
-    if (!error && data && data.length > 0) return data as BranchOption[]
-  } catch {
-    // fallback
+  if (error) {
+    console.error('Failed to list branches for warehouse:', error)
+    throw error
   }
-  return MOCK_BRANCHES.map(b => ({ id: b.id, name: b.name, code: '001' }))
+  return (data || []) as BranchOption[]
 }
 
 export async function createWarehouse(input: CreateWarehouseInput): Promise<WarehouseRow> {
@@ -258,43 +251,46 @@ export async function createWarehouse(input: CreateWarehouseInput): Promise<Ware
   let dbRow: WarehouseRow | null = null
 
   if (!isBackendOffline()) {
-    try {
-      const supabase = db()
-      const companyId = await currentCompanyId()
+    const supabase = db()
+    const companyId = await currentCompanyId()
 
-      // If marked as default, unset other defaults in the same branch
-      if (input.is_default && isUuid(input.branch_id) && isUuid(companyId)) {
-        await supabase
-          .from('warehouses')
-          .update({ is_default: false })
-          .eq('branch_id', input.branch_id)
-          .eq('company_id', companyId)
+    if (input.is_default && isUuid(input.branch_id) && isUuid(companyId)) {
+      const { error: unsetErr } = await supabase
+        .from('warehouses')
+        .update({ is_default: false })
+        .eq('branch_id', input.branch_id)
+        .eq('company_id', companyId)
+      if (unsetErr) {
+        console.error('Failed to unset default warehouse:', unsetErr)
+        throw unsetErr
+      }
+    }
+
+    if (isUuid(input.branch_id) && isUuid(companyId)) {
+      const payload: Record<string, unknown> = {
+        company_id: companyId,
+        branch_id: input.branch_id,
+        code,
+        name: input.name.trim(),
+        address: input.address?.trim() || null,
+        is_default: input.is_default ?? false,
+        is_active: input.is_active ?? true,
       }
 
-      if (isUuid(input.branch_id) && isUuid(companyId)) {
-        const payload: Record<string, unknown> = {
-          company_id: companyId,
-          branch_id: input.branch_id,
-          code,
-          name: input.name.trim(),
-          address: input.address?.trim() || null,
-          is_default: input.is_default ?? false,
-          is_active: input.is_active ?? true,
-        }
+      const { data, error } = await supabase
+        .from('warehouses')
+        .insert(payload)
+        .select()
+        .single()
 
-        const { data, error } = await supabase
-          .from('warehouses')
-          .insert(payload)
-          .select()
-          .single()
-
-        if (!error && data) {
-          dbRow = data as WarehouseRow
-          createdId = data.id
-        }
+      if (error) {
+        console.error('Failed to create warehouse:', error)
+        throw error
       }
-    } catch {
-      // Continue to local save
+      if (data) {
+        dbRow = data as WarehouseRow
+        createdId = data.id
+      }
     }
   }
 
@@ -330,30 +326,34 @@ export async function createWarehouse(input: CreateWarehouseInput): Promise<Ware
 
 export async function updateWarehouse(input: UpdateWarehouseInput): Promise<WarehouseRow> {
   if (!isBackendOffline()) {
-    try {
-      const supabase = db()
-      const payload: Record<string, unknown> = {}
+    const supabase = db()
+    const payload: Record<string, unknown> = {}
 
-      if (input.branch_id !== undefined && isUuid(input.branch_id)) payload.branch_id = input.branch_id
-      if (input.name !== undefined) payload.name = input.name.trim()
-      if (input.code !== undefined) payload.code = input.code.trim()
-      if (input.address !== undefined) payload.address = input.address.trim() || null
-      if (input.is_default !== undefined) payload.is_default = input.is_default
-      if (input.is_active !== undefined) payload.is_active = input.is_active
-      payload.updated_at = new Date().toISOString()
+    if (input.branch_id !== undefined && isUuid(input.branch_id)) payload.branch_id = input.branch_id
+    if (input.name !== undefined) payload.name = input.name.trim()
+    if (input.code !== undefined) payload.code = input.code.trim()
+    if (input.address !== undefined) payload.address = input.address.trim() || null
+    if (input.is_default !== undefined) payload.is_default = input.is_default
+    if (input.is_active !== undefined) payload.is_active = input.is_active
+    payload.updated_at = new Date().toISOString()
 
-      if (input.is_default && input.branch_id && isUuid(input.branch_id)) {
-        await supabase
-          .from('warehouses')
-          .update({ is_default: false })
-          .eq('branch_id', input.branch_id)
+    if (input.is_default && input.branch_id && isUuid(input.branch_id)) {
+      const { error: unsetErr } = await supabase
+        .from('warehouses')
+        .update({ is_default: false })
+        .eq('branch_id', input.branch_id)
+      if (unsetErr) {
+        console.error('Failed to unset default warehouse:', unsetErr)
+        throw unsetErr
       }
+    }
 
-      if (isUuid(input.id)) {
-        await supabase.from('warehouses').update(payload).eq('id', input.id)
+    if (isUuid(input.id)) {
+      const { error } = await supabase.from('warehouses').update(payload).eq('id', input.id)
+      if (error) {
+        console.error('Failed to update warehouse:', error)
+        throw error
       }
-    } catch {
-      // Continue to local update
     }
   }
 
@@ -406,13 +406,15 @@ export async function toggleWarehouseStatus(id: string, currentStatus: boolean):
 
 export async function softDeleteWarehouse(id: string): Promise<void> {
   if (!isBackendOffline() && isUuid(id)) {
-    try {
-      const supabase = db()
-      await supabase
-        .from('warehouses')
-        .update({ deleted_at: new Date().toISOString(), is_active: false })
-        .eq('id', id)
-    } catch { }
+    const supabase = db()
+    const { error } = await supabase
+      .from('warehouses')
+      .update({ deleted_at: new Date().toISOString(), is_active: false })
+      .eq('id', id)
+    if (error) {
+      console.error('Failed to soft delete warehouse:', error)
+      throw error
+    }
   }
 
   const list = getStoredWarehousesList()

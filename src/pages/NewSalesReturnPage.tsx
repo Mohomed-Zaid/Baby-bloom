@@ -209,7 +209,9 @@ export const NewSalesReturnPage: React.FC = () => {
       try {
         const res = await listPosProducts(productSearch, effectiveLocationId || undefined)
         if (res && res.length > 0) return res.slice(0, 10)
-      } catch {}
+      } catch (err) {
+        console.warn('listPosProducts fallback:', err)
+      }
 
       // Fallback search in MOCK_PRODUCTS
       const term = productSearch.toLowerCase().trim()
@@ -952,7 +954,7 @@ export const NewSalesReturnPage: React.FC = () => {
                               setLines(
                                 lines.map((line) =>
                                   line.key === l.key
-                                    ? { ...line, restock_condition: e.target.value as any }
+                                    ? { ...line, restock_condition: e.target.value as 'good' | 'damaged' }
                                     : line
                                 )
                               )
@@ -1091,7 +1093,7 @@ export const NewSalesReturnPage: React.FC = () => {
                           ? 'bg-[#0e3b37] border-[#38d4c5] shadow-md'
                           : 'bg-[#031413] border-[#164e48] hover:border-[#1e615a]'
                       }`}
-                      onClick={() => setSettlementType(s.id as any)}
+                      onClick={() => setSettlementType(s.id as Parameters<typeof setSettlementType>[0])}
                     >
                       <div className="flex items-center gap-2.5">
                         <span className={`p-1.5 rounded-lg ${active ? 'bg-[#103e39] text-[#38d4c5]' : 'text-[#7aa5a0]'}`}>
@@ -1105,7 +1107,7 @@ export const NewSalesReturnPage: React.FC = () => {
                       <input
                         type="radio"
                         checked={active}
-                        onChange={() => setSettlementType(s.id as any)}
+                        onChange={() => setSettlementType(s.id as Parameters<typeof setSettlementType>[0])}
                         className="text-[#38d4c5] focus:ring-[#38d4c5]"
                       />
                     </div>

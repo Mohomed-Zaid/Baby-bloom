@@ -1,6 +1,6 @@
 import { useState, useMemo } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { Link, useLocation } from 'react-router-dom'
+import { Link } from 'react-router-dom'
 import {
   Banknote,
   BookOpenCheck,
@@ -12,26 +12,18 @@ import {
   FileText,
   Receipt,
   RefreshCw,
-  Send,
   Wallet,
   XCircle,
   AlertTriangle,
   Search,
-  Filter,
   Printer,
   Eye,
   Sliders,
-  DollarSign,
-  TrendingDown,
   Building2,
-  Calendar,
   Layers,
   ArrowRight,
   ShieldAlert,
   ClipboardCheck,
-  ArrowDownLeft,
-  ChevronRight,
-  Clock,
   Sparkles,
   Percent,
 } from 'lucide-react'
@@ -51,7 +43,7 @@ import {
   recordCashCountAudit,
   fetchCashCountAudits,
 } from '../services/pettyCashService'
-import type { PettyCashVoucher, ImprestReplenishment } from '../types/pettyCash'
+import type { PettyCashVoucher } from '../types/pettyCash'
 import { getErrorMessage } from '../lib/errors'
 
 const cash = (n: number) =>
@@ -71,7 +63,6 @@ const DENOMINATIONS = [5000, 1000, 500, 100, 50, 20, 10]
 
 export function PettyCashPage() {
   const qc = useQueryClient()
-  const location = useLocation()
   const branchId = useBranchStore((s) => s.branchId)
   const activeUser = useAuthStore((s) => s.user)
 
@@ -103,7 +94,7 @@ export function PettyCashPage() {
   const [receiptUrl, setReceiptUrl] = useState('')
 
   // ── Replenish Form ────────────────────────────────────────────────────────
-  const [replenishBranchId, setReplenishBranchId] = useState(branchId || '')
+  const [replenishBranchId] = useState(branchId || '')
   const [sourceAccountId, setSourceAccountId] = useState('')
   const [replenishAmount, setReplenishAmount] = useState<number>(0)
   const [replenishRef, setReplenishRef] = useState('')

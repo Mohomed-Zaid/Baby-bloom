@@ -18,13 +18,10 @@ import {
   DollarSign,
   Download,
   AlertCircle,
-  AlertTriangle,
   Receipt,
-  FileSpreadsheet,
   Coins,
   Wallet,
   BookOpenCheck,
-  Landmark,
   Layers,
   Truck,
 } from 'lucide-react'
@@ -85,13 +82,19 @@ export function DirectIncomeExpensePage() {
   const location = useLocation()
 
   // Initialize active tab from location pathname if applicable
-  const [activeTab, setActiveTab] = useState<'all' | 'expense' | 'income'>('all')
+  const [activeTab, setActiveTab] = useState<'all' | 'expense' | 'income'>(() => {
+    if (location.pathname.includes('expense')) return 'expense'
+    if (location.pathname.includes('income') && !location.pathname.includes('direct-income-expenses')) return 'income'
+    return 'all'
+  })
   useEffect(() => {
-    if (location.pathname.includes('expense')) {
-      setActiveTab('expense')
-    } else if (location.pathname.includes('income') && !location.pathname.includes('direct-income-expenses')) {
-      setActiveTab('income')
-    }
+    void Promise.resolve().then(() => {
+      if (location.pathname.includes('expense')) {
+        setActiveTab('expense')
+      } else if (location.pathname.includes('income') && !location.pathname.includes('direct-income-expenses')) {
+        setActiveTab('income')
+      }
+    })
   }, [location.pathname])
 
   const [search, setSearch] = useState('')

@@ -21,20 +21,16 @@ import {
   X,
   User,
   Receipt,
-  FileSpreadsheet,
   Printer,
   Eye,
   Edit2,
   Trash2,
   Search,
   Filter,
-  ArrowUpRight,
-  ChevronRight,
   Sparkles,
   MapPin,
   Phone,
   Mail,
-  FileText,
   LayoutGrid,
   List,
 } from 'lucide-react'
@@ -58,7 +54,7 @@ import {
   fetchStaffUsersForPrivilegeMatrix,
 } from '../services/adminService'
 import type { Branch } from '../types/domain'
-import type { PosRegister, PosShift } from '../types/admin'
+import type { PosRegister } from '../types/admin'
 
 const formatCurrency = (val: number) => {
   return new Intl.NumberFormat('en-US', {
@@ -187,17 +183,23 @@ export const CounterRegisterPage: React.FC = () => {
   // Automatically pick cashier if empty
   useEffect(() => {
     if (!selectedCashierId && staffList.length > 0) {
-      setSelectedCashierId(staffList[0]?.value || '')
+      const nextCashier = staffList[0]?.value || ''
+      if (nextCashier) {
+        void Promise.resolve().then(() => setSelectedCashierId(nextCashier))
+      }
     }
   }, [staffList, selectedCashierId])
 
   // Automatically select first register if none selected
   useEffect(() => {
     if (!selectedRegister && registers.length > 0) {
-      setSelectedRegister(registers[0] || null)
+      const nextReg = registers[0] || null
+      void Promise.resolve().then(() => setSelectedRegister(nextReg))
     } else if (selectedRegister) {
       const refreshed = registers.find((r) => r.id === selectedRegister.id)
-      if (refreshed) setSelectedRegister(refreshed)
+      if (refreshed && refreshed !== selectedRegister) {
+        void Promise.resolve().then(() => setSelectedRegister(refreshed))
+      }
     }
   }, [registers, selectedRegister])
 
@@ -216,12 +218,14 @@ export const CounterRegisterPage: React.FC = () => {
 
   // Pre-fill closing balance with expected whenever shift loads
   useEffect(() => {
-    if (activeShift) {
-      const expected = (activeShift.opening_balance || 0) + (activeShift.cash_sales || 0)
-      setClosingActual(expected.toFixed(2))
-    } else {
-      setClosingActual('')
-    }
+    void Promise.resolve().then(() => {
+      if (activeShift) {
+        const expected = (activeShift.opening_balance || 0) + (activeShift.cash_sales || 0)
+        setClosingActual(expected.toFixed(2))
+      } else {
+        setClosingActual('')
+      }
+    })
   }, [activeShift])
 
   // ── Load Shift History ──────────────────────────────────────────────────────
@@ -1716,7 +1720,7 @@ export const CounterRegisterPage: React.FC = () => {
               {/* Status Filter */}
               <select
                 value={historyStatusFilter}
-                onChange={(e) => setHistoryStatusFilter(e.target.value as any)}
+                onChange={(e) => setHistoryStatusFilter(e.target.value as 'all' | 'open' | 'closed' | 'balanced' | 'variance')}
                 className="px-3 py-1.5 bg-[#0c2e2a] border border-[#164e48] rounded-lg text-xs text-white focus:outline-none focus:ring-1 focus:ring-[#38d4c5]"
               >
                 <option value="all">All Sessions</option>

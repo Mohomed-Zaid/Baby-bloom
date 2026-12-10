@@ -1,20 +1,59 @@
 import { ChevronDown, ChevronLeft, ChevronRight, PanelLeftClose, PanelLeftOpen } from 'lucide-react'
 import { useMemo, useState, useEffect, useRef } from 'react'
-import { NavLink, useLocation } from 'react-router-dom'
+import { NavLink, useLocation, useNavigate } from 'react-router-dom'
+import { useQueryClient } from '@tanstack/react-query'
 import { branding } from '../../config/branding'
 import { isNavigationItemAllowedForCashier } from '../../config/cashierAccess'
 import { navigation, type NavigationItem } from '../../config/navigation'
+import { supabase } from '../../lib/supabase'
+import { logLogoutEvent } from '../../services/auditService'
+import { resetCompanyIdCache } from '../../services/masterData'
 import { useUiStore } from '../../stores/uiStore'
 import { useAuthStore } from '../../stores/authStore'
+import { useBranchStore } from '../../stores/branchStore'
 
 interface SidebarProps { mobile?: boolean; onNavigate?: () => void }
 
 export function Sidebar({ mobile = false, onNavigate }: SidebarProps) {
   const location = useLocation()
+  const navigate = useNavigate()
+  const queryClient = useQueryClient()
   const sidebarCollapsed = useUiStore((state) => state.sidebarCollapsed)
   const toggleSidebar = useUiStore((state) => state.toggleSidebar)
   const user = useAuthStore((state) => state.user)
+  const clearUser = useAuthStore((state) => state.clearUser)
+  const branchId = useBranchStore((state) => state.branchId)
+  const clearBranch = useBranchStore((state) => state.clearBranch)
   const collapsed = mobile ? false : sidebarCollapsed
+
+  const handleSignOut = async () => {
+    onNavigate?.()
+    const currentUser = useAuthStore.getState().user
+    try {
+      await logLogoutEvent({
+        branchId,
+        userId: currentUser?.id,
+        staffName: currentUser?.displayName,
+        email: currentUser?.email,
+        reason: 'Manual sidebar sign-out',
+      })
+    } catch (e) {
+      console.warn('Failed to log sidebar signout event:', e)
+    }
+    if (supabase) {
+      try {
+        await supabase.auth.signOut()
+      } catch {
+        // ignore
+      }
+    }
+    sessionStorage.setItem('bb_logged_out', 'true')
+    resetCompanyIdCache()
+    queryClient.clear()
+    clearUser()
+    clearBranch()
+    navigate('/login', { replace: true })
+  }
 
   // Find the active section corresponding to the current route
   const activeSections = useMemo(
@@ -117,6 +156,20 @@ export function Sidebar({ mobile = false, onNavigate }: SidebarProps) {
                   </div>
                 )}
               </div>
+            )
+          }
+          if (item.title === 'Logout' || item.path === '/login') {
+            return (
+              <button
+                key={item.title}
+                type="button"
+                onClick={() => void handleSignOut()}
+                title={collapsed ? item.title : undefined}
+                className="nav-main"
+              >
+                {Icon && <Icon size={18} aria-hidden="true" />}
+                {!collapsed && <span>{item.title}</span>}
+              </button>
             )
           }
           return (

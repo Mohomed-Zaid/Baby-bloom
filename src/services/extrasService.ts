@@ -637,7 +637,7 @@ export async function lookupPriceCheck(query: string, branchId?: string): Promis
         minimum_price,
         purchase_price,
         average_cost,
-        discount_percentage,
+        default_discount_percentage,
         is_active,
         product:products (
           id,
@@ -723,7 +723,7 @@ export async function lookupPriceCheck(query: string, branchId?: string): Promis
         minimum_price: number
         purchase_price: number
         average_cost?: number
-        discount_percentage?: number
+        default_discount_percentage?: number
         is_active: boolean
         product: {
           id: string
@@ -753,10 +753,30 @@ export async function lookupPriceCheck(query: string, branchId?: string): Promis
 
       if (dedupedVariants.size > 0) {
         const variantIds = Array.from(dedupedVariants.keys())
-        const { data: stockRows } = await getTable('current_stock')
-          .select('product_variant_id, branch_id, branch_name, quantity_on_hand, available_quantity')
-          .eq('company_id', companyId)
-          .in('product_variant_id', variantIds)
+        const [{ data: stockRows }, { data: variantBarcodeRows }] = await Promise.all([
+          getTable('current_stock')
+            .select('product_variant_id, branch_id, branch_name, quantity_on_hand, available_quantity')
+            .eq('company_id', companyId)
+            .in('product_variant_id', variantIds),
+          getTable('product_barcodes')
+            .select('product_variant_id, barcode, is_primary, created_at')
+            .eq('company_id', companyId)
+            .in('product_variant_id', variantIds)
+            .order('is_primary', { ascending: false })
+            .order('created_at', { ascending: false }),
+        ])
+
+        const canonicalBarcodeByVariant = new Map<string, string>()
+        if (Array.isArray(variantBarcodeRows)) {
+          for (const br of variantBarcodeRows as Array<{
+            product_variant_id: string
+            barcode?: string | null
+          }>) {
+            if (br.product_variant_id && br.barcode && !canonicalBarcodeByVariant.has(br.product_variant_id)) {
+              canonicalBarcodeByVariant.set(br.product_variant_id, br.barcode)
+            }
+          }
+        }
 
         const stockByVariant = new Map<string, PriceCheckBranchStock[]>()
         if (Array.isArray(stockRows)) {
@@ -804,7 +824,11 @@ export async function lookupPriceCheck(query: string, branchId?: string): Promis
             product_code: v.product?.product_code || 'CODE',
             variant_name: v.variant_name || undefined,
             sku: v.sku,
-            barcode: v.barcode || aliasBarcodeByVariantId.get(v.id) || null,
+            barcode:
+              aliasBarcodeByVariantId.get(v.id) ||
+              canonicalBarcodeByVariant.get(v.id) ||
+              v.barcode ||
+              null,
             size: v.size ?? null,
             colour: v.colour ?? null,
             category_name: v.product?.category?.name || 'General',
@@ -817,7 +841,7 @@ export async function lookupPriceCheck(query: string, branchId?: string): Promis
             minimum_price: Number(v.minimum_price || 0),
             purchase_price: Number(v.purchase_price || 0),
             average_cost: Number(v.average_cost || v.purchase_price || 0),
-            discount_percentage: Number(v.discount_percentage || 0),
+            discount_percentage: Number(v.default_discount_percentage || 0),
             warranty_days: v.product?.default_warranty_days,
             is_active: v.is_active,
             current_stock: totalQoh,

@@ -1950,6 +1950,13 @@ function ProductFormFields({
       const effCategoryId = formData.category_id || categories[0]?.value || 'cat-clothing'
       const effUnitId = units[0]?.value || 'unit-pcs'
 
+      // Include any barcode typed in the input box even if user clicked SAVE without pressing + ADD
+      const pendingBarcode = newBarcodeText.trim()
+      const effectiveBarcodes = [
+        ...formData.barcodes.map((b) => b.trim()).filter(Boolean),
+        ...(pendingBarcode && !formData.barcodes.includes(pendingBarcode) ? [pendingBarcode] : []),
+      ]
+
       const attributes = {
         model_no: formData.model_no,
         color: formData.color,
@@ -2004,15 +2011,15 @@ function ProductFormFields({
             commission_percentage: formData.commission_pct || 0,
             default_discount_percentage: formData.inv_discount_pct || 0,
             sku: formData.sku.trim() || primaryVar.sku,
-            barcode: formData.barcodes[0] || null,
+            barcode: effectiveBarcodes[0] || null,
             colour: formData.color || null,
             attributes,
           })
 
           // Sync secondary barcodes
-          if (formData.barcodes.length > 0) {
-            for (let i = 0; i < formData.barcodes.length; i++) {
-              const rawBc = formData.barcodes[i]
+          if (effectiveBarcodes.length > 0) {
+            for (let i = 0; i < effectiveBarcodes.length; i++) {
+              const rawBc = effectiveBarcodes[i]
               const bc = rawBc ? rawBc.trim() : ''
               if (!bc) continue
               try {
@@ -2050,7 +2057,7 @@ function ProductFormFields({
 
         const sku = formData.sku.trim() || `SKU-${code}`
         finalSku = finalSku || sku
-        const primaryBarcode = formData.barcodes[0] || null
+        const primaryBarcode = effectiveBarcodes[0] || null
 
         const createdProductId = await createProductWithVariant({
           product: {
@@ -2087,13 +2094,13 @@ function ProductFormFields({
           },
         })
 
-        if (createdProductId && formData.barcodes.length > 0) {
+        if (createdProductId && effectiveBarcodes.length > 0) {
           try {
             const vars = await listProductVariants(createdProductId)
             const varId = vars[0]?.id
             if (varId) {
-              for (let i = 0; i < formData.barcodes.length; i++) {
-                const rawBc = formData.barcodes[i]
+              for (let i = 0; i < effectiveBarcodes.length; i++) {
+                const rawBc = effectiveBarcodes[i]
                 const bc = rawBc ? rawBc.trim() : ''
                 if (!bc) continue
                 try {

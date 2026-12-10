@@ -237,12 +237,24 @@ export async function createProductBarcode(input: CreateBarcodePayload): Promise
 
   throwOnError(error)
 
-  // Also update barcode on product_variants if primary
+  // Keep product_variants.barcode in sync if primary OR if variant currently has no barcode
   if (input.is_primary) {
     await supabase
       .from('product_variants')
       .update({ barcode: input.barcode.trim() })
       .eq('id', input.product_variant_id)
+  } else {
+    const { data: existingVariant } = await supabase
+      .from('product_variants')
+      .select('barcode')
+      .eq('id', input.product_variant_id)
+      .maybeSingle()
+    if (!existingVariant?.barcode) {
+      await supabase
+        .from('product_variants')
+        .update({ barcode: input.barcode.trim() })
+        .eq('id', input.product_variant_id)
+    }
   }
 
   return data as ProductBarcodeRow
@@ -309,12 +321,20 @@ export async function updateProductBarcode(input: UpdateBarcodePayload): Promise
 
   throwOnError(error)
 
-  // Also update target variant's barcode if primary
-  if (isPrimary && targetVariantId && targetBarcode) {
-    await supabase
-      .from('product_variants')
-      .update({ barcode: targetBarcode })
-      .eq('id', targetVariantId)
+  // Keep target variant's barcode in sync if primary OR if the variant was using the previous barcode value
+  if (targetVariantId && targetBarcode) {
+    if (isPrimary) {
+      await supabase
+        .from('product_variants')
+        .update({ barcode: targetBarcode })
+        .eq('id', targetVariantId)
+    } else if (current?.barcode && current.barcode !== targetBarcode) {
+      await supabase
+        .from('product_variants')
+        .update({ barcode: targetBarcode })
+        .eq('id', targetVariantId)
+        .eq('barcode', current.barcode)
+    }
   }
 
   return data as ProductBarcodeRow

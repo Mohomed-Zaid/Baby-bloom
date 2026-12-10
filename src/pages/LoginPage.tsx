@@ -1,42 +1,32 @@
 import React, { useState, useEffect, useMemo } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
-  Shield,
-  ShieldCheck,
-  ShieldAlert,
   Lock,
-  Unlock,
+  ShieldCheck,
   KeyRound,
   Eye,
   EyeOff,
   User,
   UserPlus,
   LogIn,
-  Building2,
   Store,
-  Sparkles,
   ArrowRight,
   RefreshCw,
   Clock,
   CheckCircle2,
   AlertCircle,
-  HelpCircle,
   X,
-  CreditCard,
   Terminal,
-  Receipt,
   Layers,
   Fingerprint,
   Settings,
   Database,
   ExternalLink,
   Mail,
-  Check,
 } from 'lucide-react'
 import { branding } from '../config/branding'
 import {
   supabase,
-  isSupabaseConfigured,
   getSupabaseConfig,
   updateSupabaseConfig,
   resetBackendOffline,
@@ -174,7 +164,7 @@ export const LoginPage: React.FC = () => {
     }
 
     try {
-      const { data, error } = await supabase.from('profiles').select('id').limit(1)
+      const { error } = await supabase.from('profiles').select('id').limit(1)
       if (error && error.message.includes('fetch failed')) {
         setConnectionStatus('unreachable')
         setConnectionDetails(`Network/DNS error reaching ${url}. Project may be paused in Supabase Dashboard.`)
@@ -190,7 +180,7 @@ export const LoginPage: React.FC = () => {
   }
 
   useEffect(() => {
-    testSupabaseConnection()
+    void Promise.resolve().then(() => testSupabaseConnection())
   }, [])
 
   // ── Real Supabase Sign-In Handler ───────────────────────────────────────────
@@ -782,7 +772,7 @@ export const LoginPage: React.FC = () => {
                       required
                       value={signInEmail}
                       onChange={(e) => setSignInEmail(e.target.value)}
-                      placeholder="e.g. your.email@babybloom.lk or zaidn2848@gmail.com"
+                      placeholder="e.g. your.email@babybloom.lk"
                       className="w-full pl-10 pr-4 py-2.5 bg-[#0c2e2a] border border-[#164e48] rounded-xl text-sm text-white placeholder-[#7aa5a0] focus:outline-none focus:ring-1 focus:ring-[#38d4c5] transition"
                       autoComplete="username"
                     />
@@ -1031,7 +1021,7 @@ export const LoginPage: React.FC = () => {
                     required
                     value={recoveryEmail}
                     onChange={(e) => setRecoveryEmail(e.target.value)}
-                    placeholder="e.g. zaidn2848@gmail.com"
+                    placeholder="e.g. your.email@babybloom.lk"
                     className="w-full px-3.5 py-2.5 bg-[#0c2e2a] border border-[#164e48] rounded-xl text-sm text-white focus:outline-none focus:ring-1 focus:ring-[#38d4c5]"
                   />
                 </div>

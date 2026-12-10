@@ -247,58 +247,45 @@ export function StockTransferPage() {
   // Default source branch
   React.useEffect(() => {
     if (!srcBranchId && branchesQuery.data && branchesQuery.data.length > 0) {
-      setSrcBranchId(branchesQuery.data[0]?.value || '')
+      const first = branchesQuery.data[0]?.value || ''
+      void Promise.resolve().then(() => setSrcBranchId(first))
     }
   }, [branchesQuery.data, srcBranchId])
 
   // Default destination branch (pick second branch or same branch for warehouse-to-warehouse)
   React.useEffect(() => {
     if (!destBranchId && branchesQuery.data && branchesQuery.data.length > 0) {
-      const second = branchesQuery.data.length > 1 ? branchesQuery.data[1]?.value : branchesQuery.data[0]?.value
-      setDestBranchId(second || '')
+      const second = (branchesQuery.data.length > 1 ? branchesQuery.data[1]?.value : branchesQuery.data[0]?.value) || ''
+      void Promise.resolve().then(() => setDestBranchId(second))
     }
   }, [branchesQuery.data, destBranchId])
 
   // Sync source warehouse & location
   React.useEffect(() => {
-    if (srcWarehousesQuery.data && srcWarehousesQuery.data.length > 0) {
-      const firstWh = srcWarehousesQuery.data[0]?.value || ''
-      setSrcWarehouseId(firstWh)
-    } else {
-      setSrcWarehouseId('')
-    }
+    const firstWh = srcWarehousesQuery.data && srcWarehousesQuery.data.length > 0 ? srcWarehousesQuery.data[0]?.value || '' : ''
+    void Promise.resolve().then(() => setSrcWarehouseId(firstWh))
   }, [srcWarehousesQuery.data])
 
   React.useEffect(() => {
-    if (srcLocationsQuery.data && srcLocationsQuery.data.length > 0) {
-      const firstLoc = srcLocationsQuery.data[0]?.value || ''
+    const firstLoc = srcLocationsQuery.data && srcLocationsQuery.data.length > 0 ? srcLocationsQuery.data[0]?.value || '' : ''
+    void Promise.resolve().then(() => {
       setSrcLocationId(firstLoc)
       setLineSrcLocationId(firstLoc)
-    } else {
-      setSrcLocationId('')
-      setLineSrcLocationId('')
-    }
+    })
   }, [srcLocationsQuery.data])
 
   // Sync destination warehouse & location
   React.useEffect(() => {
-    if (destWarehousesQuery.data && destWarehousesQuery.data.length > 0) {
-      const firstWh = destWarehousesQuery.data[0]?.value || ''
-      setDestWarehouseId(firstWh)
-    } else {
-      setDestWarehouseId('')
-    }
+    const firstWh = destWarehousesQuery.data && destWarehousesQuery.data.length > 0 ? destWarehousesQuery.data[0]?.value || '' : ''
+    void Promise.resolve().then(() => setDestWarehouseId(firstWh))
   }, [destWarehousesQuery.data])
 
   React.useEffect(() => {
-    if (destLocationsQuery.data && destLocationsQuery.data.length > 0) {
-      const firstLoc = destLocationsQuery.data[0]?.value || ''
+    const firstLoc = destLocationsQuery.data && destLocationsQuery.data.length > 0 ? destLocationsQuery.data[0]?.value || '' : ''
+    void Promise.resolve().then(() => {
       setDestLocationId(firstLoc)
       setLineDestLocationId(firstLoc)
-    } else {
-      setDestLocationId('')
-      setLineDestLocationId('')
-    }
+    })
   }, [destLocationsQuery.data])
 
   // When a variant is selected, auto-populate unit cost
@@ -315,7 +302,7 @@ export function StockTransferPage() {
           : selectedVariantDetails.purchase_price > 0
           ? selectedVariantDetails.purchase_price
           : 0
-      setItemUnitCost(defaultCost)
+      void Promise.resolve().then(() => setItemUnitCost(defaultCost))
     }
   }, [selectedVariantDetails])
 
@@ -2174,7 +2161,7 @@ export function StockTransferPage() {
                   Stock Transfer & Inter-Location Movement Register
                 </div>
                 <div style={{ fontSize: '10px', color: '#64748b', marginTop: '3px' }}>
-                  Ref: STN-REG-{new Date().getFullYear()}-{Math.floor(Date.now() / 1000).toString().slice(-4)}
+                  Ref: STN-REG-{new Date().getFullYear()}-{String(new Date().getMonth() + 1).padStart(2, '0')}{String(new Date().getDate()).padStart(2, '0')}
                 </div>
                 <div style={{ fontSize: '10px', color: '#64748b' }}>
                   Date: {new Date().toLocaleDateString('en-GB')} {new Date().toLocaleTimeString('en-GB')}

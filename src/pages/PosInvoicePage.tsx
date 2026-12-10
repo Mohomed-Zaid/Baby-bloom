@@ -237,7 +237,9 @@ export function PosInvoicePage() {
       try {
         const res = await listLookup('warehouses', 'name', effectiveBranchId ? { branch_id: effectiveBranchId, is_active: true } : { is_active: true })
         if (res && res.length > 0) return res
-      } catch {}
+      } catch (err) {
+        console.warn('Lookup warehouses fallback:', err)
+      }
       return MOCK_WAREHOUSES.map(w => ({ value: w.id, label: w.name }))
     },
     enabled: Boolean(effectiveBranchId),
@@ -249,7 +251,9 @@ export function PosInvoicePage() {
       try {
         const res = await listLookup('warehouses', 'name', { is_active: true })
         if (res && res.length > 0) return res
-      } catch {}
+      } catch (err) {
+        console.warn('Lookup all warehouses fallback:', err)
+      }
       return MOCK_WAREHOUSES.map(w => ({ value: w.id, label: w.name }))
     },
     enabled: warehousesQuery.isSuccess && (warehousesQuery.data?.length ?? 0) === 0,
@@ -263,7 +267,9 @@ export function PosInvoicePage() {
       try {
         const res = await listLookup('stock_locations', 'name', effectiveWarehouseId ? { warehouse_id: effectiveWarehouseId, is_active: true } : { is_active: true })
         if (res && res.length > 0) return res
-      } catch {}
+      } catch (err) {
+        console.warn('Lookup locations fallback:', err)
+      }
       return MOCK_LOCATIONS.map(l => ({ value: l.id, label: l.name }))
     },
     enabled: Boolean(effectiveWarehouseId),
@@ -275,7 +281,9 @@ export function PosInvoicePage() {
       try {
         const res = await listLookup('stock_locations', 'name', { is_active: true })
         if (res && res.length > 0) return res
-      } catch {}
+      } catch (err) {
+        console.warn('Lookup all locations fallback:', err)
+      }
       return MOCK_LOCATIONS.map(l => ({ value: l.id, label: l.name }))
     },
     enabled: locationsQuery.isSuccess && (locationsQuery.data?.length ?? 0) === 0,
@@ -319,7 +327,8 @@ export function PosInvoicePage() {
 
   useEffect(() => {
     if (!selectedSalesRepId && defaultSalesRep?.id) {
-      setSelectedSalesRepId(defaultSalesRep.id)
+      const repId = defaultSalesRep.id
+      void Promise.resolve().then(() => setSelectedSalesRepId(repId))
     }
   }, [defaultSalesRep?.id, selectedSalesRepId])
 
@@ -546,7 +555,9 @@ export function PosInvoicePage() {
   ])
 
   const isModalOpen = showProcessEndModal || showProductSearchModal || showBarcodeScannerModal || showHeldModal || showNewCustomerModal
-  isModalOpenRef.current = isModalOpen
+  useEffect(() => {
+    isModalOpenRef.current = isModalOpen
+  }, [isModalOpen])
 
   // ── Keyboard Shortcuts & Global Hardware Barcode Listener ───────────────────
   useEffect(() => {
@@ -939,7 +950,9 @@ export function PosInvoicePage() {
   }
 
   // Keep ref up-to-date for global barcode listener
-  processBarcodeScanRef.current = handleProcessBarcodeScan
+  useEffect(() => {
+    processBarcodeScanRef.current = handleProcessBarcodeScan
+  })
 
   // ── Sequential Enter Key Flow Handlers ─────────────────────────────────────
   // 1. Code -> Enter -> Product Name
@@ -1130,7 +1143,9 @@ export function PosInvoicePage() {
       let customerCode = 'CUST-' + Math.floor(1000 + Math.random() * 9000)
       try {
         customerCode = await nextMasterCode(effectiveBranchId, 'customer')
-      } catch {}
+      } catch (err) {
+        console.warn('nextMasterCode customer fallback:', err)
+      }
 
       const newRecord: CustomerRecord = {
         id: `cust-${Date.now()}`,
@@ -1416,7 +1431,7 @@ export function PosInvoicePage() {
           cashier_id: user?.id || undefined,
           notes: paymentNote || entryNote || undefined,
           internal_reference: refNo || poNo || undefined,
-        } as any,
+        } as Parameters<typeof createSalesDraft>[0],
         cart.map(l => ({
           product_variant_id: l.product_variant_id,
           quantity: l.quantity,
@@ -1513,6 +1528,7 @@ export function PosInvoicePage() {
 
       qc.invalidateQueries({ queryKey: ['sales'] })
       qc.invalidateQueries({ queryKey: ['executive-dashboard'] })
+      qc.invalidateQueries({ queryKey: ['dashboard-sales-profit'] })
       qc.invalidateQueries({ queryKey: ['cashier-commission'] })
       qc.invalidateQueries({ queryKey: ['day-book-balance-report'] })
       qc.invalidateQueries({ queryKey: ['cash-bank-ledger'] })

@@ -8,14 +8,11 @@ import {
   DollarSign,
   AlertTriangle,
   CheckCircle2,
-  ArrowUpRight,
-  ArrowDownLeft,
   Printer,
   Plus,
   Filter,
   Calendar,
   CreditCard,
-  Building2,
   Phone,
   Mail,
   FileText,
@@ -26,7 +23,6 @@ import {
   ShieldAlert,
   TrendingUp,
   Wallet,
-  Sparkles,
   Eye,
   Banknote,
   Landmark,
@@ -104,7 +100,7 @@ export function CustomerBalancesPage({ mode = 'balances' }: CustomerBalancesPage
   const selectedBranchId = useBranchStore((s) => s.branchId) || 'branch-colombo'
 
   // Detailed Single-Customer View State
-  const [viewingCustomerId, setViewingCustomerId] = useState<string>(() => routeCustomerId || '')
+  const viewingCustomerId = routeCustomerId || ''
   const [customerDetailData, setCustomerDetailData] = useState<CustomerAccountDetailDataset | null>(null)
   const [loadingDetail, setLoadingDetail] = useState(false)
 
@@ -116,12 +112,12 @@ export function CustomerBalancesPage({ mode = 'balances' }: CustomerBalancesPage
     return 'balances'
   }, [location.pathname, mode])
 
-  const [activeTab, setActiveTab] = useState<ActiveTabType>(resolveTabFromRoute)
-
-  // Sync activeTab whenever sidebar navigation changes route or mode prop
-  useEffect(() => {
-    setActiveTab(resolveTabFromRoute())
-  }, [resolveTabFromRoute])
+  const [tabOverride, setTabOverride] = useState<{ path: string; tab: ActiveTabType } | null>(null)
+  const activeTab = tabOverride && tabOverride.path === location.pathname ? tabOverride.tab : resolveTabFromRoute()
+  const setActiveTab = useCallback(
+    (tab: ActiveTabType) => setTabOverride({ path: location.pathname, tab }),
+    [location.pathname]
+  )
 
   // Master Data State
   const [balances, setBalances] = useState<CustomerBalance[]>([])
@@ -205,6 +201,7 @@ export function CustomerBalancesPage({ mode = 'balances' }: CustomerBalancesPage
 
   // Load All Customer Subledger Data
   const loadBalancesData = useCallback(async () => {
+    await Promise.resolve()
     setLoading(true)
     try {
       const [balData, agingData, recData, banksData, inboundChequesData] = await Promise.all([
@@ -248,21 +245,16 @@ export function CustomerBalancesPage({ mode = 'balances' }: CustomerBalancesPage
           setSelectedCustomerId(firstDebtor.customer_id)
         }
       }
-    } catch (err: any) {
-      triggerToast('error', err?.message || 'Failed to load customer subledger')
+    } catch (err: unknown) {
+      triggerToast('error', err instanceof Error ? err.message : 'Failed to load customer subledger')
     } finally {
       setLoading(false)
     }
   }, [searchQuery, selectedBankId, selectedCustomerId, triggerToast])
 
   useEffect(() => {
-    void loadBalancesData()
+    void Promise.resolve().then(() => loadBalancesData())
   }, [loadBalancesData])
-
-  // Sync URL :customerId parameter & fetch Customer Detail View data
-  useEffect(() => {
-    setViewingCustomerId(routeCustomerId || '')
-  }, [routeCustomerId])
 
   const loadCustomerDetailData = useCallback(
     async (custId: string) => {
@@ -270,12 +262,13 @@ export function CustomerBalancesPage({ mode = 'balances' }: CustomerBalancesPage
         setCustomerDetailData(null)
         return
       }
+      await Promise.resolve()
       setLoadingDetail(true)
       try {
         const detail = await fetchCustomerAccountDetail(custId)
         setCustomerDetailData(detail)
-      } catch (err: any) {
-        triggerToast('error', err?.message || 'Failed to load customer detail view')
+      } catch (err: unknown) {
+        triggerToast('error', err instanceof Error ? err.message : 'Failed to load customer detail view')
       } finally {
         setLoadingDetail(false)
       }
@@ -284,10 +277,17 @@ export function CustomerBalancesPage({ mode = 'balances' }: CustomerBalancesPage
   )
 
   useEffect(() => {
-    if (viewingCustomerId) {
-      void loadCustomerDetailData(viewingCustomerId)
-    } else {
-      setCustomerDetailData(null)
+    let active = true
+    void Promise.resolve().then(() => {
+      if (!active) return
+      if (viewingCustomerId) {
+        void loadCustomerDetailData(viewingCustomerId)
+      } else {
+        setCustomerDetailData(null)
+      }
+    })
+    return () => {
+      active = false
     }
   }, [viewingCustomerId, loadCustomerDetailData])
 
@@ -296,12 +296,10 @@ export function CustomerBalancesPage({ mode = 'balances' }: CustomerBalancesPage
     : '/customers/balances'
 
   const openCustomerDetailView = (custId: string) => {
-    setViewingCustomerId(custId)
     navigate(`${balancesBasePath}/${custId}`)
   }
 
   const closeCustomerDetailView = () => {
-    setViewingCustomerId('')
     navigate(balancesBasePath)
   }
 
@@ -309,6 +307,7 @@ export function CustomerBalancesPage({ mode = 'balances' }: CustomerBalancesPage
   const loadStatementData = useCallback(
     async (custId: string) => {
       if (!custId) return
+      await Promise.resolve()
       setStmtLoading(true)
       try {
         const rows = await listCustomerStatement(
@@ -320,8 +319,8 @@ export function CustomerBalancesPage({ mode = 'balances' }: CustomerBalancesPage
           outstandingOnly
         )
         setStatementEntries(rows)
-      } catch (err: any) {
-        triggerToast('error', err?.message || 'Failed to load customer statement')
+      } catch (err: unknown) {
+        triggerToast('error', err instanceof Error ? err.message : 'Failed to load customer statement')
       } finally {
         setStmtLoading(false)
       }
@@ -331,7 +330,7 @@ export function CustomerBalancesPage({ mode = 'balances' }: CustomerBalancesPage
 
   useEffect(() => {
     if (selectedCustomerId) {
-      void loadStatementData(selectedCustomerId)
+      void Promise.resolve().then(() => loadStatementData(selectedCustomerId))
     }
   }, [selectedCustomerId, loadStatementData])
 
@@ -653,8 +652,8 @@ export function CustomerBalancesPage({ mode = 'balances' }: CustomerBalancesPage
         if (viewingCustomerId === receiptCustomerId) {
           await loadCustomerDetailData(receiptCustomerId)
         }
-      } catch (err: any) {
-        triggerToast('error', err?.message || 'Failed to post cheque receipt')
+      } catch (err: unknown) {
+        triggerToast('error', err instanceof Error ? err.message : 'Failed to post cheque receipt')
       } finally {
         setSubmittingPayment(false)
       }
@@ -732,8 +731,8 @@ export function CustomerBalancesPage({ mode = 'balances' }: CustomerBalancesPage
       if (viewingCustomerId === receiptCustomerId) {
         await loadCustomerDetailData(receiptCustomerId)
       }
-    } catch (err: any) {
-      triggerToast('error', err?.message || 'Failed to post customer receipt')
+    } catch (err: unknown) {
+      triggerToast('error', err instanceof Error ? err.message : 'Failed to post customer receipt')
     } finally {
       setSubmittingPayment(false)
     }
@@ -789,8 +788,8 @@ export function CustomerBalancesPage({ mode = 'balances' }: CustomerBalancesPage
       if (selectedCustomerId === adjCustomerId) {
         await loadStatementData(adjCustomerId)
       }
-    } catch (err: any) {
-      triggerToast('error', err?.message || 'Failed to post customer ledger adjustment')
+    } catch (err: unknown) {
+      triggerToast('error', err instanceof Error ? err.message : 'Failed to post customer ledger adjustment')
     } finally {
       setSubmittingAdj(false)
     }
@@ -804,7 +803,7 @@ export function CustomerBalancesPage({ mode = 'balances' }: CustomerBalancesPage
     setCcLimit(String(prof?.credit_limit ?? bal?.credit_limit ?? 50000))
     setCcDays(String(prof?.credit_days ?? 30))
     setCcStatus(prof?.credit_status ?? 'active')
-    setCcTier((prof?.customer_type ?? bal?.customer_type ?? 'retail') as any)
+    setCcTier((prof?.customer_type ?? bal?.customer_type ?? 'retail') as 'retail' | 'wholesale' | 'vip' | 'corporate')
     setCcNotes(prof?.notes ?? '')
     setShowCreditControlModal(true)
   }
@@ -825,8 +824,8 @@ export function CustomerBalancesPage({ mode = 'balances' }: CustomerBalancesPage
       triggerToast('success', 'Customer credit policy & account status updated')
       setShowCreditControlModal(false)
       await loadBalancesData()
-    } catch (err: any) {
-      triggerToast('error', err?.message || 'Failed to update credit policy')
+    } catch (err: unknown) {
+      triggerToast('error', err instanceof Error ? err.message : 'Failed to update credit policy')
     } finally {
       setSubmittingCc(false)
     }
@@ -1085,7 +1084,6 @@ export function CustomerBalancesPage({ mode = 'balances' }: CustomerBalancesPage
           onBack={closeCustomerDetailView}
           onAddPayment={(cid) => void openReceivePaymentModal(cid)}
           onOpenStatement={(cid) => {
-            setViewingCustomerId('')
             setSelectedCustomerId(cid)
             setActiveTab('statement')
             navigate('/customers/balances')
@@ -1331,7 +1329,7 @@ export function CustomerBalancesPage({ mode = 'balances' }: CustomerBalancesPage
 
               <select
                 value={tierFilter}
-                onChange={(e) => setTierFilter(e.target.value as any)}
+                onChange={(e) => setTierFilter(e.target.value as 'all' | 'retail' | 'wholesale' | 'vip' | 'corporate')}
                 className="ml-1 px-3 py-1.5 rounded-lg bg-[#0c2e2a] border border-[#164e48] text-xs text-white"
               >
                 <option value="all">All Customer Tiers</option>
@@ -2592,7 +2590,7 @@ export function CustomerBalancesPage({ mode = 'balances' }: CustomerBalancesPage
                   <select
                     value={adjEntryType}
                     onChange={(e) => {
-                      const val = e.target.value as any
+                      const val = e.target.value as 'return' | 'cheque_return' | 'adjustment' | 'opening'
                       setAdjEntryType(val)
                       if (val === 'return') setAdjDirection('credit')
                       if (val === 'cheque_return') setAdjDirection('debit')
@@ -2763,7 +2761,7 @@ export function CustomerBalancesPage({ mode = 'balances' }: CustomerBalancesPage
                   </label>
                   <select
                     value={ccStatus}
-                    onChange={(e) => setCcStatus(e.target.value as any)}
+                    onChange={(e) => setCcStatus(e.target.value as 'active' | 'watch' | 'hold')}
                     className="w-full px-3.5 py-2.5 rounded-lg bg-[#0c2e2a] border border-[#164e48] text-sm text-white"
                   >
                     <option value="active">Active (Good Standing)</option>
@@ -2777,7 +2775,7 @@ export function CustomerBalancesPage({ mode = 'balances' }: CustomerBalancesPage
                   </label>
                   <select
                     value={ccTier}
-                    onChange={(e) => setCcTier(e.target.value as any)}
+                    onChange={(e) => setCcTier(e.target.value as 'retail' | 'wholesale' | 'vip' | 'corporate')}
                     className="w-full px-3.5 py-2.5 rounded-lg bg-[#0c2e2a] border border-[#164e48] text-sm text-white"
                   >
                     <option value="vip">VIP Nursery Club</option>

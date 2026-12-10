@@ -1,4 +1,4 @@
-import { requireSupabase,throwOnError } from './client'
+import { requireSupabase } from './client'
 import { isBackendOffline } from '../lib/supabase'
 import { MOCK_PRODUCTS, MOCK_VENDORS, MOCK_BRANCHES, MOCK_WAREHOUSES, MOCK_LOCATIONS } from './mockData'
 import { getStoredProductsList } from './products'
@@ -14,6 +14,52 @@ const safe=(value:string)=>value.replaceAll(',',' ').replaceAll('%','\\%')
 const isUuid = (str: string | null | undefined): boolean =>
   typeof str === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(str)
 
+export function mapStoredProductToPurchaseProducts(
+  stored: ReturnType<typeof getStoredProductsList>,
+  overrides: ReturnType<typeof getStockBalanceOverrides>
+): PurchaseProduct[] {
+  const results: PurchaseProduct[] = []
+  for (const sp of stored) {
+    if (sp.product_status && sp.product_status.toLowerCase() !== 'active') continue
+    const variants = Array.isArray(sp.variants) && sp.variants.length > 0 ? sp.variants : [null]
+    for (const v of variants) {
+      if (v && v.is_active === false) continue
+      const varId = v?.id || `var-${sp.id}`
+      const ov = overrides[varId]
+      const onHand = ov?.available_quantity !== undefined ? ov.available_quantity : 0
+      const unitCost =
+        ov?.weighted_average_cost !== undefined
+          ? ov.weighted_average_cost
+          : Number(v?.purchase_price ?? v?.average_cost ?? 0)
+      const retailPrice =
+        ov?.retail_price !== undefined ? ov.retail_price : Number(v?.retail_price ?? 0)
+      const wholesalePrice = Number(v?.wholesale_price ?? Math.round(retailPrice * 0.88))
+      const rawUnit = (v?.attributes as { unit1?: { unit?: string } } | undefined)?.unit1?.unit
+      results.push({
+        company_id: 'company-babybloom',
+        product_variant_id: varId,
+        product_id: sp.id,
+        product_code: sp.product_code || `PRD-${sp.id}`,
+        product_name: sp.name || 'Custom Product',
+        variant_name: v?.colour || 'Default',
+        sku: v?.sku || sp.product_code || `SKU-${sp.id}`,
+        barcode: v?.barcode || null,
+        base_unit_id: sp.base_unit_id || 'unit-pcs',
+        unit_name: rawUnit || 'PCS',
+        preferred_vendor_id: sp.preferred_vendor_id || null,
+        preferred_vendor_name: null,
+        reorder_level: ov?.reorder_level !== undefined ? ov.reorder_level : Number(sp.reorder_level ?? 0),
+        retail_price: retailPrice,
+        wholesale_price: wholesalePrice,
+        last_purchase_cost: unitCost,
+        available_quantity: onHand,
+        company_available_quantity: onHand,
+      })
+    }
+  }
+  return results
+}
+
 export async function listPurchaseProducts(search='', locationId?: string):Promise<PurchaseProduct[]>{
   const trimmed = search.trim()
   const supabase = requireSupabase()
@@ -24,13 +70,13 @@ export async function listPurchaseProducts(search='', locationId?: string):Promi
   // 1. Try purchase_product_search view first (only when backend is online & authenticated)
   if (!isBackendOffline()) {
     try {
-      let q = supabase.from('purchase_product_search').select('*').order('product_name').limit(100)
+      let q = supabase.from('purchase_product_search').select('*').order('product_name').limit(500)
       if (trimmed) {
-        const { data: pbMatches } = await (supabase as any)
+        const { data: pbMatches } = await supabase
           .from('product_barcodes')
           .select('product_variant_id')
           .ilike('barcode', `%${s}%`)
-          .limit(30)
+          .limit(50)
 
         const extraVariantIds = ((pbMatches ?? []) as Array<{ product_variant_id: string }>).map(m => m.product_variant_id)
         let orClause = `product_code.ilike.%${s}%,product_name.ilike.%${s}%,sku.ilike.%${s}%,barcode.ilike.%${s}%`
@@ -53,13 +99,13 @@ export async function listPurchaseProducts(search='', locationId?: string):Promi
   // 2. Fallback to pos_product_search if purchase_product_search didn't yield
   if (products.length === 0 && !isBackendOffline()) {
     try {
-      let q2 = supabase.from('pos_product_search').select('*').order('product_name').limit(100)
+      let q2 = supabase.from('pos_product_search').select('*').order('product_name').limit(500)
       if (trimmed) {
-        const { data: pbMatches } = await (supabase as any)
+        const { data: pbMatches } = await supabase
           .from('product_barcodes')
           .select('product_variant_id')
           .ilike('barcode', `%${s}%`)
-          .limit(30)
+          .limit(50)
 
         const extraVariantIds = ((pbMatches ?? []) as Array<{ product_variant_id: string }>).map(m => m.product_variant_id)
         let orClause = `product_code.ilike.%${s}%,product_name.ilike.%${s}%,sku.ilike.%${s}%,barcode.ilike.%${s}%`
@@ -70,7 +116,7 @@ export async function listPurchaseProducts(search='', locationId?: string):Promi
       }
       const { data: posData, error: posErr } = await q2
       if (!posErr && posData && posData.length > 0) {
-        products = ((posData as any[]) ?? []).map(p => ({
+        products = ((posData as unknown as Array<PurchaseProduct & { selling_price?: number; cost_price?: number; last_cost?: number }>) ?? []).map(p => ({
           company_id: p.company_id || '',
           product_variant_id: p.product_variant_id,
           product_id: p.product_id,
@@ -96,10 +142,11 @@ export async function listPurchaseProducts(search='', locationId?: string):Promi
     }
   }
 
-  // 3. Fallback to direct product_variants query
-  if (products.length === 0 && !isBackendOffline()) {
+  // 3. Always supplement from direct product_variants query so newly added products
+  //    (including any without a matching units join in purchase_product_search) are never dropped
+  if (!isBackendOffline()) {
     try {
-      let q3 = supabase
+      const q3 = supabase
         .from('product_variants')
         .select(`
           id,
@@ -109,52 +156,162 @@ export async function listPurchaseProducts(search='', locationId?: string):Promi
           retail_price,
           wholesale_price,
           purchase_price,
+          average_cost,
+          is_active,
           products:products (
             id,
             product_code,
             name,
-            base_unit_id
+            base_unit_id,
+            product_status,
+            preferred_vendor_id,
+            reorder_level,
+            deleted_at
           )
         `)
         .is('deleted_at', null)
-        .limit(100)
-
-      if (trimmed) {
-        q3 = q3.or(`sku.ilike.%${s}%,barcode.ilike.%${s}%`)
-      }
+        .eq('is_active', true)
+        .order('created_at', { ascending: false })
+        .limit(500)
 
       const { data: pvData, error: pvErr } = await q3
-      if (!pvErr && pvData) {
-        products = ((pvData as any[]) ?? []).map(r => ({
-          company_id: '',
-          product_variant_id: r.id,
-          product_id: r.products?.id || '',
-          product_code: r.products?.product_code || '-',
-          product_name: r.products?.name || 'Unnamed',
-          variant_name: r.variant_name || 'Default',
-          sku: r.sku || '-',
-          barcode: r.barcode || null,
-          base_unit_id: r.products?.base_unit_id || '',
-          unit_name: 'PCS',
-          preferred_vendor_id: null,
-          preferred_vendor_name: null,
-          reorder_level: 0,
-          retail_price: Number(r.retail_price ?? 0),
-          wholesale_price: Number(r.wholesale_price ?? 0),
-          last_purchase_cost: Number(r.purchase_price ?? 0),
-          available_quantity: 0,
-          company_available_quantity: 0,
-        }))
+      if (!pvErr && Array.isArray(pvData) && pvData.length > 0) {
+        const existingVariantIds = new Set(products.map(p => p.product_variant_id))
+        const existingByVariant = new Map(products.map(p => [p.product_variant_id, p]))
+        const extraRows: PurchaseProduct[] = []
+
+        for (const r of pvData as unknown as Array<{
+          id: string
+          variant_name?: string
+          sku?: string
+          barcode?: string | null
+          retail_price?: number | null
+          wholesale_price?: number | null
+          purchase_price?: number | null
+          average_cost?: number | null
+          products?: {
+            id?: string
+            product_code?: string
+            name?: string
+            base_unit_id?: string
+            preferred_vendor_id?: string | null
+            reorder_level?: number | null
+            product_status?: string | null
+            deleted_at?: string | null
+          } | null
+        }>) {
+          const prod = r.products
+          if (!prod || prod.deleted_at || (prod.product_status && prod.product_status !== 'active')) {
+            continue
+          }
+          // Backfill last_purchase_cost if purchase_product_search returned null (no prior GRN yet)
+          const existing = existingByVariant.get(r.id)
+          if (existing) {
+            if ((!existing.last_purchase_cost || existing.last_purchase_cost <= 0) && Number(r.purchase_price || r.average_cost || 0) > 0) {
+              existing.last_purchase_cost = Number(r.purchase_price || r.average_cost || 0)
+            }
+            if (!existing.barcode && r.barcode) {
+              existing.barcode = r.barcode
+            }
+            continue
+          }
+          if (existingVariantIds.has(r.id)) continue
+          existingVariantIds.add(r.id)
+          extraRows.push({
+            company_id: '',
+            product_variant_id: r.id,
+            product_id: prod.id || '',
+            product_code: prod.product_code || '-',
+            product_name: prod.name || 'Unnamed',
+            variant_name: r.variant_name || 'Default',
+            sku: r.sku || '-',
+            barcode: r.barcode || null,
+            base_unit_id: prod.base_unit_id || '',
+            unit_name: 'PCS',
+            preferred_vendor_id: prod.preferred_vendor_id || null,
+            preferred_vendor_name: null,
+            reorder_level: Number(prod.reorder_level ?? 0),
+            retail_price: Number(r.retail_price ?? 0),
+            wholesale_price: Number(r.wholesale_price ?? 0),
+            last_purchase_cost: Number(r.purchase_price ?? r.average_cost ?? 0),
+            available_quantity: 0,
+            company_available_quantity: 0,
+          })
+        }
+
+        if (extraRows.length > 0) {
+          products = [...extraRows, ...products]
+        }
       }
     } catch {
-      // return empty
+      // ignore fallback errors cleanly
     }
   }
 
-  // Fallback to MOCK_PRODUCTS variants + custom products if offline or empty database
-  if (products.length === 0 && Array.isArray(MOCK_PRODUCTS) && MOCK_PRODUCTS.length > 0) {
-    const overrides = getStockBalanceOverrides()
-    const baseProducts: PurchaseProduct[] = MOCK_PRODUCTS.map((p: any) => {
+  // 4. Enrich DB products with barcodes from product_barcodes table (primary + secondary barcodes)
+  if (products.length > 0 && !isBackendOffline()) {
+    try {
+      const varIds = products.map(p => p.product_variant_id).filter(isUuid)
+      if (varIds.length > 0) {
+        const { data: bcRows } = await supabase
+          .from('product_barcodes')
+          .select('product_variant_id, barcode, is_primary, created_at')
+          .in('product_variant_id', varIds)
+          .order('is_primary', { ascending: false })
+          .order('created_at', { ascending: false })
+
+        if (Array.isArray(bcRows) && bcRows.length > 0) {
+          const barcodesByVariant = new Map<string, string[]>()
+          for (const br of bcRows as Array<{ product_variant_id?: string; barcode?: string | null }>) {
+            const vid = br.product_variant_id
+            const bc = (br.barcode || '').trim()
+            if (!vid || !bc) continue
+            const list = barcodesByVariant.get(vid) || []
+            if (!list.includes(bc)) list.push(bc)
+            barcodesByVariant.set(vid, list)
+          }
+
+          products = products.map((p) => {
+            const linked = barcodesByVariant.get(p.product_variant_id)
+            if (!linked || linked.length === 0) return p
+            const primary = p.barcode || linked[0] || null
+            const extras = linked.filter((b) => b !== primary)
+            return {
+              ...p,
+              barcode: primary,
+              extra_barcodes: extras.length > 0 ? extras : undefined,
+            }
+          })
+        }
+      }
+    } catch {
+      // non-fatal barcode enrichment
+    }
+  }
+
+  // 5. Always merge locally created / unsynced products from ProductsPage (bb_products_list)
+  const overrides = getStockBalanceOverrides()
+  const storedLocalProducts = mapStoredProductToPurchaseProducts(getStoredProductsList(), overrides)
+
+  if (products.length > 0) {
+    const existingProductIds = new Set(products.map(p => p.product_id))
+    const existingVariantIds = new Set(products.map(p => p.product_variant_id))
+    const existingSkus = new Set(products.map(p => (p.sku || '').toLowerCase()).filter(Boolean))
+
+    // Only prepend custom/newly created local products that are not already in the DB result set
+    const unsyncedLocal = storedLocalProducts.filter(
+      (lp) =>
+        lp.product_id.startsWith('prod-') &&
+        !existingProductIds.has(lp.product_id) &&
+        !existingVariantIds.has(lp.product_variant_id) &&
+        !existingSkus.has((lp.sku || '').toLowerCase())
+    )
+    if (unsyncedLocal.length > 0) {
+      products = [...unsyncedLocal, ...products]
+    }
+  } else if (Array.isArray(MOCK_PRODUCTS) && MOCK_PRODUCTS.length > 0) {
+    // Offline or empty database fallback
+    const baseProducts: PurchaseProduct[] = MOCK_PRODUCTS.map((p) => {
       const ov = overrides[p.id]
       const onHand = ov?.available_quantity !== undefined ? ov.available_quantity : Number(p.available_quantity ?? 25)
       const unitCost = ov?.weighted_average_cost !== undefined ? ov.weighted_average_cost : Number(p.cost_price ?? (p.retail_price ? p.retail_price * 0.72 : 1000))
@@ -164,7 +321,7 @@ export async function listPurchaseProducts(search='', locationId?: string):Promi
         product_variant_id: p.id,
         product_id: p.product_id || p.id,
         product_code: p.sku ? p.sku.split('-').slice(0, 2).join('-') : p.id,
-        product_name: p.product_name || p.name || 'Product Item',
+        product_name: p.product_name || (p as { name?: string }).name || 'Product Item',
         variant_name: p.variant_name || 'Standard Pack',
         sku: p.sku || `SKU-${p.id}`,
         barcode: p.barcode || null,
@@ -181,48 +338,23 @@ export async function listPurchaseProducts(search='', locationId?: string):Promi
       }
     })
 
-    const storedCustom = getStoredProductsList()
-      .filter((sp: any) => !baseProducts.some(bp => bp.product_id === sp.id || bp.sku === sp.product_code))
-      .map((sp: any) => {
-        const varId = `var-${sp.id}`
-        const ov = overrides[varId]
-        const onHand = ov?.available_quantity !== undefined ? ov.available_quantity : Number(sp.opening_stock ?? 18)
-        const unitCost = ov?.weighted_average_cost !== undefined ? ov.weighted_average_cost : Number(sp.cost_price ?? 1250)
-        const retailPrice = ov?.retail_price !== undefined ? ov.retail_price : Number(sp.retail_price ?? 1850)
-        return {
-          company_id: 'company-babybloom',
-          product_variant_id: varId,
-          product_id: sp.id,
-          product_code: sp.product_code || `PRD-${sp.id}`,
-          product_name: sp.name || 'Custom Product',
-          variant_name: 'Standard Retail Pack',
-          sku: sp.product_code || `SKU-${sp.id}`,
-          barcode: sp.barcode || null,
-          base_unit_id: sp.base_unit_id || 'unit-pcs',
-          unit_name: sp.unit_symbol || 'Pcs',
-          preferred_vendor_id: sp.preferred_vendor_id || 'vend-softlogic',
-          preferred_vendor_name: sp.preferred_vendor_name || 'Softlogic Baby Essentials Ltd',
-          reorder_level: ov?.reorder_level !== undefined ? ov.reorder_level : Number(sp.reorder_level ?? 10),
-          retail_price: retailPrice,
-          wholesale_price: Number(sp.wholesale_price ?? Math.round(retailPrice * 0.88)),
-          last_purchase_cost: unitCost,
-          available_quantity: onHand,
-          company_available_quantity: onHand,
-        }
-      })
+    const dedupedLocal = storedLocalProducts.filter(
+      (lp) => !baseProducts.some((bp) => bp.product_id === lp.product_id || bp.sku === lp.sku)
+    )
+    products = [...dedupedLocal, ...baseProducts]
+  }
 
-    products = [...storedCustom, ...baseProducts]
-
-    if (trimmed) {
-      const qLower = trimmed.toLowerCase()
-      products = products.filter(p =>
-        (p.product_name || '').toLowerCase().includes(qLower) ||
-        (p.variant_name || '').toLowerCase().includes(qLower) ||
-        (p.product_code || '').toLowerCase().includes(qLower) ||
-        (p.sku || '').toLowerCase().includes(qLower) ||
-        (p.barcode && p.barcode.toLowerCase().includes(qLower))
-      )
-    }
+  // Apply search filter across all merged rows (DB + product_barcodes + local)
+  if (trimmed) {
+    const qLower = trimmed.toLowerCase()
+    products = products.filter(p =>
+      (p.product_name || '').toLowerCase().includes(qLower) ||
+      (p.variant_name || '').toLowerCase().includes(qLower) ||
+      (p.product_code || '').toLowerCase().includes(qLower) ||
+      (p.sku || '').toLowerCase().includes(qLower) ||
+      (p.barcode && p.barcode.toLowerCase().includes(qLower)) ||
+      (Array.isArray(p.extra_barcodes) && p.extra_barcodes.some(bc => bc.toLowerCase().includes(qLower)))
+    )
   }
 
   // If locationId provided, query location-specific stock from current_stock
@@ -978,7 +1110,9 @@ function savePersistedPurchases(list: Array<{
 }>) {
   try {
     localStorage.setItem(CUSTOM_PURCHASES_KEY, JSON.stringify(list))
-  } catch {}
+  } catch (err) {
+    console.warn('Could not save persisted purchases to localStorage:', err)
+  }
 }
 
 export function getAllLocalPurchases(): Array<{
@@ -993,42 +1127,81 @@ export function getAllLocalPurchases(): Array<{
 }
 
 export async function createPurchaseDraft(header:Record<string,unknown>,items:Record<string,unknown>[],payments:Record<string,unknown>[]){
-  try {
-    const{data,error}=await rpc('create_purchase_draft',{p_header:header,p_items:items,p_payments:payments});
-    if (!error && data) return data as PurchaseActionResult;
-  } catch {}
+  if (!isBackendOffline()) {
+    let normalizedItems = items
+    if (items.some((item) => !isUuid(item.unit_id as string | undefined))) {
+      const sb = requireSupabase()
+      let { data: unitRow } = await sb
+        .from('units')
+        .select('id')
+        .eq('is_active', true)
+        .limit(1)
+        .maybeSingle()
+      if (!unitRow) {
+        const fallbackUnit = await sb.from('units').select('id').limit(1).maybeSingle()
+        unitRow = fallbackUnit.data
+      }
+      const fallbackUnitId = (unitRow as { id?: string } | null)?.id
+      if (fallbackUnitId) {
+        normalizedItems = items.map((item) =>
+          isUuid(item.unit_id as string | undefined) ? item : { ...item, unit_id: fallbackUnitId }
+        )
+      }
+    }
+    const { data, error } = await rpc('create_purchase_draft', {
+      p_header: header,
+      p_items: normalizedItems,
+      p_payments: payments,
+    })
+    if (error || !data) {
+      console.error('create_purchase_draft RPC failed:', error)
+      throw new Error(error?.message || 'Failed to create purchase draft in database')
+    }
+    return data as PurchaseActionResult
+  }
 
   const newId = `pur-${Date.now()}`
   const docNum = (header.purchase_number as string) || `PO-2026-${Math.floor(1000 + Math.random() * 9000)}`
   const vendorId = (header.vendor_id as string) || 'vend-softlogic'
   let vendor = MOCK_VENDORS.find(v => v.id === vendorId)
   if (!vendor && vendorId && !isBackendOffline()) {
-    try {
-      const { data: vData } = await requireSupabase()
+    const [{ data: vData, error: vErr }, { data: balData }] = await Promise.all([
+      requireSupabase()
         .from('vendors')
-        .select('id, vendor_code, name, phone, email, current_balance')
+        .select('id, vendor_code, name, phone, email, opening_balance, status')
         .eq('id', vendorId)
-        .maybeSingle()
-      if (vData) {
-        const vd = vData as unknown as {
-          id: string
-          vendor_code?: string
-          name?: string
-          phone?: string
-          email?: string
-          current_balance?: number
-        }
-        vendor = {
-          id: vd.id,
-          vendor_code: vd.vendor_code || 'VEND',
-          name: vd.name || (header.vendor_name as string) || 'Supplier',
-          phone: vd.phone || '',
-          email: vd.email || '',
-          current_balance: Number(vd.current_balance || 0),
-          is_active: true,
-        }
+        .maybeSingle(),
+      requireSupabase()
+        .from('supplier_balance')
+        .select('total_outstanding')
+        .eq('vendor_id', vendorId)
+        .maybeSingle(),
+    ])
+    if (vErr) {
+      console.error('Failed to fetch vendor details:', vErr)
+      throw vErr
+    }
+    if (vData) {
+      const vd = vData as unknown as {
+        id: string
+        vendor_code?: string
+        name?: string
+        phone?: string
+        email?: string
+        opening_balance?: number
+        status?: string
       }
-    } catch {}
+      const derivedBal = (balData as { total_outstanding?: number } | null)?.total_outstanding
+      vendor = {
+        id: vd.id,
+        vendor_code: vd.vendor_code || 'VEND',
+        name: vd.name || (header.vendor_name as string) || 'Supplier',
+        phone: vd.phone || '',
+        email: vd.email || '',
+        current_balance: Number(derivedBal ?? vd.opening_balance ?? 0),
+        is_active: vd.status ? vd.status === 'active' : true,
+      }
+    }
   }
   if (!vendor) {
     vendor = {
@@ -1124,7 +1297,7 @@ export async function createPurchaseDraft(header:Record<string,unknown>,items:Re
     vendor_id: vendor.id,
     payment_number: `SP-2026-${Math.floor(1000 + Math.random() * 9000)}`,
     payment_date: (pm.payment_date as string) || (header.purchase_date as string) || (new Date().toISOString().split('T')[0] ?? ''),
-    payment_method: ((pm.payment_method as string) || 'cash') as any,
+    payment_method: ((pm.payment_method as string) || 'cash') as PurchasePayment['payment_method'],
     amount: Number(pm.amount || 0),
     bank_account_id: (pm.bank_account_id as string) || null,
     cheque_id: (pm.cheque_id as string) || null,
@@ -1203,14 +1376,22 @@ export async function createPurchaseDraft(header:Record<string,unknown>,items:Re
 export async function createAndPostPurchase(header:Record<string,unknown>,items:Record<string,unknown>[],payments:Record<string,unknown>[]){
   const draft = await createPurchaseDraft(header, items, payments);
   let currentStatus = draft.status;
+  let activeStep = 'submit';
   try {
     const subRes = await purchaseAction('submit', draft.id);
     currentStatus = subRes.status;
+    activeStep = 'approve';
     const appRes = await purchaseAction('approve', draft.id);
     currentStatus = appRes.status;
+    activeStep = 'post';
     const postRes = await purchaseAction('post', draft.id);
     return { ...draft, ...postRes, status: 'posted' as const, autoPosted: true };
   } catch (err) {
+    console.error(`createAndPostPurchase failed at ${activeStep} for ${draft.document_number}:`, err);
+    if (!isBackendOffline()) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(`Purchase ${draft.document_number} saved as ${currentStatus}, but ${activeStep} failed: ${msg}`, { cause: err });
+    }
     return { ...draft, status: currentStatus, autoPosted: false, error: err };
   }
 }
@@ -1232,10 +1413,17 @@ export async function listPurchases(filters:{page?:number;pageSize?:number;searc
       if(filters.dateTo)q=q.lte('purchase_date',filters.dateTo);
 
       const {data,error,count}=await q;
-      if (!error && data && data.length > 0) {
+      if (!error && data) {
         return { rows: data as unknown as PurchaseRow[], count: count ?? 0 };
       }
-    } catch {}
+      if (error) {
+        console.error('listPurchases failed:', error)
+        throw new Error(error.message)
+      }
+    } catch (err) {
+      console.error('listPurchases failed:', err)
+      throw err
+    }
   }
 
   // Resilient fallback to persisted + MOCK_PURCHASES_DATA
@@ -1279,17 +1467,19 @@ export async function getPurchase(id:string){
       let itemsData: PurchaseItemRow[] = [];
       let paymentsData: PurchasePayment[] = [];
 
-      const headerRes = await (client.from('purchase_history' as any) as any).select('*').eq('id',id).single();
+      const headerRes = await (client.from('purchase_history' as 'customers').select('*').eq('id',id).single() as unknown as Promise<{ data: PurchaseRow | null; error: { message: string } | null }>);
       if (!headerRes.error && headerRes.data) {
-        headerData = headerRes.data as unknown as PurchaseRow;
-        const itemsRes = await (client.from('purchase_item_details' as any) as any).select('*').eq('purchase_id',id).order('created_at');
-        if (!itemsRes.error && itemsRes.data) itemsData = itemsRes.data as unknown as PurchaseItemRow[];
-        const paymentsRes = await (client.from('purchase_payment_history' as any) as any).select('*').eq('purchase_id',id).order('payment_date');
-        if (!paymentsRes.error && paymentsRes.data) paymentsData = paymentsRes.data as unknown as PurchasePayment[];
+        headerData = headerRes.data;
+        const itemsRes = await (client.from('purchase_item_details' as 'customers').select('*').eq('purchase_id',id).order('created_at') as unknown as Promise<{ data: PurchaseItemRow[] | null; error: { message: string } | null }>);
+        if (!itemsRes.error && itemsRes.data) itemsData = itemsRes.data;
+        const paymentsRes = await (client.from('purchase_payment_history' as 'customers').select('*').eq('purchase_id',id).order('payment_date') as unknown as Promise<{ data: PurchasePayment[] | null; error: { message: string } | null }>);
+        if (!paymentsRes.error && paymentsRes.data) paymentsData = paymentsRes.data;
 
         return { header: headerData, items: itemsData, payments: paymentsData };
       }
-    } catch {}
+    } catch (err) {
+      console.error('getPurchaseDetail failed:', err)
+    }
   }
 
   const all = getAllLocalPurchases()
@@ -1320,15 +1510,19 @@ export async function purchaseAction(
     ? { p_purchase_id: id, p_reason: reason }
     : { p_purchase_id: id }
 
-  try {
+  if (!isBackendOffline()) {
     const { data, error } = await rpc(names[action], args)
-    if (!error && data) return data as PurchaseActionResult
-  } catch {}
+    if (error || !data) {
+      console.error(`${names[action]} RPC failed:`, error)
+      throw new Error(error?.message || `Failed to ${action} purchase`)
+    }
+    return data as PurchaseActionResult
+  }
 
   const all = getAllLocalPurchases()
   const target = all.find(p => p.header.id === id)
   const inMemTarget = MOCK_PURCHASES_DATA.find(p => p.header.id === id)
-  const statusMap: Record<string, any> = {
+  const statusMap: Record<string, PurchaseRow['status']> = {
     submit: 'submitted',
     approve: 'approved',
     post: 'posted',
@@ -1697,7 +1891,9 @@ function savePersistedReturns(
 ) {
   try {
     localStorage.setItem(CUSTOM_PURCHASE_RETURNS_KEY, JSON.stringify(list))
-  } catch {}
+  } catch (err) {
+    console.warn('Could not save persisted purchase returns to localStorage:', err)
+  }
 }
 
 export function getAllLocalReturns(): Array<{
@@ -1711,10 +1907,14 @@ export function getAllLocalReturns(): Array<{
 }
 
 export async function createReturnDraft(header:Record<string,unknown>,items:Record<string,unknown>[]){
-  try {
-    const{data,error}=await rpc('create_purchase_return_draft',{p_header:header,p_items:items});
-    if (!error && data) return data as PurchaseActionResult;
-  } catch {}
+  if (!isBackendOffline()) {
+    const { data, error } = await rpc('create_purchase_return_draft', { p_header: header, p_items: items })
+    if (error || !data) {
+      console.error('create_purchase_return_draft RPC failed:', error)
+      throw new Error(error?.message || 'Failed to create purchase return draft')
+    }
+    return data as PurchaseActionResult
+  }
 
   const newId = `pret-${Date.now()}`
   const docNum = `PRN-2026-${Math.floor(1000 + Math.random() * 9000)}`
@@ -1847,10 +2047,17 @@ export async function listReturns(options?: ListReturnsOptions | number, pageSiz
 
       const from = (page - 1) * pageSize
       const { data, error, count } = await q.range(from, from + pageSize - 1)
-      if (!error && data && data.length > 0) {
+      if (!error && data) {
         return { rows: data as unknown as PurchaseReturnRow[], count: count ?? 0 }
       }
-    } catch {}
+      if (error) {
+        console.error('listPurchaseReturns failed:', error)
+        throw new Error(error.message)
+      }
+    } catch (err) {
+      console.error('listPurchaseReturns failed:', err)
+      throw err
+    }
   }
 
   let list = getAllLocalReturns().map(r => r.header)
@@ -1887,17 +2094,19 @@ export async function fetchPurchaseReturnDetails(returnId: string): Promise<{
 }> {
   if (!isBackendOffline() && isUuid(returnId)) {
     try {
-      const [headerRes, itemsRes] = (await Promise.all([
-        requireSupabase().from('purchase_return_history').select('*').eq('id', returnId).single(),
-        requireSupabase().from('purchase_return_item_details').select('*').eq('purchase_return_id', returnId).order('id')
-      ])) as any
+      const [headerRes, itemsRes] = await Promise.all([
+        requireSupabase().from('purchase_return_history' as 'customers').select('*').eq('id', returnId).single() as unknown as Promise<{ data: PurchaseReturnRow | null; error: { message: string } | null }>,
+        requireSupabase().from('purchase_return_item_details' as 'customers').select('*').eq('purchase_return_id', returnId).order('id') as unknown as Promise<{ data: PurchaseReturnItemDetail[] | null; error: { message: string } | null }>
+      ])
       if (!headerRes.error && headerRes.data) {
         return {
-          header: headerRes.data as unknown as PurchaseReturnRow,
-          items: (itemsRes.data ?? []) as unknown as PurchaseReturnItemDetail[],
+          header: headerRes.data,
+          items: itemsRes.data ?? [],
         }
       }
-    } catch {}
+    } catch (err) {
+      console.error('fetchPurchaseReturnDetails failed:', err)
+    }
   }
 
   const all = getAllLocalReturns()
@@ -1996,10 +2205,14 @@ export async function returnAction(
   }
   const args = action === 'reverse' ? { p_return_id: id, p_reason: reason } : { p_return_id: id }
 
-  try {
+  if (!isBackendOffline()) {
     const { data, error } = await rpc(names[action], args)
-    if (!error && data) return data as PurchaseActionResult
-  } catch {}
+    if (error || !data) {
+      console.error(`${names[action]} RPC failed:`, error)
+      throw new Error(error?.message || `Failed to ${action} purchase`)
+    }
+    return data as PurchaseActionResult
+  }
 
   const statusMap: Record<string, PurchaseRow['status']> = {
     submit: 'submitted',
@@ -2186,7 +2399,9 @@ export function getStoredSupplierPayments(): PurchasePayment[] {
       const parsed = JSON.parse(raw)
       if (Array.isArray(parsed) && parsed.length > 0) return parsed
     }
-  } catch {}
+  } catch (err) {
+    console.warn('Could not read stored supplier payments from localStorage:', err)
+  }
 
   const defaultPayments: PurchasePayment[] = [
     {
@@ -2235,26 +2450,32 @@ export function getStoredSupplierPayments(): PurchasePayment[] {
 
   try {
     localStorage.setItem(CUSTOM_SUPPLIER_PAYMENTS_KEY, JSON.stringify(defaultPayments))
-  } catch {}
+  } catch (err) {
+    console.warn('Could not initialize default supplier payments in localStorage:', err)
+  }
   return defaultPayments
 }
 
 export function saveStoredSupplierPayments(payments: PurchasePayment[]) {
   try {
     localStorage.setItem(CUSTOM_SUPPLIER_PAYMENTS_KEY, JSON.stringify(payments))
-  } catch {}
+  } catch (err) {
+    console.warn('Could not save supplier payments to localStorage:', err)
+  }
 }
 
 export async function listSupplierBalances(search=''):Promise<SupplierBalance[]>{
-  let remoteRows: SupplierBalance[] = []
   if (!isBackendOffline()) {
-    try {
-      let q=requireSupabase().from('supplier_balance').select('*').order('vendor_name');
-      if(search)q=q.or(`vendor_code.ilike.%${safe(search)}%,vendor_name.ilike.%${safe(search)}%`);
-      const{data,error}=await q;
-      if (!error && data && data.length > 0) remoteRows = data as unknown as SupplierBalance[]
-    } catch {}
+    let q=requireSupabase().from('supplier_balance').select('*').order('vendor_name');
+    if(search)q=q.or(`vendor_code.ilike.%${safe(search)}%,vendor_name.ilike.%${safe(search)}%`);
+    const{data,error}=await q;
+    if (error) {
+      console.error('listSupplierBalances failed:', error)
+      throw new Error(error.message)
+    }
+    return (data ?? []) as unknown as SupplierBalance[]
   }
+  const remoteRows: SupplierBalance[] = []
 
   const allPurchases = getAllLocalPurchases()
   const allReturns = getAllLocalReturns()
@@ -2273,26 +2494,46 @@ export async function listSupplierBalances(search=''):Promise<SupplierBalance[]>
     })
   }
   if (!isBackendOffline()) {
-    try {
-      const { data: vList, error: vErr } = await requireSupabase()
+    const [{ data: vList, error: vErr }, { data: balRows }] = await Promise.all([
+      requireSupabase()
         .from('vendors')
-        .select('id, vendor_code, name, phone, email, current_balance')
-        .eq('is_active', true)
-      if (!vErr && vList) {
-        for (const v of vList as unknown as Array<{ id: string; vendor_code?: string; name?: string; phone?: string | null; email?: string | null; current_balance?: number }>) {
-          if (!vendorPool.has(v.id)) {
-            vendorPool.set(v.id, {
-              id: v.id,
-              vendor_code: v.vendor_code || 'VEND',
-              name: v.name || 'Supplier',
-              phone: v.phone || null,
-              email: v.email || null,
-              current_balance: Number(v.current_balance || 0),
-            })
-          }
+        .select('id, vendor_code, name, phone, email, opening_balance, status')
+        .eq('status', 'active'),
+      requireSupabase()
+        .from('supplier_balance')
+        .select('vendor_id, opening_balance, total_outstanding'),
+    ])
+    if (vErr) {
+      console.error('Failed to fetch active vendors:', vErr)
+      throw vErr
+    }
+    const balByVendor = new Map<string, number>()
+    for (const br of (balRows || []) as Array<{ vendor_id?: string; opening_balance?: number; total_outstanding?: number }>) {
+      if (br.vendor_id) {
+        balByVendor.set(br.vendor_id, Number(br.opening_balance ?? 0))
+      }
+    }
+    if (vList) {
+      for (const v of vList as unknown as Array<{
+        id: string
+        vendor_code?: string
+        name?: string
+        phone?: string | null
+        email?: string | null
+        opening_balance?: number
+      }>) {
+        if (!vendorPool.has(v.id)) {
+          vendorPool.set(v.id, {
+            id: v.id,
+            vendor_code: v.vendor_code || 'VEND',
+            name: v.name || 'Supplier',
+            phone: v.phone || null,
+            email: v.email || null,
+            current_balance: Number(balByVendor.get(v.id) ?? v.opening_balance ?? 0),
+          })
         }
       }
-    } catch {}
+    }
   }
   for (const p of allPurchases) {
     if (p.header.vendor_id && !vendorPool.has(p.header.vendor_id)) {
@@ -2314,7 +2555,9 @@ export async function listSupplierBalances(search=''):Promise<SupplierBalance[]>
       const parsed = JSON.parse(rawNotes)
       if (Array.isArray(parsed)) postedVendorNotes = parsed
     }
-  } catch {}
+  } catch (err) {
+    console.warn('Could not read debit/credit notes from localStorage:', err)
+  }
 
   let rows: SupplierBalance[] = Array.from(vendorPool.values()).map(v => {
     const vPurchases = allPurchases.filter(p => p.header.vendor_id === v.id && p.header.status === 'posted')
@@ -2412,7 +2655,7 @@ export async function listSupplierBalances(search=''):Promise<SupplierBalance[]>
 }
 
 export async function listSupplierStatement(vendorId:string,dateFrom?:string,dateTo?:string,branchId?:string,entryType?:string,outstandingOnly=false):Promise<SupplierStatement[]>{
-  let remoteStmt: SupplierStatement[] = []
+  const remoteStmt: SupplierStatement[] = []
   if (!isBackendOffline()) {
     try {
       let q=requireSupabase().from('supplier_statement').select('*').eq('vendor_id',vendorId).order('entry_date').order('created_at').order('id');
@@ -2422,8 +2665,15 @@ export async function listSupplierStatement(vendorId:string,dateFrom?:string,dat
       if(entryType)q=q.eq('entry_type',entryType);
       if(outstandingOnly)q=q.gt('running_balance',0);
       const{data,error}=await q;
-      if (!error && data && data.length > 0) remoteStmt = data as unknown as SupplierStatement[]
-    } catch {}
+      if (error) {
+        console.error('listSupplierStatement failed:', error)
+        throw new Error(error.message)
+      }
+      return (data ?? []) as unknown as SupplierStatement[]
+    } catch (err) {
+      console.error('listSupplierStatement failed:', err)
+      throw err
+    }
   }
 
   const allPurchases = getAllLocalPurchases().filter(p => p.header.vendor_id === vendorId && p.header.status === 'posted')
@@ -2593,14 +2843,35 @@ export async function listSupplierStatement(vendorId:string,dateFrom?:string,dat
   rawItems.sort((a, b) => a.sortKey.localeCompare(b.sortKey))
 
   let running = 0
-  let statementRows: SupplierStatement[] = rawItems.map(({ sortKey: _sk, ...item }) => {
-    running += item.credit_amount - item.debit_amount
+  let statementRows: SupplierStatement[] = rawItems.map((entry) => {
+    const ext = entry as typeof entry & {
+      vendor_id?: string
+      reference_type?: string
+      reference_id?: string
+      overdue?: boolean
+      branch_id?: string
+      due_date?: string | null
+      notes?: string | null
+      branch_name?: string
+      created_user?: string | null
+    }
+    running += ext.credit_amount - ext.debit_amount
     return {
-      ...item,
-      due_date: (item as any).due_date ?? null,
-      notes: (item as any).notes ?? null,
-      branch_name: (item as any).branch_name || 'Main Store',
-      created_user: (item as any).created_user ?? null,
+      id: ext.id,
+      vendor_id: ext.vendor_id || vendorId,
+      entry_date: ext.entry_date,
+      entry_type: ext.entry_type,
+      reference_type: ext.reference_type || 'purchase',
+      reference_id: ext.reference_id || ext.id,
+      reference_number: ext.reference_number,
+      debit_amount: ext.debit_amount,
+      credit_amount: ext.credit_amount,
+      overdue: ext.overdue ?? false,
+      branch_id: ext.branch_id || '',
+      due_date: ext.due_date ?? null,
+      notes: ext.notes ?? null,
+      branch_name: ext.branch_name || 'Main Store',
+      created_user: ext.created_user ?? null,
       running_balance: running,
     }
   })
@@ -2617,8 +2888,15 @@ export async function listSupplierPayments():Promise<PurchasePayment[]>{
   if (!isBackendOffline()) {
     try {
       const{data,error}=await requireSupabase().from('purchase_payment_history').select('*').order('payment_date',{ascending:false}).limit(100);
-      if (!error && data && data.length > 0) return data as unknown as PurchasePayment[]
-    } catch {}
+      if (error) {
+        console.error('listSupplierPayments failed:', error)
+        throw new Error(error.message)
+      }
+      return (data ?? []) as unknown as PurchasePayment[]
+    } catch (err) {
+      console.error('listSupplierPayments failed:', err)
+      throw err
+    }
   }
   const purchasePayments = getAllLocalPurchases().flatMap(p => p.payments)
   const stored = getStoredSupplierPayments()
@@ -2633,10 +2911,12 @@ export async function listSupplierPayments():Promise<PurchasePayment[]>{
 
 export async function createSupplierPayment(input:Record<string,unknown>){
   if (!isBackendOffline()) {
-    try {
-      const{data,error}=await rpc('create_supplier_payment',{p_input:input});
-      if (!error && data) return data as PurchaseActionResult;
-    } catch {}
+    const { data, error } = await rpc('create_supplier_payment', { p_input: input })
+    if (error || !data) {
+      console.error('create_supplier_payment RPC failed:', error)
+      throw new Error(error?.message || 'Failed to create supplier payment')
+    }
+    return data as PurchaseActionResult
   }
 
   const newId = `sp-${Date.now()}`
@@ -2650,7 +2930,7 @@ export async function createSupplierPayment(input:Record<string,unknown>){
     id: newId,
     payment_number: docNum,
     payment_date: (input.payment_date as string) || new Date().toISOString().slice(0, 10),
-    payment_method: (input.payment_method as any) || 'cash',
+    payment_method: (input.payment_method as PurchasePayment['payment_method']) || 'cash',
     amount: Number(input.amount || 0),
     status: 'posted',
     reference_number: (input.reference_number as string) || null,
@@ -2680,10 +2960,15 @@ export async function createSupplierPayment(input:Record<string,unknown>){
 
 export async function paymentAction(action:'post'|'reverse',id:string,reason=''){
   if (!isBackendOffline()) {
-    try {
-      const{data,error}=await rpc(action==='post'?'post_supplier_payment':'reverse_supplier_payment',action==='post'?{p_payment_id:id}:{p_payment_id:id,p_reason:reason});
-      if (!error && data) return data as PurchaseActionResult
-    } catch {}
+    const { data, error } = await rpc(
+      action === 'post' ? 'post_supplier_payment' : 'reverse_supplier_payment',
+      action === 'post' ? { p_payment_id: id } : { p_payment_id: id, p_reason: reason }
+    )
+    if (error || !data) {
+      console.error(`Supplier payment ${action} RPC failed:`, error)
+      throw new Error(error?.message || `Failed to ${action} supplier payment`)
+    }
+    return data as PurchaseActionResult
   }
 
   const existing = getStoredSupplierPayments()
