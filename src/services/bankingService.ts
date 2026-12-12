@@ -21,17 +21,6 @@ const getTable = (tableName: string) => requireSupabase().from(tableName as 'cus
 const isUuid = (str: string | null | undefined): boolean =>
   typeof str === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(str)
 
-function toValidUuid(val: string): string {
-  if (isUuid(val)) return val
-  let hash = 0
-  for (let i = 0; i < val.length; i++) {
-    hash = (hash << 5) - hash + val.charCodeAt(i)
-    hash |= 0
-  }
-  const hex = Math.abs(hash).toString(16).padStart(8, '0')
-  return `00000000-0000-4000-8000-${hex.padStart(12, '0')}`
-}
-
 export const STORAGE_KEY_CHEQUES = 'bb_cheques_list'
 export const STORAGE_KEY_BOOKS = 'bb_cheque_books_list'
 export const STORAGE_KEY_CARDS = 'bb_bank_cards_list'
@@ -291,41 +280,37 @@ export function saveStoredBankCards(list: BankCard[]): void {
 // ── 1. Cheque Books ──────────────────────────────────────────────────────────
 
 export async function fetchChequeBooks(branchId?: string): Promise<ChequeBook[]> {
-  const localList = getStoredChequeBooks()
-
   if (!isBackendOffline()) {
-    try {
-      const companyId = await currentCompanyId()
-      const client = requireSupabase()
-      const session = (await client.auth.getSession()).data.session
+    const companyId = await currentCompanyId()
+    if (!isUuid(companyId)) return []
 
-      if (session && isUuid(companyId)) {
-        let query = getTable('cheque_books')
-          .select('*, bank_accounts(account_name)')
-          .eq('company_id', companyId)
-          .order('created_at', { ascending: false })
+    let query = getTable('cheque_books')
+      .select('*')
+      .eq('company_id', companyId)
+      .order('created_at', { ascending: false })
 
-        if (branchId && isUuid(branchId)) {
-          query = query.eq('branch_id', branchId)
-        }
-
-        const { data, error } = await query
-        if (!error && data) {
-          const remoteRows = (data as unknown as Array<ChequeBook & { bank_accounts?: { account_name?: string } }>).map(
-            (b) => ({
-              ...b,
-              bank_account_name: b.bank_accounts?.account_name || b.bank_account_name,
-            })
-          )
-          saveStoredChequeBooks(remoteRows)
-          return remoteRows
-        }
-      }
-    } catch {
-      // fallback
+    if (branchId && isUuid(branchId)) {
+      query = query.eq('branch_id', branchId)
     }
+
+    const [{ data, error }, { data: baRows }] = await Promise.all([
+      query,
+      getTable('bank_accounts').select('id, account_name').eq('company_id', companyId),
+    ])
+    if (error) {
+      console.error('fetchChequeBooks failed:', error)
+      throw new Error(error.message)
+    }
+    const baMap = new Map(
+      ((baRows ?? []) as unknown as Array<{ id: string; account_name: string }>).map((a) => [a.id, a.account_name])
+    )
+    return ((data ?? []) as unknown as ChequeBook[]).map((b) => ({
+      ...b,
+      bank_account_name: baMap.get(b.bank_account_id) || b.bank_account_name,
+    }))
   }
 
+  const localList = getStoredChequeBooks()
   return branchId ? localList.filter((b) => b.branch_id === branchId) : localList
 }
 
@@ -334,6 +319,52 @@ export async function createChequeBook(payload: z.infer<typeof ChequeBookSchema>
   const companyId = await currentCompanyId()
   const bankAccounts = await listLookup('bank_accounts', 'account_name').catch(() => [])
   const matchedBank = bankAccounts.find((b) => b.value === valid.bank_account_id)
+
+  if (!isBackendOffline()) {
+    if (!isUuid(companyId)) throw new Error('Company context is not loaded.')
+    if (!isUuid(valid.branch_id)) throw new Error('Please select a valid branch.')
+    if (!isUuid(valid.bank_account_id)) throw new Error('Please select a valid bank account.')
+
+    const { data, error } = await getTable('cheque_books')
+      .insert({
+        company_id: companyId,
+        branch_id: valid.branch_id,
+        bank_account_id: valid.bank_account_id,
+        book_number: valid.book_number,
+        start_number: valid.start_number,
+        end_number: valid.end_number,
+        current_number: valid.start_number,
+        status: 'active',
+      } as unknown as never)
+      .select('*')
+      .single()
+
+    if (error || !data) {
+      console.error('createChequeBook failed:', error)
+      throw new Error(error?.message || 'Failed to register cheque book.')
+    }
+
+    const inserted = {
+      ...(data as unknown as ChequeBook),
+      bank_account_name: matchedBank?.label,
+    }
+
+    await logSystemAction({
+      branchId: inserted.branch_id,
+      eventType: 'other',
+      severity: 'info',
+      targetTable: 'cheque_books',
+      targetId: inserted.id,
+      action: 'cheque_book_registered',
+      title: `Registered Cheque Book ${inserted.book_number} (${inserted.start_number}–${inserted.end_number})`,
+      details: {
+        book_number: inserted.book_number,
+        bank_account_name: inserted.bank_account_name,
+      },
+    })
+
+    return inserted
+  }
 
   const newBook: ChequeBook = {
     id: `cb-${Date.now()}`,
@@ -352,92 +383,43 @@ export async function createChequeBook(payload: z.infer<typeof ChequeBookSchema>
 
   const existing = getStoredChequeBooks()
   saveStoredChequeBooks([newBook, ...existing])
-
-  if (!isBackendOffline() && isUuid(companyId)) {
-    try {
-      const client = requireSupabase()
-      const session = (await client.auth.getSession()).data.session
-      if (session) {
-        const { data, error } = await getTable('cheque_books')
-          .insert({
-            company_id: toValidUuid(companyId),
-            branch_id: toValidUuid(valid.branch_id),
-            bank_account_id: toValidUuid(valid.bank_account_id),
-            book_number: valid.book_number,
-            start_number: valid.start_number,
-            end_number: valid.end_number,
-            current_number: valid.start_number,
-            status: 'active',
-          } as unknown as never)
-          .select()
-          .single()
-
-        if (!error && data) {
-          const inserted = data as unknown as ChequeBook
-          newBook.id = inserted.id
-          saveStoredChequeBooks([newBook, ...existing])
-        }
-      }
-    } catch {
-      // optimistic update maintained
-    }
-  }
-
-  await logSystemAction({
-    branchId: newBook.branch_id,
-    eventType: 'other',
-    severity: 'info',
-    targetTable: 'cheque_books',
-    targetId: newBook.id,
-    action: 'cheque_book_registered',
-    title: `Registered Cheque Book ${newBook.book_number} (${newBook.start_number}–${newBook.end_number})`,
-    details: {
-      book_number: newBook.book_number,
-      bank_account_name: newBook.bank_account_name,
-    },
-  })
-
   return newBook
 }
 
 // ── 2. Cheques Lifecycle ─────────────────────────────────────────────────────
 
 export async function fetchCheques(filters?: { branchId?: string; direction?: string; status?: string }): Promise<Cheque[]> {
-  const localList = getStoredCheques()
-
   if (!isBackendOffline()) {
-    try {
-      const companyId = await currentCompanyId()
-      const client = requireSupabase()
-      const session = (await client.auth.getSession()).data.session
+    const companyId = await currentCompanyId()
+    if (!isUuid(companyId)) return []
 
-      if (session && isUuid(companyId)) {
-        let query = getTable('cheques')
-          .select('*, bank_accounts(account_name)')
-          .eq('company_id', companyId)
-          .order('due_date', { ascending: true })
+    let query = getTable('cheques')
+      .select('*')
+      .eq('company_id', companyId)
+      .order('due_date', { ascending: true })
 
-        if (filters?.branchId && isUuid(filters.branchId)) query = query.eq('branch_id', filters.branchId)
-        if (filters?.direction && filters.direction !== 'all') query = query.eq('direction', filters.direction)
-        if (filters?.status && filters.status !== 'all') query = query.eq('status', filters.status)
+    if (filters?.branchId && isUuid(filters.branchId)) query = query.eq('branch_id', filters.branchId)
+    if (filters?.direction && filters.direction !== 'all') query = query.eq('direction', filters.direction)
+    if (filters?.status && filters.status !== 'all') query = query.eq('status', filters.status)
 
-        const { data, error } = await query
-        if (!error && data) {
-          const remoteRows = (data as unknown as Array<Cheque & { bank_accounts?: { account_name?: string } }>).map(
-            (c) => ({
-              ...c,
-              bank_account_name: c.bank_accounts?.account_name || c.bank_account_name,
-            })
-          )
-          saveStoredCheques(remoteRows)
-          return filterCheques(remoteRows, filters)
-        }
-      }
-    } catch {
-      // fallback
+    const [{ data, error }, { data: baRows }] = await Promise.all([
+      query,
+      getTable('bank_accounts').select('id, account_name').eq('company_id', companyId),
+    ])
+    if (error) {
+      console.error('fetchCheques failed:', error)
+      throw new Error(error.message)
     }
+    const baMap = new Map(
+      ((baRows ?? []) as unknown as Array<{ id: string; account_name: string }>).map((a) => [a.id, a.account_name])
+    )
+    return ((data ?? []) as unknown as Cheque[]).map((c) => ({
+      ...c,
+      bank_account_name: (c.bank_account_id ? baMap.get(c.bank_account_id) : undefined) || c.bank_account_name,
+    }))
   }
 
+  const localList = getStoredCheques()
   return filterCheques(localList, filters)
 }
 
@@ -463,6 +445,59 @@ export async function createCheque(payload: z.infer<typeof ChequeSchema>): Promi
   const companyId = await currentCompanyId()
   const bankAccounts = await listLookup('bank_accounts', 'account_name').catch(() => [])
   const matchedBank = bankAccounts.find((b) => b.value === valid.bank_account_id)
+  const issueDate = valid.issue_date || new Date().toISOString().split('T')[0] || ''
+  const dueDate = valid.due_date || new Date().toISOString().split('T')[0] || ''
+
+  if (!isBackendOffline()) {
+    if (!isUuid(companyId)) throw new Error('Company context is not loaded.')
+    if (!isUuid(valid.branch_id)) throw new Error('Please select a valid branch.')
+
+    const { data, error } = await getTable('cheques')
+      .insert({
+        company_id: companyId,
+        branch_id: valid.branch_id,
+        direction: valid.direction,
+        bank_account_id: valid.bank_account_id && isUuid(valid.bank_account_id) ? valid.bank_account_id : null,
+        cheque_number: valid.cheque_number,
+        payee_payor_name: valid.payee_payor_name,
+        bank_name: valid.bank_name || null,
+        amount: valid.amount,
+        issue_date: issueDate,
+        due_date: dueDate,
+        status: 'in_hand',
+        notes: valid.notes || null,
+      } as unknown as never)
+      .select('*')
+      .single()
+
+    if (error || !data) {
+      console.error('createCheque failed:', error)
+      throw new Error(error?.message || 'Failed to register cheque.')
+    }
+
+    const inserted = {
+      ...(data as unknown as Cheque),
+      bank_account_name: matchedBank?.label,
+    }
+
+    await logSystemAction({
+      branchId: inserted.branch_id,
+      eventType: 'other',
+      severity: 'info',
+      targetTable: 'cheques',
+      targetId: inserted.id,
+      action: 'cheque_registered',
+      title: `Registered ${inserted.direction === 'inbound' ? 'Inbound' : 'Outbound'} Cheque ${inserted.cheque_number} (Rs. ${inserted.amount.toLocaleString()})`,
+      details: {
+        cheque_number: inserted.cheque_number,
+        direction: inserted.direction,
+        payee_payor_name: inserted.payee_payor_name,
+        amount: inserted.amount,
+      },
+    })
+
+    return inserted
+  }
 
   const newCheque: Cheque = {
     id: `chq-${Date.now()}`,
@@ -475,8 +510,8 @@ export async function createCheque(payload: z.infer<typeof ChequeSchema>): Promi
     payee_payor_name: valid.payee_payor_name,
     bank_name: valid.bank_name || null,
     amount: valid.amount,
-    issue_date: valid.issue_date || new Date().toISOString().split('T')[0] || '',
-    due_date: valid.due_date || new Date().toISOString().split('T')[0] || '',
+    issue_date: issueDate,
+    due_date: dueDate,
     status: 'in_hand',
     deposit_date: null,
     clear_date: null,
@@ -491,57 +526,6 @@ export async function createCheque(payload: z.infer<typeof ChequeSchema>): Promi
 
   const existing = getStoredCheques()
   saveStoredCheques([newCheque, ...existing])
-
-  if (!isBackendOffline() && isUuid(companyId)) {
-    try {
-      const client = requireSupabase()
-      const session = (await client.auth.getSession()).data.session
-      if (session) {
-        const { data, error } = await getTable('cheques')
-          .insert({
-            company_id: toValidUuid(companyId),
-            branch_id: toValidUuid(valid.branch_id),
-            direction: valid.direction,
-            bank_account_id: valid.bank_account_id && isUuid(valid.bank_account_id) ? valid.bank_account_id : null,
-            cheque_number: valid.cheque_number,
-            payee_payor_name: valid.payee_payor_name,
-            bank_name: valid.bank_name || null,
-            amount: valid.amount,
-            issue_date: newCheque.issue_date,
-            due_date: newCheque.due_date,
-            status: 'in_hand',
-            notes: valid.notes || null,
-          } as unknown as never)
-          .select()
-          .single()
-
-        if (!error && data) {
-          const inserted = data as unknown as Cheque
-          newCheque.id = inserted.id
-          saveStoredCheques([newCheque, ...existing])
-        }
-      }
-    } catch {
-      // optimistic fallback kept
-    }
-  }
-
-  await logSystemAction({
-    branchId: newCheque.branch_id,
-    eventType: 'other',
-    severity: 'info',
-    targetTable: 'cheques',
-    targetId: newCheque.id,
-    action: 'cheque_registered',
-    title: `Registered ${newCheque.direction === 'inbound' ? 'Inbound' : 'Outbound'} Cheque ${newCheque.cheque_number} (Rs. ${newCheque.amount.toLocaleString()})`,
-    details: {
-      cheque_number: newCheque.cheque_number,
-      direction: newCheque.direction,
-      payee_payor_name: newCheque.payee_payor_name,
-      amount: newCheque.amount,
-    },
-  })
-
   return newCheque
 }
 
@@ -720,41 +704,37 @@ export async function transitionCheque(
 // ── 3. Bank Cards ────────────────────────────────────────────────────────────
 
 export async function fetchBankCards(branchId?: string): Promise<BankCard[]> {
-  const localList = getStoredBankCards()
-
   if (!isBackendOffline()) {
-    try {
-      const companyId = await currentCompanyId()
-      const client = requireSupabase()
-      const session = (await client.auth.getSession()).data.session
+    const companyId = await currentCompanyId()
+    if (!isUuid(companyId)) return []
 
-      if (session && isUuid(companyId)) {
-        let query = getTable('bank_cards')
-          .select('*, bank_accounts(account_name)')
-          .eq('company_id', companyId)
-          .order('created_at', { ascending: false })
+    let query = getTable('bank_cards')
+      .select('*')
+      .eq('company_id', companyId)
+      .order('created_at', { ascending: false })
 
-        if (branchId && isUuid(branchId)) {
-          query = query.eq('branch_id', branchId)
-        }
-
-        const { data, error } = await query
-        if (!error && data) {
-          const remoteRows = (data as unknown as Array<BankCard & { bank_accounts?: { account_name?: string } }>).map(
-            (card) => ({
-              ...card,
-              bank_account_name: card.bank_accounts?.account_name || card.bank_account_name,
-            })
-          )
-          saveStoredBankCards(remoteRows)
-          return remoteRows
-        }
-      }
-    } catch {
-      // fallback
+    if (branchId && isUuid(branchId)) {
+      query = query.eq('branch_id', branchId)
     }
+
+    const [{ data, error }, { data: baRows }] = await Promise.all([
+      query,
+      getTable('bank_accounts').select('id, account_name').eq('company_id', companyId),
+    ])
+    if (error) {
+      console.error('fetchBankCards failed:', error)
+      throw new Error(error.message)
+    }
+    const baMap = new Map(
+      ((baRows ?? []) as unknown as Array<{ id: string; account_name: string }>).map((a) => [a.id, a.account_name])
+    )
+    return ((data ?? []) as unknown as BankCard[]).map((card) => ({
+      ...card,
+      bank_account_name: baMap.get(card.bank_account_id) || card.bank_account_name,
+    }))
   }
 
+  const localList = getStoredBankCards()
   return branchId ? localList.filter((c) => c.branch_id === branchId) : localList
 }
 
@@ -763,6 +743,55 @@ export async function createBankCard(payload: z.infer<typeof BankCardSchema>): P
   const companyId = await currentCompanyId()
   const bankAccounts = await listLookup('bank_accounts', 'account_name').catch(() => [])
   const matchedBank = bankAccounts.find((b) => b.value === valid.bank_account_id)
+
+  if (!isBackendOffline()) {
+    if (!isUuid(companyId)) throw new Error('Company context is not loaded.')
+    if (!isUuid(valid.branch_id)) throw new Error('Please select a valid branch.')
+    if (!isUuid(valid.bank_account_id)) throw new Error('Please select a valid bank account.')
+
+    const { data, error } = await getTable('bank_cards')
+      .insert({
+        company_id: companyId,
+        branch_id: valid.branch_id,
+        bank_account_id: valid.bank_account_id,
+        card_holder: valid.card_holder,
+        card_number_last4: valid.card_number_last4,
+        card_type: valid.card_type,
+        expiry_month: valid.expiry_month,
+        expiry_year: valid.expiry_year,
+        status: 'active',
+      } as unknown as never)
+      .select('*')
+      .single()
+
+    if (error || !data) {
+      console.error('createBankCard failed:', error)
+      throw new Error(error?.message || 'Failed to register bank card.')
+    }
+
+    const inserted = {
+      ...(data as unknown as BankCard),
+      bank_account_name: matchedBank?.label,
+    }
+
+    await logSystemAction({
+      branchId: inserted.branch_id,
+      eventType: 'other',
+      severity: 'info',
+      targetTable: 'bank_cards',
+      targetId: inserted.id,
+      action: 'bank_card_registered',
+      title: `Registered ${inserted.card_type.toUpperCase()} Card **** ${inserted.card_number_last4} (${inserted.card_holder})`,
+      details: {
+        card_holder: inserted.card_holder,
+        card_number_last4: inserted.card_number_last4,
+        card_type: inserted.card_type,
+        bank_account_name: inserted.bank_account_name,
+      },
+    })
+
+    return inserted
+  }
 
   const newCard: BankCard = {
     id: `card-${Date.now()}`,
@@ -781,53 +810,5 @@ export async function createBankCard(payload: z.infer<typeof BankCardSchema>): P
 
   const existing = getStoredBankCards()
   saveStoredBankCards([newCard, ...existing])
-
-  if (!isBackendOffline() && isUuid(companyId)) {
-    try {
-      const client = requireSupabase()
-      const session = (await client.auth.getSession()).data.session
-      if (session) {
-        const { data, error } = await getTable('bank_cards')
-          .insert({
-            company_id: toValidUuid(companyId),
-            branch_id: toValidUuid(valid.branch_id),
-            bank_account_id: toValidUuid(valid.bank_account_id),
-            card_holder: valid.card_holder,
-            card_number_last4: valid.card_number_last4,
-            card_type: valid.card_type,
-            expiry_month: valid.expiry_month,
-            expiry_year: valid.expiry_year,
-            status: 'active',
-          } as unknown as never)
-          .select()
-          .single()
-
-        if (!error && data) {
-          const inserted = data as unknown as BankCard
-          newCard.id = inserted.id
-          saveStoredBankCards([newCard, ...existing])
-        }
-      }
-    } catch {
-      // fallback
-    }
-  }
-
-  await logSystemAction({
-    branchId: newCard.branch_id,
-    eventType: 'other',
-    severity: 'info',
-    targetTable: 'bank_cards',
-    targetId: newCard.id,
-    action: 'bank_card_registered',
-    title: `Registered ${newCard.card_type.toUpperCase()} Card **** ${newCard.card_number_last4} (${newCard.card_holder})`,
-    details: {
-      card_holder: newCard.card_holder,
-      card_number_last4: newCard.card_number_last4,
-      card_type: newCard.card_type,
-      bank_account_name: newCard.bank_account_name,
-    },
-  })
-
   return newCard
 }

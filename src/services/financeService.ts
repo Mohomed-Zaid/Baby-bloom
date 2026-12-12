@@ -3068,13 +3068,11 @@ export async function fetchCashBankLedger(
 
 export async function fetchBankAccountsLookup() {
   if (!isBackendOffline()) {
-    const companyId = await currentCompanyId()
     const [{ data, error }, { data: bankRows }] = await Promise.all([
       getTable('bank_accounts')
         .select('id, account_number, account_name, ledger_account_id, bank_id, deleted_at')
-        .eq('company_id', companyId)
         .eq('is_active', true),
-      getTable('banks').select('id, name').eq('company_id', companyId),
+      getTable('banks').select('id, name'),
     ])
 
     if (error) {

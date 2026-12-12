@@ -444,9 +444,9 @@ export function PosInvoicePage() {
     enabled: Boolean(effectiveCustomerId),
   })
 
-  // Bank Accounts / Chart of Accounts
+  // Bank Accounts / Chart of Accounts (dedicated key so it never collides with fetchBankAccountsLookup)
   const bankAccountsQuery = useQuery({
-    queryKey: ['lookup', 'bank-accounts'],
+    queryKey: ['pos-bank-accounts-lookup'],
     queryFn: () => listLookup('bank_accounts', 'account_name'),
   })
 
@@ -1329,13 +1329,15 @@ export function PosInvoicePage() {
 
       const payments: CreateSalesDraftPayment[] = []
 
+      const defaultBankAccountId = selectedAccountId || bankAccountsQuery.data?.[0]?.value || undefined
+
       if (!isForceCredit) {
         for (const sp of splitPayments) {
           payments.push({
             payment_method: (sp.method === 'card' ? 'card' : sp.method === 'cheque' ? 'cheque' : 'bank_transfer') as CustomerPaymentMethod,
             amount: sp.amount,
             card_reference: sp.refNo || undefined,
-            bank_account_id: sp.bankAccountId || (selectedAccountId || undefined),
+            bank_account_id: sp.bankAccountId || defaultBankAccountId,
             notes: `${sp.journalName} (CF: ${sp.cfPercent}%)`,
           })
         }
@@ -1344,6 +1346,7 @@ export function PosInvoicePage() {
           payments.push({
             payment_method: 'card',
             amount: cardAmount,
+            bank_account_id: defaultBankAccountId,
             card_reference: cardRef || cardMachine || undefined,
             notes: cardMachine ? `Card Machine: ${cardMachine}` : undefined,
           })
@@ -1353,6 +1356,7 @@ export function PosInvoicePage() {
           payments.push({
             payment_method: 'cheque',
             amount: chequeAmount,
+            bank_account_id: defaultBankAccountId,
             cheque_number: chequeNo || undefined,
             cheque_date: chequeDate || invoiceDate,
             notes: chequeBank ? `Bank: ${chequeBank}` : undefined,
@@ -1531,6 +1535,11 @@ export function PosInvoicePage() {
       qc.invalidateQueries({ queryKey: ['current-stock'] })
       qc.invalidateQueries({ queryKey: ['stock-movements-history'] })
       qc.invalidateQueries({ queryKey: ['stock-movements-summary-kpis'] })
+      qc.invalidateQueries({ queryKey: ['cash-bank-ledger'] })
+      qc.invalidateQueries({ queryKey: ['unreconciled-gl'] })
+      qc.invalidateQueries({ queryKey: ['bank-statements'] })
+      qc.invalidateQueries({ queryKey: ['general-ledger-report'] })
+      qc.invalidateQueries({ queryKey: ['journal-entries'] })
       qc.invalidateQueries({ queryKey: ['executive-dashboard'] })
       qc.invalidateQueries({ queryKey: ['dashboard-sales-profit'] })
       qc.invalidateQueries({ queryKey: ['cashier-commission'] })

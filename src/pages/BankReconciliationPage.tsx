@@ -21,7 +21,6 @@ import {
   BookOpen,
   FileText,
   CreditCard,
-  ShieldCheck,
   CheckSquare,
   Square,
   Scale,
@@ -36,7 +35,6 @@ import {
   fetchChartOfAccounts,
 } from '../services/financeService'
 import { requireSupabase } from '../services/client'
-import type { GeneralLedgerEntry } from '../types/finance'
 
 function numberToWords(num: number): string {
   if (!num || num === 0) return 'Zero Rupees Only'
@@ -96,6 +94,9 @@ export function BankReconciliationPage() {
   const { data: bankAccounts, isLoading: loadingBankAccounts } = useQuery({
     queryKey: ['lookup', 'bank-accounts'],
     queryFn: fetchBankAccountsLookup,
+    staleTime: 0,
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
   })
 
   const { data: coa } = useQuery({
@@ -603,12 +604,12 @@ export function BankReconciliationPage() {
 
       {/* Account & Statement Selector Bar */}
       <div className="bg-[#082321]/90 border border-[#164e48] rounded-2xl p-4 shadow-xl backdrop-blur-md flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3 flex-1 min-w-0">
           <div className="w-10 h-10 rounded-xl bg-[#0c2f2c] border border-[#38d4c5]/30 text-[#38d4c5] flex items-center justify-center shrink-0">
             <Landmark className="w-5 h-5" />
           </div>
-          <div>
-            <label className="text-[11px] font-semibold text-[#9cbab6] uppercase tracking-wider block">
+          <div className="flex-1 min-w-[240px] max-w-md">
+            <label className="text-[11px] font-semibold text-[#9cbab6] uppercase tracking-wider block mb-1">
               Active Bank Account
             </label>
             <select
@@ -618,23 +619,43 @@ export function BankReconciliationPage() {
                 setSelectedStatementId('')
                 setClearedMap({})
               }}
-              className="mt-0.5 text-sm font-bold text-[#e2f1ef] bg-[#061e1c] border border-[#164e48] rounded-xl px-3 py-1.5 focus:ring-2 focus:ring-[#38d4c5] focus:outline-none"
+              className="w-full min-w-[260px] text-sm font-semibold text-[#e2f1ef] bg-[#061e1c] border border-[#164e48] rounded-xl px-3.5 py-2 focus:ring-2 focus:ring-[#38d4c5] focus:outline-none"
               disabled={loadingBankAccounts}
             >
-              {bankAccounts?.map((ba) => (
-                <option key={ba.id} value={ba.id} className="bg-[#082321]">
-                  {ba.bank_name} &mdash; {ba.account_number} ({ba.account_name})
+              {loadingBankAccounts ? (
+                <option value="" className="bg-[#082321]">
+                  Loading bank accounts...
                 </option>
-              ))}
+              ) : !bankAccounts || bankAccounts.length === 0 ? (
+                <option value="" className="bg-[#082321]">
+                  No bank accounts found — add one first
+                </option>
+              ) : (
+                bankAccounts.map((ba) => (
+                  <option key={ba.id} value={ba.id} className="bg-[#082321]">
+                    {ba.bank_name} &mdash; {ba.account_number} ({ba.account_name})
+                  </option>
+                ))
+              )}
             </select>
           </div>
+          {!loadingBankAccounts && (!bankAccounts || bankAccounts.length === 0) && (
+            <button
+              type="button"
+              onClick={() => navigate('/bank-accounts')}
+              className="mt-4 sm:mt-5 px-3.5 py-2 rounded-xl bg-gradient-to-r from-teal-600 to-emerald-600 hover:from-teal-500 hover:to-emerald-500 text-white text-xs font-semibold shadow-md flex items-center gap-1.5 transition-all cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              Add Bank Account
+            </button>
+          )}
         </div>
 
         {/* Statement Selector */}
         {statements && statements.length > 0 && (
           <div className="flex items-center gap-3">
-            <div>
-              <label className="text-[11px] font-semibold text-[#9cbab6] uppercase tracking-wider block text-right md:text-left">
+            <div className="min-w-[240px]">
+              <label className="text-[11px] font-semibold text-[#9cbab6] uppercase tracking-wider block mb-1 text-right md:text-left">
                 Reconciliation Statement
               </label>
               <select
@@ -643,7 +664,7 @@ export function BankReconciliationPage() {
                   setSelectedStatementId(e.target.value)
                   setClearedMap({})
                 }}
-                className="mt-0.5 text-sm font-semibold text-[#38d4c5] bg-[#061e1c] border border-[#164e48] rounded-xl px-3 py-1.5 focus:ring-2 focus:ring-[#38d4c5] focus:outline-none"
+                className="w-full text-sm font-semibold text-[#38d4c5] bg-[#061e1c] border border-[#164e48] rounded-xl px-3.5 py-2 focus:ring-2 focus:ring-[#38d4c5] focus:outline-none"
               >
                 {statements.map((s) => (
                   <option key={s.id} value={s.id} className="bg-[#082321]">
@@ -860,15 +881,15 @@ export function BankReconciliationPage() {
 
                 <div className="flex flex-wrap items-center gap-1.5">
                   {[
-                    { id: 'all', label: `All (${glTransactions?.length || 0})` },
-                    { id: 'cleared', label: 'Cleared Only' },
-                    { id: 'uncleared', label: 'Uncleared Only' },
-                    { id: 'debits', label: 'Deposits (Dr)' },
-                    { id: 'credits', label: 'Withdrawals (Cr)' },
+                    { id: 'all' as const, label: `All (${glTransactions?.length || 0})` },
+                    { id: 'cleared' as const, label: 'Cleared Only' },
+                    { id: 'uncleared' as const, label: 'Uncleared Only' },
+                    { id: 'debits' as const, label: 'Deposits (Dr)' },
+                    { id: 'credits' as const, label: 'Withdrawals (Cr)' },
                   ].map((chip) => (
                     <button
                       key={chip.id}
-                      onClick={() => setFilterType(chip.id as any)}
+                      onClick={() => setFilterType(chip.id)}
                       className={`px-2.5 py-1 rounded-lg text-xs font-medium transition-all ${
                         filterType === chip.id
                           ? 'bg-[#164e48] text-[#38d4c5] border border-[#38d4c5]/40 font-semibold'

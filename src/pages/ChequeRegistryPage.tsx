@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react'
+import React, { useState, useMemo, useEffect } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { useNavigate, Link } from 'react-router-dom'
 import {
@@ -30,6 +30,7 @@ import {
   FileSpreadsheet,
 } from 'lucide-react'
 import { listLookup } from '../services/masterData'
+import { requireSupabase } from '../services/client'
 import {
   fetchChequeBooks,
   createChequeBook,
@@ -149,6 +150,32 @@ export const ChequeRegistryPage: React.FC = () => {
     queryFn: async () => (await listLookup('branches', 'name')) || [],
   })
 
+  // Live Supabase Realtime subscription for Cheques, Cheque Books & Bank Cards
+  useEffect(() => {
+    let client: ReturnType<typeof requireSupabase>
+    try {
+      client = requireSupabase()
+    } catch (err) {
+      console.error('Realtime cheque-registry init failed:', err)
+      return
+    }
+    const invalidate = () => {
+      void queryClient.invalidateQueries({ queryKey: ['cheques'] })
+      void queryClient.invalidateQueries({ queryKey: ['cheque-books'] })
+      void queryClient.invalidateQueries({ queryKey: ['bank-cards'] })
+    }
+    const channel = client
+      .channel('cheque-registry-live')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'cheques' }, invalidate)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'cheque_books' }, invalidate)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'bank_cards' }, invalidate)
+      .subscribe()
+
+    return () => {
+      void client.removeChannel(channel)
+    }
+  }, [queryClient])
+
   // ── Queries ───────────────────────────────────────────────────────────────
   const {
     data: cheques = [],
@@ -165,6 +192,7 @@ export const ChequeRegistryPage: React.FC = () => {
       }),
     staleTime: 0,
     refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
   })
 
   const {
@@ -177,6 +205,7 @@ export const ChequeRegistryPage: React.FC = () => {
     queryFn: () => fetchChequeBooks(),
     staleTime: 0,
     refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
   })
 
   const {
@@ -189,6 +218,7 @@ export const ChequeRegistryPage: React.FC = () => {
     queryFn: () => fetchBankCards(),
     staleTime: 0,
     refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
   })
 
   // ── KPI Summary Calculations ──────────────────────────────────────────────

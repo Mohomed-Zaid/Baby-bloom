@@ -678,6 +678,26 @@ export async function createBankAccount(input: CreateBankAccountInput): Promise<
       }
 
       if (isUuid(input.branch_id) && isUuid(input.bank_id) && isUuid(companyId)) {
+        // Auto-link to company's Bank GL account if caller didn't explicitly pick one
+        let resolvedLedgerAccountId: string | null =
+          input.ledger_account_id && isUuid(input.ledger_account_id) ? input.ledger_account_id : null
+        if (!resolvedLedgerAccountId) {
+          const { data: coaRows } = await supabase
+            .from('chart_of_accounts')
+            .select('id, account_code, account_name')
+            .eq('company_id', companyId)
+            .eq('account_type', 'asset')
+            .is('deleted_at', null)
+            .order('account_code', { ascending: true })
+          const list = (coaRows ?? []) as Array<{ id: string; account_code: string; account_name: string }>
+          const matchedBankCoa =
+            list.find((a) => ['1020', '1030', '1300'].includes(a.account_code)) ||
+            list.find((a) => a.account_name.toLowerCase().includes('bank'))
+          if (matchedBankCoa?.id) {
+            resolvedLedgerAccountId = matchedBankCoa.id
+          }
+        }
+
         const payload: Record<string, unknown> = {
           company_id: companyId,
           branch_id: input.branch_id,
@@ -687,7 +707,7 @@ export async function createBankAccount(input: CreateBankAccountInput): Promise<
           account_number: input.account_number.trim(),
           account_kind: kind,
           opening_balance: Number(input.opening_balance || 0),
-          ledger_account_id: input.ledger_account_id && isUuid(input.ledger_account_id) ? input.ledger_account_id : null,
+          ledger_account_id: resolvedLedgerAccountId,
           is_default: input.is_default ?? false,
           is_active: input.is_active ?? true,
         }
@@ -718,13 +738,20 @@ export async function createBankAccount(input: CreateBankAccountInput): Promise<
           error = retry.error
         }
 
-        if (!error && data) {
+        if (error) {
+          console.error('createBankAccount Supabase insert failed:', error)
+          throw new Error(error.message)
+        }
+        if (data) {
           dbRow = data as unknown as BankAccount
           createdId = dbRow.id
         }
+      } else {
+        throw new Error('Please select a valid Branch and Bank before creating a bank account.')
       }
-    } catch {
-      // Continue to local save
+    } catch (err) {
+      console.error('createBankAccount failed:', err)
+      throw err
     }
   }
 
