@@ -22,7 +22,6 @@ import {
   Coins,
   Wallet,
   BookOpenCheck,
-  Layers,
   Truck,
 } from 'lucide-react'
 import {
@@ -32,6 +31,8 @@ import {
   fetchChartOfAccounts,
 } from '../services/financeService'
 import { fetchBranchesLookup } from '../services/orderService'
+import { requireSupabase } from '../services/client'
+import { useBranchStore } from '../stores/branchStore'
 import { formatLkr } from '../lib/currency'
 import { formatBusinessDate } from '../lib/dates'
 import { getErrorMessage } from '../lib/errors'
@@ -123,8 +124,9 @@ export function DirectIncomeExpensePage() {
   }
 
   // Lookups
+  const storeBranchId = useBranchStore((s) => s.branchId)
   const { data: branches } = useQuery({
-    queryKey: ['lookup', 'branches'],
+    queryKey: ['direct-ie-branches'],
     queryFn: fetchBranchesLookup,
   })
 
@@ -161,17 +163,45 @@ export function DirectIncomeExpensePage() {
     })
   }, [coa, transactionType])
 
-  // Entries Query
+  // Live Supabase Realtime subscription for Direct Income & Expense Vouchers
+  useEffect(() => {
+    let client: ReturnType<typeof requireSupabase>
+    try {
+      client = requireSupabase()
+    } catch (err) {
+      console.error('Realtime income_and_expense_entries init failed:', err)
+      return
+    }
+    const channel = client
+      .channel('income-expense-live')
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'income_and_expense_entries' },
+        () => {
+          void queryClient.invalidateQueries({ queryKey: ['income-expense-entries'] })
+          void queryClient.invalidateQueries({ queryKey: ['cash-bank-ledger'] })
+          void queryClient.invalidateQueries({ queryKey: ['general-ledger-report'] })
+        }
+      )
+      .subscribe()
+
+    return () => {
+      void client.removeChannel(channel)
+    }
+  }, [queryClient])
+
+  // Entries Query (always fetch all types so KPIs and tab badges stay accurate)
   const {
     data: entries,
     isLoading,
     refetch,
     isRefetching,
   } = useQuery({
-    queryKey: ['income-expense-entries', activeTab],
-    queryFn: () => fetchIncomeExpenseEntries(activeTab === 'all' ? undefined : activeTab, 150),
+    queryKey: ['income-expense-entries'],
+    queryFn: () => fetchIncomeExpenseEntries(undefined, 200),
     staleTime: 0,
     refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
   })
 
   // Mutation
@@ -196,6 +226,9 @@ export function DirectIncomeExpensePage() {
         'dashboard-summary',
       ]
       keys.forEach((key) => queryClient.invalidateQueries({ queryKey: [key] }))
+      if (activeTab !== 'all' && activeTab !== transactionType) {
+        setActiveTab(transactionType)
+      }
       setIsModalOpen(false)
       setCategoryAccountId('')
       setPaidThroughAccountId('')
@@ -210,7 +243,7 @@ export function DirectIncomeExpensePage() {
     },
   })
 
-  const activeBranchId = branchId || (branches?.[0]?.id ?? '')
+  const activeBranchId = branchId || storeBranchId || (branches?.[0]?.id ?? '')
 
   const handleOpenModal = (type: 'expense' | 'income') => {
     setTransactionType(type)
@@ -279,6 +312,7 @@ export function DirectIncomeExpensePage() {
   // Filtered entries
   const filteredEntries = useMemo(() => {
     return (entries || []).filter((e) => {
+      if (activeTab !== 'all' && e.transaction_type !== activeTab) return false
       if (modeFilter !== 'all' && e.payment_mode !== modeFilter) return false
       if (search.trim()) {
         const term = search.toLowerCase()
@@ -291,7 +325,7 @@ export function DirectIncomeExpensePage() {
       }
       return true
     })
-  }, [entries, modeFilter, search])
+  }, [entries, activeTab, modeFilter, search])
 
   // Export to CSV
   const handleExportCsv = () => {
@@ -975,6 +1009,12 @@ export function DirectIncomeExpensePage() {
             </div>
 
             <form onSubmit={handleFormSubmit} className="space-y-4">
+              {voucherMutation.isError && (
+                <div className="p-3 rounded-xl bg-rose-950/60 border border-rose-500/50 text-rose-200 text-xs flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                  <span>{getErrorMessage(voucherMutation.error)}</span>
+                </div>
+              )}
               {/* Branch */}
               <div>
                 <label className="block text-xs font-semibold text-[#8fa89e] mb-1">

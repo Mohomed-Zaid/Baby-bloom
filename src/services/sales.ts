@@ -1,4 +1,5 @@
 import { requireSupabase, throwOnError } from './client'
+import { currentCompanyId } from './masterData'
 import { useAuthStore } from '../stores/authStore'
 import { recordActiveShiftTransactionIfCash } from './shiftService'
 import { isBackendOffline } from '../lib/supabase'
@@ -20,6 +21,51 @@ const db = () => requireSupabase() as unknown as ReturnType<typeof requireSupaba
 const rpc = (name: string, args: Record<string, unknown>) =>
   (requireSupabase().rpc as unknown as (n: string, a: Record<string, unknown>) => Promise<RpcResult>)(name, args)
 const safe = (v: string) => v.replaceAll(',', ' ').replaceAll('%', '\\%')
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const isUuid = (v?: string | null): v is string => Boolean(v && UUID_RE.test(v))
+
+async function ensureWalkInCustomerId(branchId: string): Promise<string> {
+  const client = requireSupabase()
+  const companyId = await currentCompanyId()
+  const { data: existing, error: lookupErr } = await client
+    .from('customers')
+    .select('id')
+    .eq('company_id', companyId)
+    .is('deleted_at', null)
+    .or('customer_code.eq.WALK-IN,name.ilike.%walk-in%')
+    .limit(1)
+    .maybeSingle()
+
+  if (lookupErr) {
+    console.error('Walk-in customer lookup failed:', lookupErr)
+    throw new Error(lookupErr.message)
+  }
+  const existingId = (existing as { id?: string } | null)?.id
+  if (existingId) return existingId
+
+  if (!isUuid(branchId)) {
+    throw new Error('Please select a valid Branch before creating an invoice.')
+  }
+
+  const { data: created, error: createErr } = await client
+    .from('customers')
+    .insert({
+      company_id: companyId,
+      branch_id: branchId,
+      customer_code: 'WALK-IN',
+      customer_type: 'retail',
+      name: 'Walk-in Cash Customer',
+      is_active: true,
+    } as never)
+    .select('id')
+    .single()
+
+  if (createErr) {
+    console.error('Auto-creating Walk-in Cash Customer failed:', createErr)
+    throw new Error(createErr.message)
+  }
+  return (created as unknown as { id: string }).id
+}
 
 const mapMockToPos = (p: MockProductVariant): PosProduct => ({
   product_variant_id: p.id,
@@ -229,11 +275,14 @@ export async function listPosProducts(search = '', locationId?: string): Promise
       }
 
       const { data, error } = await q
-      if (!error && data) {
+      if (error) {
+        console.error('listPosProducts failed:', error)
+        throw new Error(error.message)
+      }
+      if (data) {
         if (data.length === 0) return []
         const products = (data ?? []) as unknown as PosProduct[]
-        const isUuid = !!locationId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(locationId)
-        if (isUuid && products.length > 0) {
+        if (isUuid(locationId) && products.length > 0) {
           const variantIds = products.map(p => p.product_variant_id)
           const { data: stockData, error: stockError } = await requireSupabase()
             .from('current_stock')
@@ -241,41 +290,31 @@ export async function listPosProducts(search = '', locationId?: string): Promise
             .eq('stock_location_id', locationId)
             .in('product_variant_id', variantIds)
 
-          if (!stockError && stockData && stockData.length > 0) {
+          if (!stockError && stockData) {
             const map = new Map(
               (stockData as unknown as Array<{ product_variant_id: string; available_quantity: number }>).map(
                 s => [s.product_variant_id, Number(s.available_quantity ?? 0)]
               )
             )
-            return products.map(p =>
-              applyStockOverrideToPosProduct(
-                {
-                  ...p,
-                  company_available_quantity: Number(p.available_quantity ?? 0),
-                  available_quantity: map.has(p.product_variant_id)
-                    ? (map.get(p.product_variant_id) ?? 0)
-                    : Number(p.available_quantity ?? 0),
-                },
-                overrides,
-                locationId
-              )
-            )
-          }
-        }
-        return products.map(p =>
-          applyStockOverrideToPosProduct(
-            {
+            return products.map(p => ({
               ...p,
               company_available_quantity: Number(p.available_quantity ?? 0),
-              available_quantity: Number(p.available_quantity ?? 0),
-            },
-            overrides,
-            locationId
-          )
-        )
+              available_quantity: map.get(p.product_variant_id) ?? 0,
+            }))
+          }
+          if (stockError) {
+            console.error('listPosProducts current_stock lookup failed:', stockError)
+          }
+        }
+        return products.map(p => ({
+          ...p,
+          company_available_quantity: Number(p.available_quantity ?? 0),
+          available_quantity: Number(p.available_quantity ?? 0),
+        }))
       }
     } catch (err) {
       console.error('listPosProducts failed:', err)
+      throw err
     }
   }
 
@@ -330,7 +369,6 @@ export async function listPosProducts(search = '', locationId?: string): Promise
 export async function findPosByBarcode(barcode: string, _locationId?: string): Promise<PosProduct | null> {
   const cleanCode = barcode.trim()
   if (!cleanCode) return null
-  const overrides = getStockBalanceOverrides()
 
   if (!isBackendOffline()) {
     try {
@@ -367,11 +405,22 @@ export async function findPosByBarcode(barcode: string, _locationId?: string): P
 
       if (data) {
         const p = { ...(data as unknown as PosProduct) }
-        p.company_available_quantity = p.available_quantity
-        return applyStockOverrideToPosProduct(p, overrides, _locationId)
+        p.company_available_quantity = Number(p.available_quantity ?? 0)
+        if (isUuid(_locationId)) {
+          const { data: locRow } = await requireSupabase()
+            .from('current_stock')
+            .select('available_quantity')
+            .eq('stock_location_id', _locationId)
+            .eq('product_variant_id', p.product_variant_id)
+            .maybeSingle()
+          p.available_quantity = Number((locRow as { available_quantity?: number } | null)?.available_quantity ?? 0)
+        }
+        return p
       }
+      return null
     } catch (err) {
       console.error('findPosProductByBarcode failed:', err)
+      throw err
     }
   }
 
@@ -388,14 +437,31 @@ export async function createSalesDraft(
   payments: CreateSalesDraftPayment[] = []
 ): Promise<SalesActionResult> {
   if (!isBackendOffline()) {
-    try {
-      const { data, error } = await rpc('create_sales_draft', { p_header: header, p_items: items, p_payments: payments })
-      if (!error && data) {
-        return data as SalesActionResult
-      }
-    } catch (err) {
-      console.error('createSalesDraft RPC failed:', err)
+    if (!isUuid(header.branch_id) || !isUuid(header.warehouse_id) || !isUuid(header.stock_location_id)) {
+      throw new Error('Please select a valid Branch, Warehouse, and Stock Location before saving an invoice.')
     }
+    const resolvedCustomerId = isUuid(header.customer_id)
+      ? header.customer_id
+      : await ensureWalkInCustomerId(header.branch_id)
+
+    const resolvedHeader = {
+      ...header,
+      customer_id: resolvedCustomerId,
+    }
+
+    const { data, error } = await rpc('create_sales_draft', {
+      p_header: resolvedHeader,
+      p_items: items,
+      p_payments: payments,
+    })
+    if (error) {
+      console.error('createSalesDraft RPC failed:', error)
+      throw new Error(error.message)
+    }
+    if (!data) {
+      throw new Error('create_sales_draft returned no data.')
+    }
+    return data as SalesActionResult
   }
 
   const docId = `inv-${Date.now()}`
@@ -946,7 +1012,7 @@ export async function invoiceAction(
     }
   }
 
-  // 2. Try remote RPC if online
+  // 2. Online mode: always execute authoritative server RPC (deducts stock_movements & updates current_stock)
   const names = { post: 'post_sales_invoice', cancel: 'cancel_sales_invoice', reverse: 'reverse_sales_invoice' }
   const args =
     action === 'cancel'
@@ -956,16 +1022,15 @@ export async function invoiceAction(
       : { p_invoice_id: id }
 
   if (!isBackendOffline()) {
-    try {
-      const { data, error } = await rpc(names[action], args)
-      if (!error && data) {
-        syncOverridesForInvoice(true)
-        syncArForInvoice()
-        return data as SalesActionResult
-      }
-    } catch (err) {
-      console.error(`salesAction(${action}) RPC failed:`, err)
+    const { data, error } = await rpc(names[action], args)
+    if (error) {
+      console.error(`salesAction(${action}) RPC failed:`, error)
+      throw new Error(error.message)
     }
+    if (!data) {
+      throw new Error(`${names[action]} returned no data.`)
+    }
+    return data as SalesActionResult
   }
 
   syncOverridesForInvoice(false)

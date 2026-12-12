@@ -31,7 +31,6 @@ import { useBranchStore } from '../stores/branchStore'
 import { useUiStore } from '../stores/uiStore'
 import { syncCloseCashierOpenShifts } from '../services/adminService'
 import { listLookup } from '../services/masterData'
-import { MOCK_BRANCHES } from '../services/mockData'
 import {
   fetchActiveShiftSession,
   openPosShiftSession,
@@ -95,15 +94,22 @@ export function PosShiftPage() {
 
   const branchOptions = useMemo(() => {
     if (branches.data && branches.data.length > 0) return branches.data
-    return MOCK_BRANCHES.map((b) => ({ value: b.id, label: b.name }))
+    return []
   }, [branches.data])
 
   // ── Form States: Open Shift ───────────────────────────────────────────────
-  const [openBranchId, setOpenBranchId] = useState(branchId || 'branch-colombo')
+  const isUuid = (v?: string | null) =>
+    Boolean(v && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v))
+  const [openBranchId, setOpenBranchId] = useState('')
   const [openTerminal, setOpenTerminal] = useState('Main Register / POS 01')
   const [openFloat, setOpenFloat] = useState<number>(10000)
   const [openNote, setOpenNote] = useState('')
-  const effectiveOpenBranchId = openBranchId || branchOptions[0]?.value || ''
+  const effectiveOpenBranchId =
+    (isUuid(openBranchId) ? openBranchId : '') ||
+    (isUuid(branchId) ? branchId : '') ||
+    branchOptions.find((b) => isUuid(b.value))?.value ||
+    branchOptions[0]?.value ||
+    ''
 
   // ── Form States: Cash Movements (Cash In / Cash Out / Cash Deposit) ───────
   const [movementKind, setMovementKind] = useState<'deposit' | 'cash_in' | 'cash_out'>('deposit')
@@ -199,8 +205,11 @@ export function PosShiftPage() {
       if (activeShift?.id) {
         throw new Error('An active shift is already open for this cash drawer. Please close the active shift first.')
       }
+      if (!effectiveOpenBranchId) {
+        throw new Error('Please select a valid branch before opening a shift.')
+      }
       return openPosShiftSession({
-        branch_id: openBranchId || branchId || branchOptions[0]?.value || 'branch-colombo',
+        branch_id: effectiveOpenBranchId,
         terminal_name: openTerminal,
         opening_float: Number(openFloat) || 0,
         notes: openNote.trim() || undefined,

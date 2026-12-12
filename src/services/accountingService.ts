@@ -196,57 +196,87 @@ export function saveStoredDebitCreditNotes(list: DebitCreditNote[]): void {
 // --- Journal Entries & Lines ---
 
 export async function fetchJournalEntries(branchId?: string): Promise<JournalEntry[]> {
-  const local = getStoredJournalEntries()
-  const coaMap = new Map(getStoredChartAccountsList().map((a) => [a.id, a]))
-
   if (!isBackendOffline()) {
-    try {
-      const companyId = await currentCompanyId()
-      let query = getTable('journal_entries')
-        .select('*, journal_entry_lines(*, chart_of_accounts(account_code, account_name))')
-        .order('entry_date', { ascending: false })
-        .order('created_at', { ascending: false })
+    const companyId = await currentCompanyId()
+    if (!isUuid(companyId)) return []
 
-      if (isUuid(companyId)) query = query.eq('company_id', companyId)
-      if (branchId && isUuid(branchId)) query = query.eq('branch_id', branchId)
+    let jeQuery = getTable('journal_entries')
+      .select('*')
+      .eq('company_id', companyId)
+      .order('entry_date', { ascending: false })
+      .order('created_at', { ascending: false })
 
-      const { data, error } = await query
-      if (!error && data) {
-        const rows = (data || []) as unknown as Array<
-          JournalEntry & {
-            journal_entry_lines?: Array<
-              Record<string, unknown> & { chart_of_accounts?: { account_code?: string; account_name?: string } }
-            >
-          }
-        >
-        const mapped: JournalEntry[] = rows.map((entry) => ({
-          ...entry,
-          lines: (entry.journal_entry_lines || []).map((line) => {
-            const acc = coaMap.get(line.account_id as string)
-            return {
-              account_id: line.account_id as string,
-              debit: Number(line.debit) || 0,
-              credit: Number(line.credit) || 0,
-              description: line.description as string | null,
-              account_code: line.chart_of_accounts?.account_code || acc?.account_code,
-              account_name: line.chart_of_accounts?.account_name || acc?.account_name,
-            }
-          }),
-        }))
-        // Merge remote + local unsynced entries without overwriting local drafts/posts
-        const remoteIds = new Set(mapped.map((m) => m.id))
-        const localOnly = local.filter((l) => !remoteIds.has(l.id))
-        const merged = [...mapped, ...localOnly].sort(
-          (a, b) => new Date(b.created_at || b.entry_date).getTime() - new Date(a.created_at || a.entry_date).getTime()
-        )
-        saveStoredJournalEntries(merged)
-        return branchId ? merged.filter((j) => j.branch_id === branchId) : merged
-      }
-    } catch (err) {
-      console.warn('Supabase fetchJournalEntries error, using fallback:', err)
+    if (branchId && isUuid(branchId)) jeQuery = jeQuery.eq('branch_id', branchId)
+
+    const [{ data: jeRows, error: jeErr }, { data: coaRows, error: coaErr }] = await Promise.all([
+      jeQuery,
+      getTable('chart_of_accounts')
+        .select('id, account_code, account_name')
+        .eq('company_id', companyId),
+    ])
+
+    if (jeErr) {
+      console.error('fetchJournalEntries failed:', jeErr)
+      throw new Error(jeErr.message)
     }
+    if (coaErr) {
+      console.error('fetchJournalEntries chart_of_accounts lookup failed:', coaErr)
+    }
+
+    const entries = (jeRows ?? []) as unknown as JournalEntry[]
+    if (entries.length === 0) return []
+
+    const entryIds = entries.map((e) => e.id)
+    const { data: lineRows, error: lineErr } = await getTable('journal_entry_lines')
+      .select('*')
+      .eq('company_id', companyId)
+      .in('journal_entry_id', entryIds)
+      .order('created_at', { ascending: true })
+
+    if (lineErr) {
+      console.error('fetchJournalEntries lines lookup failed:', lineErr)
+      throw new Error(lineErr.message)
+    }
+
+    const coaMap = new Map(
+      ((coaRows ?? []) as unknown as Array<{ id: string; account_code: string; account_name: string }>).map((a) => [
+        a.id,
+        a,
+      ])
+    )
+    const linesByEntry = new Map<string, NonNullable<JournalEntry['lines']>>()
+
+    for (const raw of (lineRows ?? []) as unknown as Array<{
+      journal_entry_id: string
+      account_id: string
+      debit: number
+      credit: number
+      description: string | null
+      partner_type?: string | null
+      partner_id?: string | null
+    }>) {
+      const acc = coaMap.get(raw.account_id)
+      const list = linesByEntry.get(raw.journal_entry_id) ?? []
+      list.push({
+        account_id: raw.account_id,
+        debit: Number(raw.debit) || 0,
+        credit: Number(raw.credit) || 0,
+        description: raw.description,
+        account_code: acc?.account_code,
+        account_name: acc?.account_name,
+      })
+      linesByEntry.set(raw.journal_entry_id, list)
+    }
+
+    return entries.map((entry) => ({
+      ...entry,
+      total_debit: Number(entry.total_debit) || 0,
+      total_credit: Number(entry.total_credit) || 0,
+      lines: linesByEntry.get(entry.id) ?? [],
+    }))
   }
 
+  const local = getStoredJournalEntries()
   return branchId ? local.filter((j) => j.branch_id === branchId) : local
 }
 
@@ -260,53 +290,111 @@ export async function createJournalEntry(payload: z.infer<typeof JournalEntrySch
     throw new Error(`Unbalanced entry! Total Debits (${totalDebit.toFixed(2)}) must equal Total Credits (${totalCredit.toFixed(2)})`)
   }
 
-  const localList = getStoredJournalEntries()
   const companyId = await currentCompanyId()
-  const entryNumber = `JV-${new Date().getFullYear()}-${String(localList.length + 1).padStart(4, '0')}`
   const entryDate = (valid.entry_date && valid.entry_date.trim() ? valid.entry_date.trim() : new Date().toISOString().split('T')[0]) as string
+  const year = new Date().getFullYear()
 
-  let dbHeader: JournalEntry | null = null
-
-  if (!isBackendOffline() && isUuid(companyId)) {
-    try {
-      const dbBranchId = toValidUuid(valid.branch_id)
-      const { data: je, error: jeErr } = await getTable('journal_entries')
-        .insert({
-          company_id: companyId,
-          branch_id: dbBranchId,
-          entry_number: entryNumber,
-          entry_date: entryDate,
-          description: valid.description,
-          reference_type: valid.reference_type || 'manual',
-          total_debit: totalDebit,
-          total_credit: totalCredit,
-          status: 'draft',
-        } as unknown as never)
-        .select()
-        .single()
-
-      if (!jeErr && je) {
-        dbHeader = je as unknown as JournalEntry
-
-        const linesToInsert = valid.lines.map((l) => ({
-          journal_entry_id: dbHeader!.id,
-          company_id: companyId,
-          account_id: toValidUuid(l.account_id),
-          description: l.description || valid.description,
-          debit: l.debit || 0,
-          credit: l.credit || 0,
-          partner_type: l.partner_type || 'none',
-          partner_id: l.partner_id ? toValidUuid(l.partner_id) : null,
-        }))
-
-        await getTable('journal_entry_lines').insert(linesToInsert as unknown as never)
+  if (!isBackendOffline()) {
+    if (!isUuid(companyId)) throw new Error('Company context is not loaded.')
+    if (!isUuid(valid.branch_id)) throw new Error('Please select a valid branch for this journal entry.')
+    for (const l of valid.lines) {
+      if (!isUuid(l.account_id)) {
+        throw new Error('Every journal line must have a valid Chart of Accounts selection.')
       }
-    } catch (err) {
-      console.warn('Supabase createJournalEntry insert failed, using local storage:', err)
+    }
+
+    // Generate next unique JV-YYYY-NNNN number from Supabase
+    const prefix = `JV-${year}-`
+    const { data: existingNums } = await getTable('journal_entries')
+      .select('entry_number')
+      .eq('company_id', companyId)
+      .ilike('entry_number', `${prefix}%`)
+      .order('entry_number', { ascending: false })
+      .limit(50)
+
+    let maxSeq = 0
+    for (const row of (existingNums ?? []) as unknown as Array<{ entry_number?: string }>) {
+      const m = (row.entry_number || '').match(/(\d+)$/)
+      if (m) {
+        const n = parseInt(m[1]!, 10)
+        if (n > maxSeq) maxSeq = n
+      }
+    }
+    const entryNumber = `${prefix}${String(maxSeq + 1).padStart(4, '0')}`
+    const actorId = useAuthStore.getState().user?.id
+
+    const { data: je, error: jeErr } = await getTable('journal_entries')
+      .insert({
+        company_id: companyId,
+        branch_id: valid.branch_id,
+        entry_number: entryNumber,
+        entry_date: entryDate,
+        description: valid.description,
+        reference_type: valid.reference_type || 'manual',
+        total_debit: totalDebit,
+        total_credit: totalCredit,
+        status: 'draft',
+        created_by: isUuid(actorId) ? actorId : null,
+      } as unknown as never)
+      .select('*')
+      .single()
+
+    if (jeErr || !je) {
+      console.error('createJournalEntry header insert failed:', jeErr)
+      throw new Error(jeErr?.message || 'Failed to create journal entry header.')
+    }
+
+    const dbHeader = je as unknown as JournalEntry
+    const linesToInsert = valid.lines.map((l) => ({
+      journal_entry_id: dbHeader.id,
+      company_id: companyId,
+      account_id: l.account_id,
+      description: l.description || valid.description,
+      debit: Number(l.debit) || 0,
+      credit: Number(l.credit) || 0,
+      partner_type: l.partner_type || 'none',
+      partner_id: l.partner_id && isUuid(l.partner_id) ? l.partner_id : null,
+    }))
+
+    const { error: linesErr } = await getTable('journal_entry_lines').insert(linesToInsert as unknown as never)
+    if (linesErr) {
+      console.error('createJournalEntry lines insert failed:', linesErr)
+      // Clean up orphan draft header if line insertion failed
+      await getTable('journal_entries').delete().eq('id', dbHeader.id)
+      throw new Error(linesErr.message)
+    }
+
+    await logSystemAction({
+      branchId: dbHeader.branch_id,
+      eventType: 'other',
+      severity: 'info',
+      targetTable: 'journal_entries',
+      targetId: dbHeader.id,
+      action: 'journal_entry_created',
+      title: `Created Journal Voucher ${dbHeader.entry_number} (Draft)`,
+      details: {
+        entry_number: dbHeader.entry_number,
+        description: dbHeader.description,
+        total_debit: dbHeader.total_debit,
+        total_credit: dbHeader.total_credit,
+        line_count: linesToInsert.length,
+      },
+    })
+
+    return {
+      ...dbHeader,
+      lines: valid.lines.map((l) => ({
+        account_id: l.account_id,
+        debit: Number(l.debit) || 0,
+        credit: Number(l.credit) || 0,
+        description: l.description || valid.description,
+      })),
     }
   }
 
-  // Get account names/codes from stored chart of accounts
+  // Offline / demo mode only
+  const localList = getStoredJournalEntries()
+  const entryNumber = `JV-${year}-${String(localList.length + 1).padStart(4, '0')}`
   const coaList = getStoredChartAccountsList()
   const coaMap = new Map(coaList.map((a) => [a.id, a]))
   const mappedLines = valid.lines.map((l) => {
@@ -324,50 +412,47 @@ export async function createJournalEntry(payload: z.infer<typeof JournalEntrySch
   })
 
   const newEntry: JournalEntry = {
-    ...(dbHeader ?? {
-      id: `je-${Date.now()}`,
-      company_id: companyId,
-      branch_id: valid.branch_id,
-      entry_number: entryNumber,
-      entry_date: entryDate,
-      description: valid.description,
-      reference_type: valid.reference_type || 'manual',
-      reference_id: null,
-      total_debit: totalDebit,
-      total_credit: totalCredit,
-      status: 'draft' as const,
-      created_at: new Date().toISOString(),
-      created_by: useAuthStore.getState().user?.id || null,
-      posted_at: null,
-      posted_by: null,
-    }),
+    id: `je-${Date.now()}`,
+    company_id: companyId,
+    branch_id: valid.branch_id,
+    entry_number: entryNumber,
+    entry_date: entryDate,
+    description: valid.description,
+    reference_type: valid.reference_type || 'manual',
+    reference_id: null,
+    total_debit: totalDebit,
+    total_credit: totalCredit,
+    status: 'draft' as const,
+    created_at: new Date().toISOString(),
+    created_by: useAuthStore.getState().user?.id || null,
+    posted_at: null,
+    posted_by: null,
     lines: mappedLines,
   }
 
   localList.unshift(newEntry)
   saveStoredJournalEntries(localList)
-
-  await logSystemAction({
-    branchId: newEntry.branch_id,
-    eventType: 'other',
-    severity: 'info',
-    targetTable: 'journal_entries',
-    targetId: newEntry.id,
-    action: 'journal_entry_created',
-    title: `Created Journal Voucher ${newEntry.entry_number} (Draft)`,
-    details: {
-      entry_number: newEntry.entry_number,
-      description: newEntry.description,
-      total_debit: newEntry.total_debit,
-      total_credit: newEntry.total_credit,
-      line_count: mappedLines.length,
-    },
-  })
-
   return newEntry
 }
 
 export async function postJournalEntryService(journalEntryId: string, userId: string): Promise<void> {
+  if (!isBackendOffline()) {
+    if (!isUuid(journalEntryId)) {
+      throw new Error('Invalid journal entry ID.')
+    }
+    const actorId = isUuid(userId) ? userId : (useAuthStore.getState().user?.id || '')
+    const { error } = await callRpc('post_journal_entry', {
+      p_journal_entry_id: journalEntryId,
+      p_user_id: isUuid(actorId) ? actorId : '00000000-0000-0000-0000-000000000000',
+    })
+    if (error) {
+      console.error('post_journal_entry RPC failed:', error)
+      throw new Error(error.message)
+    }
+    return
+  }
+
+  // Offline / demo mode only
   const localList = getStoredJournalEntries()
   const entryIdx = localList.findIndex((j) => j.id === journalEntryId)
   if (entryIdx >= 0) {
@@ -380,7 +465,6 @@ export async function postJournalEntryService(journalEntryId: string, userId: st
     je.posted_by = actorId
     saveStoredJournalEntries(localList)
 
-    // Synchronize to General Ledger & Chart of Accounts balances
     try {
       const coaList = getStoredChartAccountsList()
       const coaMap = new Map(coaList.map((a) => [a.id, a]))
@@ -429,33 +513,6 @@ export async function postJournalEntryService(journalEntryId: string, userId: st
     } catch (err) {
       console.warn('Failed to sync journal to GL/COA:', err)
     }
-
-    await logSystemAction({
-      branchId: je.branch_id,
-      eventType: 'other',
-      severity: 'info',
-      targetTable: 'journal_entries',
-      targetId: je.id,
-      action: 'journal_entry_posted',
-      title: `Posted Journal Voucher ${je.entry_number} to General Ledger`,
-      newValues: {
-        entry_number: je.entry_number,
-        entry_date: je.entry_date,
-        total_debit: je.total_debit,
-        total_credit: je.total_credit,
-      },
-    })
-  }
-
-  if (!isBackendOffline() && isUuid(journalEntryId)) {
-    try {
-      await callRpc('post_journal_entry', {
-        p_journal_entry_id: journalEntryId,
-        p_user_id: isUuid(userId) ? userId : '00000000-0000-0000-0000-000000000000',
-      })
-    } catch (err) {
-      console.warn('Supabase post_journal_entry error:', err)
-    }
   }
 }
 
@@ -463,24 +520,22 @@ export async function postJournalEntryService(journalEntryId: string, userId: st
 
 export async function fetchDebitCreditNotes(branchId?: string): Promise<DebitCreditNote[]> {
   if (!isBackendOffline()) {
-    try {
-      const companyId = await currentCompanyId()
-      let query = getTable('debit_credit_notes')
-        .select('*')
-        .order('note_date', { ascending: false })
+    const companyId = await currentCompanyId()
+    if (!isUuid(companyId)) return []
 
-      if (isUuid(companyId)) query = query.eq('company_id', companyId)
-      if (branchId && isUuid(branchId)) query = query.eq('branch_id', branchId)
+    let query = getTable('debit_credit_notes')
+      .select('*')
+      .eq('company_id', companyId)
+      .order('note_date', { ascending: false })
 
-      const { data, error } = await query
-      if (!error && data) {
-        const rows = data as unknown as DebitCreditNote[]
-        saveStoredDebitCreditNotes(rows)
-        return rows
-      }
-    } catch (err) {
-      console.warn('fetchDebitCreditNotes Supabase error:', err)
+    if (branchId && isUuid(branchId)) query = query.eq('branch_id', branchId)
+
+    const { data, error } = await query
+    if (error) {
+      console.error('fetchDebitCreditNotes failed:', error)
+      throw new Error(error.message)
     }
+    return (data ?? []) as unknown as DebitCreditNote[]
   }
 
   let local = getStoredDebitCreditNotes()
@@ -490,42 +545,62 @@ export async function fetchDebitCreditNotes(branchId?: string): Promise<DebitCre
 
 export async function createDebitCreditNote(payload: z.infer<typeof DebitCreditNoteSchema>): Promise<DebitCreditNote> {
   const valid = DebitCreditNoteSchema.parse(payload)
-  const localList = getStoredDebitCreditNotes()
   const companyId = await currentCompanyId()
   const prefix = valid.note_type === 'debit_note' ? 'DN' : 'CN'
-  const noteNumber = `${prefix}-${new Date().getFullYear()}-${String(localList.length + 1).padStart(4, '0')}`
-
-  let dbNote: DebitCreditNote | null = null
-
-  if (!isBackendOffline() && isUuid(companyId)) {
-    try {
-      const { data, error } = await getTable('debit_credit_notes')
-        .insert({
-          company_id: companyId,
-          branch_id: toValidUuid(valid.branch_id),
-          note_number: noteNumber,
-          note_type: valid.note_type,
-          entity_type: valid.entity_type,
-          entity_id: toValidUuid(valid.entity_id),
-          note_date: valid.note_date || new Date().toISOString().split('T')[0],
-          amount: valid.amount,
-          reason: valid.reason,
-          status: 'draft',
-        } as unknown as never)
-        .select()
-        .single()
-
-      if (!error && data) {
-        dbNote = data as unknown as DebitCreditNote
-      }
-    } catch (err) {
-      console.warn('createDebitCreditNote Supabase error:', err)
-    }
-  }
-
+  const year = new Date().getFullYear()
   const noteDate = (valid.note_date && valid.note_date.trim() ? valid.note_date.trim() : new Date().toISOString().split('T')[0]) as string
 
-  const newNote: DebitCreditNote = dbNote ?? {
+  if (!isBackendOffline()) {
+    if (!isUuid(companyId)) throw new Error('Company context is not loaded.')
+    if (!isUuid(valid.branch_id)) throw new Error('Please select a valid branch.')
+    if (!isUuid(valid.entity_id)) throw new Error('Please select a valid customer or vendor.')
+
+    const numPrefix = `${prefix}-${year}-`
+    const { data: existingNums } = await getTable('debit_credit_notes')
+      .select('note_number')
+      .eq('company_id', companyId)
+      .ilike('note_number', `${numPrefix}%`)
+      .order('note_number', { ascending: false })
+      .limit(50)
+
+    let maxSeq = 0
+    for (const row of (existingNums ?? []) as unknown as Array<{ note_number?: string }>) {
+      const m = (row.note_number || '').match(/(\d+)$/)
+      if (m) {
+        const n = parseInt(m[1]!, 10)
+        if (n > maxSeq) maxSeq = n
+      }
+    }
+    const noteNumber = `${numPrefix}${String(maxSeq + 1).padStart(4, '0')}`
+    const actorId = useAuthStore.getState().user?.id
+
+    const { data, error } = await getTable('debit_credit_notes')
+      .insert({
+        company_id: companyId,
+        branch_id: valid.branch_id,
+        note_number: noteNumber,
+        note_type: valid.note_type,
+        entity_type: valid.entity_type,
+        entity_id: valid.entity_id,
+        note_date: noteDate,
+        amount: valid.amount,
+        reason: valid.reason,
+        status: 'draft',
+        created_by: isUuid(actorId) ? actorId : null,
+      } as unknown as never)
+      .select('*')
+      .single()
+
+    if (error || !data) {
+      console.error('createDebitCreditNote failed:', error)
+      throw new Error(error?.message || 'Failed to create debit/credit note.')
+    }
+    return data as unknown as DebitCreditNote
+  }
+
+  const localList = getStoredDebitCreditNotes()
+  const noteNumber = `${prefix}-${year}-${String(localList.length + 1).padStart(4, '0')}`
+  const newNote: DebitCreditNote = {
     id: `dcn-${Date.now()}`,
     company_id: companyId,
     branch_id: valid.branch_id,

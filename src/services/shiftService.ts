@@ -2,7 +2,6 @@ import { requireSupabase, requireUntypedDb } from './client'
 import { currentCompanyId } from './masterData'
 import { isBackendOffline } from '../lib/supabase'
 import { useAuthStore } from '../stores/authStore'
-import { getStoredStaffList } from './staffService'
 import { getStoredPosShifts, saveStoredPosShifts } from './adminService'
 import type {
   PosRegisterSession,
@@ -192,9 +191,11 @@ export function isShiftExpiredAtMidnight(openedAtIso: string): boolean {
  * Auto-closes any shift that remained open past midnight in Asia/Colombo
  */
 export async function autoCloseExpiredShifts(): Promise<number> {
-  // First update local storage sessions
+  // Only auto-close local offline sessions; never close live Supabase shifts using the client clock
+  // because client/server clock skew would falsely expire newly opened server shifts.
+  if (!isBackendOffline()) return 0
+
   const stored = getStoredSessions()
-  const todayStr = getSriLankaDateString()
   let localClosedCount = 0
 
   for (const s of stored) {
@@ -213,60 +214,7 @@ export async function autoCloseExpiredShifts(): Promise<number> {
     saveStoredSessions(stored)
   }
 
-  if (isBackendOffline()) return localClosedCount
-
-  try {
-    const supabase = requireSupabase()
-    const session = (await supabase.auth.getSession()).data.session
-    if (!session) return localClosedCount
-
-    const companyId = await currentCompanyId().catch(() => '')
-    if (!companyId || !/^[0-9a-f-]{36}$/i.test(companyId)) return localClosedCount
-
-    const { data: openShifts, error } = await getTable('pos_shifts')
-      .select('id, opened_at, opening_balance, cash_sales, notes')
-      .eq('company_id', companyId)
-      .eq('status', 'open')
-
-    if (error) {
-      console.error('Failed to check open pos_shifts for auto-close:', error)
-      return localClosedCount
-    }
-    if (!openShifts || openShifts.length === 0) return localClosedCount
-
-    let closedCount = 0
-    for (const s of openShifts as unknown as Array<{
-      id: string
-      opened_at: string
-      opening_balance: number
-      cash_sales: number
-      notes?: string | null
-    }>) {
-      const shiftDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Colombo' }).format(new Date(s.opened_at))
-      if (shiftDate < todayStr) {
-        const expectedCash = (Number(s.opening_balance) || 0) + (Number(s.cash_sales) || 0)
-        const { error: closeErr } = await getTable('pos_shifts')
-          .update({
-            status: 'closed',
-            closed_at: new Date().toISOString(),
-            closing_balance_expected: expectedCash,
-            notes: (s.notes ? s.notes + ' | ' : '') + '[Auto-closed at midnight Asia/Colombo]',
-            updated_at: new Date().toISOString(),
-          })
-          .eq('id', s.id)
-        if (closeErr) {
-          console.error(`Failed to auto-close expired pos_shift ${s.id}:`, closeErr)
-        } else {
-          closedCount++
-        }
-      }
-    }
-
-    return closedCount || localClosedCount
-  } catch (err) {
-    console.error('autoCloseExpiredShifts failed:', err)
-    return localClosedCount
-  }
+  return localClosedCount
 }
 
 /**
@@ -277,94 +225,141 @@ export async function fetchActiveShiftSession(branchId?: string): Promise<Active
   await autoCloseExpiredShifts()
 
   if (!isBackendOffline()) {
-    try {
-      const supabase = requireSupabase()
-      const authSession = (await supabase.auth.getSession()).data.session
-      if (authSession) {
-        // Query real public.pos_shifts table (primary Supabase shift ledger)
-        try {
-          const companyId = await currentCompanyId().catch(() => '')
-          if (companyId) {
-            const currentUserId = authSession.user?.id
-            let shiftsQuery = getTable('pos_shifts')
-              .select('*, pos_registers(name), branches(name)')
-              .eq('company_id', companyId)
-              .eq('status', 'open')
-              .order('opened_at', { ascending: false })
-              .limit(10)
+    const supabase = requireSupabase()
+    const authSession = (await supabase.auth.getSession()).data.session
+    if (!authSession) return null
 
-            if (branchId && /^[0-9a-f-]{36}$/i.test(branchId)) {
-              shiftsQuery = shiftsQuery.eq('branch_id', branchId)
-            }
+    const companyId = await currentCompanyId().catch(() => '')
+    if (!companyId) return null
 
-            const { data: dbShifts, error: shErr } = await shiftsQuery
-            if (!shErr && dbShifts && dbShifts.length > 0) {
-              const typed = dbShifts as unknown as Array<{
-                id: string
-                company_id: string
-                branch_id: string
-                register_id: string
-                cashier_id: string
-                opened_at: string
-                closed_at: string | null
-                opening_balance: number
-                cash_sales: number
-                card_sales: number
-                cheque_sales: number
-                status: string
-                notes: string | null
-                created_at: string
-                updated_at: string
-                pos_registers?: { name?: string } | null
-                branches?: { name?: string } | null
-              }>
-              const preferred = typed.find((s) => currentUserId && s.cashier_id === currentUserId) || typed[0]
-              if (preferred && !isShiftExpiredAtMidnight(preferred.opened_at)) {
-                const activeUser = useAuthStore.getState().user
-                const staffMatch = getStoredStaffList().find(
-                  (st) => st.user_id === preferred.cashier_id || st.id === preferred.cashier_id
-                )
-                const resolvedCashierName =
-                  (staffMatch ? `${staffMatch.first_name} ${staffMatch.last_name || ''}`.trim() : '') ||
-                  (activeUser?.id === preferred.cashier_id ? activeUser.displayName : '') ||
-                  'Authorized Cashier'
+    const currentUserId = authSession.user?.id
 
-                const syntheticSession: PosRegisterSession = {
-                  id: preferred.id,
-                  company_id: preferred.company_id,
-                  branch_id: preferred.branch_id,
-                  cashier_id: preferred.cashier_id,
-                  terminal_name: preferred.pos_registers?.name || 'Counter Terminal',
-                  opened_at: preferred.opened_at,
-                  closed_at: preferred.closed_at,
-                  opening_cash_float: Number(preferred.opening_balance || 0),
-                  closing_cash_counted: null,
-                  expected_cash_balance: Number(preferred.opening_balance || 0),
-                  cash_difference: null,
-                  total_sales_cash: Number(preferred.cash_sales || 0),
-                  total_sales_card: Number(preferred.card_sales || 0),
-                  total_sales_cheque: Number(preferred.cheque_sales || 0),
-                  total_sales_credit: 0,
-                  status: 'open',
-                  closing_type: 'manual',
-                  notes: preferred.notes,
-                  created_at: preferred.created_at,
-                  updated_at: preferred.updated_at,
-                  branch_name: preferred.branches?.name,
-                  cashier_name: resolvedCashierName,
-                }
-                return computeMetricsFromSessionAndMovements(syntheticSession)
-              }
-            }
-          }
-        } catch (err) {
-    console.error('Failed to read stored drawer sessions:', err)
-  }
-      }
-    } catch (err) {
-      console.error('fetchActiveShiftSession failed:', err)
-      throw err
+    // 1. Primary: query public.pos_register_sessions (created by open_pos_session RPC)
+    let regQuery = getTable('pos_register_sessions')
+      .select('*')
+      .eq('company_id', companyId)
+      .eq('status', 'open')
+      .order('opened_at', { ascending: false })
+      .limit(10)
+
+    if (branchId && /^[0-9a-f-]{36}$/i.test(branchId)) {
+      regQuery = regQuery.eq('branch_id', branchId)
     }
+
+    const { data: regSessions, error: regErr } = await regQuery
+    if (regErr) {
+      console.error('Failed to query pos_register_sessions:', regErr)
+    } else if (regSessions && regSessions.length > 0) {
+      const typedRegs = regSessions as unknown as PosRegisterSession[]
+      const preferred =
+        typedRegs.find((s) => currentUserId && s.cashier_id === currentUserId) || typedRegs[0]
+
+      if (preferred) {
+        const [{ data: brRow }, { data: profRow }, { data: mvRows }] = await Promise.all([
+          getTable('branches').select('name').eq('id', preferred.branch_id).maybeSingle(),
+          preferred.cashier_id
+            ? getTable('profiles').select('full_name').eq('id', preferred.cashier_id).maybeSingle()
+            : Promise.resolve({ data: null }),
+          getTable('pos_register_cash_movements')
+            .select('*')
+            .eq('session_id', preferred.id)
+            .order('created_at', { ascending: true }),
+        ])
+
+        const sessionWithNames: PosRegisterSession = {
+          ...preferred,
+          branch_name: (brRow as { name?: string } | null)?.name || preferred.branch_name,
+          cashier_name:
+            (profRow as { full_name?: string } | null)?.full_name ||
+            preferred.cashier_name ||
+            useAuthStore.getState().user?.displayName ||
+            'Cashier',
+        }
+        const remoteMovements = (mvRows ?? []) as unknown as PosCashMovement[]
+        return computeMetricsFromSessionAndMovements(sessionWithNames, remoteMovements)
+      }
+    }
+
+    // 2. Secondary: query public.pos_shifts (used by Cashier shift gate / Counter & Shift Admin)
+    // Use flat select('*') to avoid PGRST201 ambiguous embed on composite FKs to pos_registers/branches.
+    let shiftsQuery = getTable('pos_shifts')
+      .select('*')
+      .eq('company_id', companyId)
+      .eq('status', 'open')
+      .order('opened_at', { ascending: false })
+      .limit(10)
+
+    if (branchId && /^[0-9a-f-]{36}$/i.test(branchId)) {
+      shiftsQuery = shiftsQuery.eq('branch_id', branchId)
+    }
+
+    const { data: dbShifts, error: shErr } = await shiftsQuery
+    if (shErr) {
+      console.error('Failed to query pos_shifts:', shErr)
+    } else if (dbShifts && dbShifts.length > 0) {
+      const typed = dbShifts as unknown as Array<{
+        id: string
+        company_id: string
+        branch_id: string
+        register_id: string
+        cashier_id: string
+        opened_at: string
+        closed_at: string | null
+        opening_balance: number
+        cash_sales: number
+        card_sales: number
+        cheque_sales: number
+        status: string
+        notes: string | null
+        created_at: string
+        updated_at: string
+      }>
+      const preferred = typed.find((s) => currentUserId && s.cashier_id === currentUserId) || typed[0]
+      if (preferred) {
+        const [{ data: regRow }, { data: brRow }, { data: profRow }] = await Promise.all([
+          preferred.register_id
+            ? getTable('pos_registers').select('name').eq('id', preferred.register_id).maybeSingle()
+            : Promise.resolve({ data: null }),
+          getTable('branches').select('name').eq('id', preferred.branch_id).maybeSingle(),
+          preferred.cashier_id
+            ? getTable('profiles').select('full_name').eq('id', preferred.cashier_id).maybeSingle()
+            : Promise.resolve({ data: null }),
+        ])
+        const activeUser = useAuthStore.getState().user
+        const resolvedCashierName =
+          (profRow as { full_name?: string } | null)?.full_name ||
+          (activeUser?.id === preferred.cashier_id ? activeUser.displayName : '') ||
+          'Authorized Cashier'
+
+        const syntheticSession: PosRegisterSession = {
+          id: preferred.id,
+          company_id: preferred.company_id,
+          branch_id: preferred.branch_id,
+          cashier_id: preferred.cashier_id,
+          terminal_name: (regRow as { name?: string } | null)?.name || 'Counter Terminal',
+          opened_at: preferred.opened_at,
+          closed_at: preferred.closed_at,
+          opening_cash_float: Number(preferred.opening_balance || 0),
+          closing_cash_counted: null,
+          expected_cash_balance: Number(preferred.opening_balance || 0),
+          cash_difference: null,
+          total_sales_cash: Number(preferred.cash_sales || 0),
+          total_sales_card: Number(preferred.card_sales || 0),
+          total_sales_cheque: Number(preferred.cheque_sales || 0),
+          total_sales_credit: 0,
+          status: 'open',
+          closing_type: 'manual',
+          notes: preferred.notes,
+          created_at: preferred.created_at,
+          updated_at: preferred.updated_at,
+          branch_name: (brRow as { name?: string } | null)?.name,
+          cashier_name: resolvedCashierName,
+        }
+        return computeMetricsFromSessionAndMovements(syntheticSession, [])
+      }
+    }
+
+    return null
   }
 
   // 4. Fallback to local storage (real opened drawer sessions or pos_shifts cache)
@@ -692,7 +687,7 @@ export async function closePosShiftSession(
     // Close real public.pos_shifts row in Supabase if the session is in pos_shifts
     try {
       const { data: shiftRow } = await getTable('pos_shifts')
-        .select('*, pos_registers(name), branches(name)')
+        .select('*')
         .eq('id', payload.session_id)
         .maybeSingle()
 
@@ -708,16 +703,22 @@ export async function closePosShiftSession(
           card_sales: number
           cheque_sales: number
           notes: string | null
-          pos_registers?: { name?: string } | null
-          branches?: { name?: string } | null
         }
+        const [{ data: regRow }, { data: brRow }] = await Promise.all([
+          s.register_id
+            ? getTable('pos_registers').select('name').eq('id', s.register_id).maybeSingle()
+            : Promise.resolve({ data: null }),
+          getTable('branches').select('name').eq('id', s.branch_id).maybeSingle(),
+        ])
+        const resolvedRegName = (regRow as { name?: string } | null)?.name || 'Counter Terminal'
+        const resolvedBranchName = (brRow as { name?: string } | null)?.name || 'Main Branch'
         const allMovements = getStoredMovements()
         const sessionObj: PosRegisterSession = {
           id: s.id,
           company_id: '',
           branch_id: s.branch_id,
           cashier_id: s.cashier_id,
-          terminal_name: s.pos_registers?.name || 'Counter Terminal',
+          terminal_name: resolvedRegName,
           opened_at: s.opened_at,
           closed_at: null,
           opening_cash_float: Number(s.opening_balance || 0),
@@ -733,7 +734,7 @@ export async function closePosShiftSession(
           notes: s.notes,
           created_at: s.opened_at,
           updated_at: s.opened_at,
-          branch_name: s.branches?.name,
+          branch_name: resolvedBranchName,
         }
         const metrics = computeMetricsFromSessionAndMovements(sessionObj, allMovements)
         const countedCash = Number(payload.closing_cash_counted) || 0
@@ -784,8 +785,8 @@ export async function closePosShiftSession(
           z_report: {
             session_id: s.id,
             company_name: 'Baby Bloom Business Suite',
-            branch_name: s.branches?.name || 'Main Flagship Store - Colombo 03',
-            terminal_name: s.pos_registers?.name || 'Counter Terminal',
+            branch_name: resolvedBranchName,
+            terminal_name: resolvedRegName,
             cashier_name: activeUser?.displayName || 'Cashier',
             opened_at: s.opened_at,
             closed_at: closedAt,
@@ -965,78 +966,124 @@ export async function fetchShiftHistory(branchId?: string, limit = 50): Promise<
   await autoCloseExpiredShifts()
 
   if (!isBackendOffline()) {
-    // Query real public.pos_shifts table
-    try {
-      const companyId = await currentCompanyId().catch(() => '')
-      if (companyId) {
-        let shiftsQuery = getTable('pos_shifts')
-          .select('*, pos_registers(name), branches(name)')
-          .eq('company_id', companyId)
-          .order('opened_at', { ascending: false })
-          .limit(limit)
+    const companyId = await currentCompanyId().catch(() => '')
+    if (!companyId) return []
 
-        if (branchId && /^[0-9a-f-]{36}$/i.test(branchId)) {
-          shiftsQuery = shiftsQuery.eq('branch_id', branchId)
-        }
+    const combined: PosRegisterSession[] = []
+    const seenIds = new Set<string>()
 
-        const { data: dbShifts, error: shErr } = await shiftsQuery
-        if (!shErr && dbShifts && dbShifts.length > 0) {
-          const staff = getStoredStaffList()
-          return (dbShifts as unknown as Array<{
-            id: string
-            company_id: string
-            branch_id: string
-            cashier_id: string
-            opened_at: string
-            closed_at: string | null
-            opening_balance: number
-            closing_balance_actual: number
-            closing_balance_expected: number
-            cash_sales: number
-            card_sales: number
-            cheque_sales: number
-            status: 'open' | 'closed' | 'reconciled'
-            notes: string | null
-            created_at: string
-            updated_at: string
-            pos_registers?: { name?: string } | null
-            branches?: { name?: string } | null
-          }>).map((r) => {
-            const st = staff.find((s) => s.user_id === r.cashier_id || s.id === r.cashier_id)
-            return {
-              id: r.id,
-              company_id: r.company_id,
-              branch_id: r.branch_id,
-              cashier_id: r.cashier_id,
-              terminal_name: r.pos_registers?.name || 'Counter Terminal',
-              opened_at: r.opened_at,
-              closed_at: r.closed_at,
-              opening_cash_float: Number(r.opening_balance || 0),
-              closing_cash_counted: r.status === 'open' ? null : Number(r.closing_balance_actual || 0),
-              expected_cash_balance: Number(r.closing_balance_expected ?? r.opening_balance ?? 0),
-              cash_difference:
-                r.status === 'open'
-                  ? null
-                  : Number(r.closing_balance_actual || 0) - Number(r.closing_balance_expected || 0),
-              total_sales_cash: Number(r.cash_sales || 0),
-              total_sales_card: Number(r.card_sales || 0),
-              total_sales_credit: 0,
-              total_sales_cheque: Number(r.cheque_sales || 0),
-              status: r.status === 'reconciled' ? 'closed' : r.status,
-              closing_type: 'manual',
-              notes: r.notes,
-              created_at: r.created_at,
-              updated_at: r.updated_at,
-              branch_name: r.branches?.name,
-              cashier_name: st ? `${st.first_name} ${st.last_name || ''}`.trim() : undefined,
-            }
-          })
-        }
-      }
-    } catch (err) {
-      console.error('fetchShiftHistory failed:', err)
-      throw err
+    // 1. Query public.pos_register_sessions
+    let regQuery = getTable('pos_register_sessions')
+      .select('*')
+      .eq('company_id', companyId)
+      .order('opened_at', { ascending: false })
+      .limit(limit)
+
+    if (branchId && /^[0-9a-f-]{36}$/i.test(branchId)) {
+      regQuery = regQuery.eq('branch_id', branchId)
     }
+
+    const [{ data: regRows, error: regErr }, { data: brRows }, { data: profRows }] = await Promise.all([
+      regQuery,
+      getTable('branches').select('id, name').eq('company_id', companyId),
+      getTable('profiles').select('id, full_name').eq('company_id', companyId),
+    ])
+
+    const branchMap = new Map(
+      ((brRows ?? []) as unknown as Array<{ id: string; name: string }>).map((b) => [b.id, b.name])
+    )
+    const profileMap = new Map(
+      ((profRows ?? []) as unknown as Array<{ id: string; full_name: string }>).map((p) => [p.id, p.full_name])
+    )
+
+    if (regErr) {
+      console.error('fetchShiftHistory pos_register_sessions failed:', regErr)
+    } else if (regRows && regRows.length > 0) {
+      for (const r of regRows as unknown as PosRegisterSession[]) {
+        seenIds.add(r.id)
+        combined.push({
+          ...r,
+          branch_name: branchMap.get(r.branch_id) || r.branch_name,
+          cashier_name: profileMap.get(r.cashier_id) || r.cashier_name,
+        })
+      }
+    }
+
+    // 2. Also include public.pos_shifts (Cashier shift gate) using flat select('*')
+    let shiftsQuery = getTable('pos_shifts')
+      .select('*')
+      .eq('company_id', companyId)
+      .order('opened_at', { ascending: false })
+      .limit(limit)
+
+    if (branchId && /^[0-9a-f-]{36}$/i.test(branchId)) {
+      shiftsQuery = shiftsQuery.eq('branch_id', branchId)
+    }
+
+    const [{ data: dbShifts, error: shErr }, { data: regList }] = await Promise.all([
+      shiftsQuery,
+      getTable('pos_registers').select('id, name').eq('company_id', companyId),
+    ])
+    const registerMap = new Map(
+      ((regList ?? []) as unknown as Array<{ id: string; name: string }>).map((reg) => [reg.id, reg.name])
+    )
+    if (shErr) {
+      console.error('fetchShiftHistory pos_shifts failed:', shErr)
+    } else if (dbShifts && dbShifts.length > 0) {
+      for (const r of dbShifts as unknown as Array<{
+        id: string
+        company_id: string
+        branch_id: string
+        register_id?: string
+        cashier_id: string
+        opened_at: string
+        closed_at: string | null
+        opening_balance: number
+        closing_balance_actual: number
+        closing_balance_expected: number
+        cash_sales: number
+        card_sales: number
+        cheque_sales: number
+        status: 'open' | 'closed' | 'reconciled'
+        notes: string | null
+        created_at: string
+        updated_at: string
+      }>) {
+        if (seenIds.has(r.id)) continue
+        seenIds.add(r.id)
+        combined.push({
+          id: r.id,
+          company_id: r.company_id,
+          branch_id: r.branch_id,
+          cashier_id: r.cashier_id,
+          terminal_name: (r.register_id ? registerMap.get(r.register_id) : undefined) || 'Counter Terminal',
+          opened_at: r.opened_at,
+          closed_at: r.closed_at,
+          opening_cash_float: Number(r.opening_balance || 0),
+          closing_cash_counted: r.status === 'open' ? null : Number(r.closing_balance_actual || 0),
+          expected_cash_balance: Number(r.closing_balance_expected ?? r.opening_balance ?? 0),
+          cash_difference:
+            r.status === 'open'
+              ? null
+              : Number(r.closing_balance_actual || 0) - Number(r.closing_balance_expected || 0),
+          total_sales_cash: Number(r.cash_sales || 0),
+          total_sales_card: Number(r.card_sales || 0),
+          total_sales_credit: 0,
+          total_sales_cheque: Number(r.cheque_sales || 0),
+          status: r.status === 'reconciled' ? 'closed' : r.status,
+          closing_type: 'manual',
+          notes: r.notes,
+          created_at: r.created_at,
+          updated_at: r.updated_at,
+          branch_name: branchMap.get(r.branch_id),
+          cashier_name: profileMap.get(r.cashier_id),
+        })
+      }
+    }
+
+    return combined
+      .sort((a, b) => new Date(b.opened_at).getTime() - new Date(a.opened_at).getTime())
+      .slice(0, limit)
   }
 
   // Local storage fallback (merge drawer sessions + pos_shifts cache)
@@ -1084,40 +1131,38 @@ export async function fetchShiftHistory(branchId?: string, limit = 50): Promise<
  */
 export async function fetchShiftTransactions(sessionId: string): Promise<ShiftCashTransactionRecord[]> {
   if (!isBackendOffline()) {
-    try {
-      const { data, error } = await getTable('pos_register_cash_movements')
-        .select('*, profiles(full_name)')
-        .eq('session_id', sessionId)
-        .order('created_at', { ascending: true })
+    const { data, error } = await getTable('pos_register_cash_movements')
+      .select('*, profiles(full_name)')
+      .eq('session_id', sessionId)
+      .order('created_at', { ascending: true })
 
-      if (!error && data) {
-        const rows = data as unknown as Array<
-          PosCashMovement & { profiles?: { full_name?: string } }
-        >
-        return rows.map((r) => {
-          const isOut =
-            r.direction === 'out' ||
-            ['cash_out', 'drop_to_safe', 'expense', 'refund', 'deposit'].includes(r.movement_type || '')
-          const tType = r.transaction_type || r.movement_type
-          return {
-            id: r.id,
-            created_at: r.created_at,
-            transaction_type: tType,
-            direction: isOut ? 'out' : 'in',
-            amount: Number(r.amount) || 0,
-            reason: r.reason,
-            reference_type: r.reference_type,
-            reference_id: r.reference_id,
-            payment_method: r.payment_method || 'cash',
-            notes: r.notes,
-            user_name: r.profiles?.full_name || r.authorized_by_name || 'Cashier',
-          }
-        })
-      }
-    } catch (err) {
-      console.error('fetchShiftLedgerMovements failed:', err)
-      throw err
+    if (error) {
+      console.error('fetchShiftTransactions failed:', error)
+      throw new Error(error.message)
     }
+
+    const rows = (data ?? []) as unknown as Array<
+      PosCashMovement & { profiles?: { full_name?: string } }
+    >
+    return rows.map((r) => {
+      const isOut =
+        r.direction === 'out' ||
+        ['cash_out', 'drop_to_safe', 'expense', 'refund', 'deposit'].includes(r.movement_type || '')
+      const tType = r.transaction_type || r.movement_type
+      return {
+        id: r.id,
+        created_at: r.created_at,
+        transaction_type: tType,
+        direction: isOut ? 'out' : 'in',
+        amount: Number(r.amount) || 0,
+        reason: r.reason,
+        reference_type: r.reference_type,
+        reference_id: r.reference_id,
+        payment_method: r.payment_method || 'cash',
+        notes: r.notes,
+        user_name: r.profiles?.full_name || r.authorized_by_name || 'Cashier',
+      }
+    })
   }
 
   // Local storage fallback

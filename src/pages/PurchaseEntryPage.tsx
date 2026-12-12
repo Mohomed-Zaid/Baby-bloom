@@ -739,6 +739,11 @@ export function PurchaseEntryPage() {
       return
     }
 
+    if (!asDraftOnly && calculations.grandTotal <= 0) {
+      setError('Purchase Grand Total must be greater than Rs. 0.00. Please enter a Unit Cost greater than 0 before posting.')
+      return
+    }
+
     const activeBranchId = branchId || branches[0]?.id || 'branch-colombo'
     const activeWarehouseId = warehouseId || warehouses[0]?.id || 'wh-colombo-main'
     const selectedVendorLabel = vendors.find((v) => v.id === vendorId)?.label || 'Supplier'

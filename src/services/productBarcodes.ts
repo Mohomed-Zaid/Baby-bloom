@@ -1,8 +1,6 @@
 import { requireSupabase, throwOnError } from './client'
 import { currentCompanyId } from './masterData'
 
-const safe = (v: string) => v.replaceAll(',', ' ').replaceAll('%', '\\%')
-
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const db = () => requireSupabase() as any
 
@@ -63,50 +61,64 @@ export async function listProductBarcodes(params: {
   const page = params.page ?? 1
   const pageSize = params.pageSize ?? 15
 
-  let query = supabase
-    .from('product_barcodes')
-    .select(`
-      id,
-      company_id,
-      product_variant_id,
-      barcode,
-      barcode_type,
-      pack_quantity,
-      is_primary,
-      created_at,
-      product_variants:product_variants (
-        id,
-        sku,
-        variant_name,
-        retail_price,
-        product:products (
-          id,
-          product_code,
-          name
-        )
-      )
-    `, { count: 'exact' })
-    .order('created_at', { ascending: false })
-    .range((page - 1) * pageSize, page * pageSize - 1)
+  const [barcodesRes, variantsRes, productsRes] = await Promise.all([
+    supabase
+      .from('product_barcodes')
+      .select('id, company_id, product_variant_id, barcode, barcode_type, pack_quantity, is_primary, created_at')
+      .order('created_at', { ascending: false })
+      .limit(1000),
+    supabase
+      .from('product_variants_secure')
+      .select('id, company_id, product_id, sku, variant_name, barcode, retail_price, created_at')
+      .order('created_at', { ascending: false })
+      .limit(1000),
+    supabase
+      .from('products')
+      .select('id, product_code, name')
+      .is('deleted_at', null)
+      .limit(1000),
+  ])
 
-  if (params.filterType === 'primary') {
-    query = query.eq('is_primary', true)
-  } else if (params.filterType === 'secondary') {
-    query = query.eq('is_primary', false)
+  throwOnError(barcodesRes.error)
+  throwOnError(variantsRes.error)
+  throwOnError(productsRes.error)
+
+  type VariantMini = {
+    id: string
+    company_id: string
+    product_id: string
+    sku: string
+    variant_name: string
+    barcode: string | null
+    retail_price: number
+    created_at: string
+  }
+  type ProductMini = { id: string; product_code: string; name: string }
+  type BarcodeMini = {
+    id: string
+    company_id: string
+    product_variant_id: string
+    barcode: string
+    barcode_type?: string | null
+    pack_quantity?: number | null
+    is_primary?: boolean | null
+    created_at: string
   }
 
-  if (params.search?.trim()) {
-    const term = safe(params.search.trim())
-    query = query.or(`barcode.ilike.%${term}%`)
-  }
+  const productById = new Map<string, ProductMini>(
+    ((productsRes.data ?? []) as ProductMini[]).map((p) => [p.id, p])
+  )
+  const variantList = (variantsRes.data ?? []) as VariantMini[]
+  const variantById = new Map<string, VariantMini>(variantList.map((v) => [v.id, v]))
 
-  const { data, error, count } = await query
-  throwOnError(error)
+  const rows: ProductBarcodeRow[] = []
+  const seenVariantBarcode = new Set<string>()
 
-  const rows: ProductBarcodeRow[] = ((data ?? []) as any[]).map((r) => {
-    const pv = r.product_variants
-    const p = pv?.product
-    return {
+  for (const r of (barcodesRes.data ?? []) as BarcodeMini[]) {
+    const pv = variantById.get(r.product_variant_id)
+    const p = pv ? productById.get(pv.product_id) : undefined
+    seenVariantBarcode.add(`${r.product_variant_id}:${r.barcode.trim().toLowerCase()}`)
+    rows.push({
       id: r.id,
       company_id: r.company_id,
       product_variant_id: r.product_variant_id,
@@ -115,20 +127,51 @@ export async function listProductBarcodes(params: {
       pack_quantity: Number(r.pack_quantity ?? 1),
       is_primary: Boolean(r.is_primary),
       created_at: r.created_at,
-      product_id: p?.id,
+      product_id: p?.id ?? pv?.product_id,
       product_code: p?.product_code || '-',
       product_name: p?.name || 'Unnamed Product',
       variant_name: pv?.variant_name || 'Default',
       sku: pv?.sku || '-',
       retail_price: Number(pv?.retail_price ?? 0),
-    }
-  })
+    })
+  }
 
-  // If search term was provided, we can also filter in-memory for product name / SKU matches
+  // Also surface primary barcodes saved directly on product_variants (from Product Details)
+  for (const v of variantList) {
+    const cleanBc = (v.barcode || '').trim()
+    if (!cleanBc) continue
+    const key = `${v.id}:${cleanBc.toLowerCase()}`
+    if (seenVariantBarcode.has(key)) continue
+    seenVariantBarcode.add(key)
+    const p = productById.get(v.product_id)
+    rows.push({
+      id: `var-bc-${v.id}`,
+      company_id: v.company_id,
+      product_variant_id: v.id,
+      barcode: cleanBc,
+      barcode_type: 'CODE128',
+      pack_quantity: 1,
+      is_primary: true,
+      created_at: v.created_at,
+      product_id: p?.id ?? v.product_id,
+      product_code: p?.product_code || '-',
+      product_name: p?.name || 'Unnamed Product',
+      variant_name: v.variant_name || 'Default',
+      sku: v.sku || '-',
+      retail_price: Number(v.retail_price ?? 0),
+    })
+  }
+
   let finalRows = rows
+  if (params.filterType === 'primary') {
+    finalRows = finalRows.filter((row) => row.is_primary)
+  } else if (params.filterType === 'secondary') {
+    finalRows = finalRows.filter((row) => !row.is_primary)
+  }
+
   if (params.search?.trim()) {
     const t = params.search.trim().toLowerCase()
-    finalRows = rows.filter(
+    finalRows = finalRows.filter(
       (row) =>
         row.barcode.toLowerCase().includes(t) ||
         (row.product_code && row.product_code.toLowerCase().includes(t)) ||
@@ -137,44 +180,56 @@ export async function listProductBarcodes(params: {
     )
   }
 
+  const total = finalRows.length
+  const start = (page - 1) * pageSize
   return {
-    rows: finalRows,
-    count: count ?? finalRows.length,
+    rows: finalRows.slice(start, start + pageSize),
+    count: total,
   }
 }
 
 export async function listVariantsForBarcode(): Promise<VariantOption[]> {
   const supabase = db()
-  const { data, error } = await supabase
-    .from('product_variants')
-    .select(`
-      id,
-      sku,
-      variant_name,
-      barcode,
-      retail_price,
-      products:products (
-        id,
-        product_code,
-        name
-      )
-    `)
-    .is('deleted_at', null)
-    .order('created_at', { ascending: false })
-    .limit(300)
+  const [variantsRes, productsRes] = await Promise.all([
+    supabase
+      .from('product_variants_secure')
+      .select('id, product_id, sku, variant_name, barcode, retail_price, created_at')
+      .order('created_at', { ascending: false })
+      .limit(300),
+    supabase
+      .from('products')
+      .select('id, product_code, name')
+      .is('deleted_at', null)
+      .limit(1000),
+  ])
 
-  throwOnError(error)
+  throwOnError(variantsRes.error)
+  throwOnError(productsRes.error)
 
-  return ((data ?? []) as any[]).map((row) => ({
-    variant_id: row.id,
-    product_id: row.products?.id || '',
-    product_code: row.products?.product_code || '-',
-    product_name: row.products?.name || 'Unnamed Product',
-    variant_name: row.variant_name || 'Default',
-    sku: row.sku || '-',
-    current_barcode: row.barcode || null,
-    retail_price: Number(row.retail_price ?? 0),
-  }))
+  const productById = new Map<string, { id: string; product_code: string; name: string }>(
+    ((productsRes.data ?? []) as Array<{ id: string; product_code: string; name: string }>).map((p) => [p.id, p])
+  )
+
+  return ((variantsRes.data ?? []) as Array<{
+    id: string
+    product_id: string
+    sku: string
+    variant_name: string
+    barcode: string | null
+    retail_price: number
+  }>).map((row) => {
+    const p = productById.get(row.product_id)
+    return {
+      variant_id: row.id,
+      product_id: p?.id || row.product_id,
+      product_code: p?.product_code || '-',
+      product_name: p?.name || 'Unnamed Product',
+      variant_name: row.variant_name || 'Default',
+      sku: row.sku || '-',
+      current_barcode: row.barcode || null,
+      retail_price: Number(row.retail_price ?? 0),
+    }
+  })
 }
 
 export async function createProductBarcode(input: CreateBarcodePayload): Promise<ProductBarcodeRow> {

@@ -1527,6 +1527,10 @@ export function PosInvoicePage() {
       setShowProcessEndModal(false)
 
       qc.invalidateQueries({ queryKey: ['sales'] })
+      qc.invalidateQueries({ queryKey: ['pos-products'] })
+      qc.invalidateQueries({ queryKey: ['current-stock'] })
+      qc.invalidateQueries({ queryKey: ['stock-movements-history'] })
+      qc.invalidateQueries({ queryKey: ['stock-movements-summary-kpis'] })
       qc.invalidateQueries({ queryKey: ['executive-dashboard'] })
       qc.invalidateQueries({ queryKey: ['dashboard-sales-profit'] })
       qc.invalidateQueries({ queryKey: ['cashier-commission'] })

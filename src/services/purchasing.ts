@@ -142,39 +142,52 @@ export async function listPurchaseProducts(search='', locationId?: string):Promi
     }
   }
 
-  // 3. Always supplement from direct product_variants query so newly added products
-  //    (including any without a matching units join in purchase_product_search) are never dropped
+  // 3. Always supplement from product_variants_secure + products so newly added products
+  //    (including any without prior stock movements) are always included
   if (!isBackendOffline()) {
     try {
-      const q3 = supabase
-        .from('product_variants')
-        .select(`
-          id,
-          sku,
-          barcode,
-          variant_name,
-          retail_price,
-          wholesale_price,
-          purchase_price,
-          average_cost,
-          is_active,
-          products:products (
-            id,
-            product_code,
-            name,
-            base_unit_id,
-            product_status,
-            preferred_vendor_id,
-            reorder_level,
-            deleted_at
-          )
-        `)
-        .is('deleted_at', null)
-        .eq('is_active', true)
-        .order('created_at', { ascending: false })
-        .limit(500)
+      const [pvRes, prodRes, unitRes] = await Promise.all([
+        supabase
+          .from('product_variants_secure')
+          .select('id, company_id, product_id, sku, barcode, variant_name, retail_price, wholesale_price, purchase_price, average_cost, is_active, created_at')
+          .eq('is_active', true)
+          .order('created_at', { ascending: false })
+          .limit(500),
+        supabase
+          .from('products')
+          .select('id, product_code, name, base_unit_id, product_status, preferred_vendor_id, reorder_level')
+          .is('deleted_at', null)
+          .eq('product_status', 'active')
+          .limit(500),
+        supabase
+          .from('units')
+          .select('id, code, name')
+          .limit(200),
+      ])
 
-      const { data: pvData, error: pvErr } = await q3
+      const prodById = new Map<string, {
+        id: string
+        product_code?: string
+        name?: string
+        base_unit_id?: string
+        preferred_vendor_id?: string | null
+        reorder_level?: number | null
+      }>(
+        ((prodRes.data ?? []) as Array<{
+          id: string
+          product_code?: string
+          name?: string
+          base_unit_id?: string
+          preferred_vendor_id?: string | null
+          reorder_level?: number | null
+        }>).map((p) => [p.id, p])
+      )
+      const unitById = new Map<string, string>(
+        ((unitRes.data ?? []) as Array<{ id: string; code?: string; name?: string }>).map((u) => [u.id, u.code || u.name || 'PCS'])
+      )
+
+      const pvData = pvRes.data
+      const pvErr = pvRes.error
       if (!pvErr && Array.isArray(pvData) && pvData.length > 0) {
         const existingVariantIds = new Set(products.map(p => p.product_variant_id))
         const existingByVariant = new Map(products.map(p => [p.product_variant_id, p]))
@@ -182,6 +195,8 @@ export async function listPurchaseProducts(search='', locationId?: string):Promi
 
         for (const r of pvData as unknown as Array<{
           id: string
+          company_id?: string
+          product_id: string
           variant_name?: string
           sku?: string
           barcode?: string | null
@@ -189,22 +204,9 @@ export async function listPurchaseProducts(search='', locationId?: string):Promi
           wholesale_price?: number | null
           purchase_price?: number | null
           average_cost?: number | null
-          products?: {
-            id?: string
-            product_code?: string
-            name?: string
-            base_unit_id?: string
-            preferred_vendor_id?: string | null
-            reorder_level?: number | null
-            product_status?: string | null
-            deleted_at?: string | null
-          } | null
         }>) {
-          const prod = r.products
-          if (!prod || prod.deleted_at || (prod.product_status && prod.product_status !== 'active')) {
-            continue
-          }
-          // Backfill last_purchase_cost if purchase_product_search returned null (no prior GRN yet)
+          const prod = prodById.get(r.product_id)
+          if (!prod) continue
           const existing = existingByVariant.get(r.id)
           if (existing) {
             if ((!existing.last_purchase_cost || existing.last_purchase_cost <= 0) && Number(r.purchase_price || r.average_cost || 0) > 0) {
@@ -218,7 +220,7 @@ export async function listPurchaseProducts(search='', locationId?: string):Promi
           if (existingVariantIds.has(r.id)) continue
           existingVariantIds.add(r.id)
           extraRows.push({
-            company_id: '',
+            company_id: r.company_id || '',
             product_variant_id: r.id,
             product_id: prod.id || '',
             product_code: prod.product_code || '-',
@@ -227,7 +229,7 @@ export async function listPurchaseProducts(search='', locationId?: string):Promi
             sku: r.sku || '-',
             barcode: r.barcode || null,
             base_unit_id: prod.base_unit_id || '',
-            unit_name: 'PCS',
+            unit_name: (prod.base_unit_id ? unitById.get(prod.base_unit_id) : undefined) || 'PCS',
             preferred_vendor_id: prod.preferred_vendor_id || null,
             preferred_vendor_name: null,
             reorder_level: Number(prod.reorder_level ?? 0),
@@ -243,8 +245,8 @@ export async function listPurchaseProducts(search='', locationId?: string):Promi
           products = [...extraRows, ...products]
         }
       }
-    } catch {
-      // ignore fallback errors cleanly
+    } catch (err) {
+      console.error('listPurchaseProducts variant lookup failed:', err)
     }
   }
 
@@ -289,59 +291,44 @@ export async function listPurchaseProducts(search='', locationId?: string):Promi
     }
   }
 
-  // 5. Always merge locally created / unsynced products from ProductsPage (bb_products_list)
-  const overrides = getStockBalanceOverrides()
-  const storedLocalProducts = mapStoredProductToPurchaseProducts(getStoredProductsList(), overrides)
+  // 5. Offline / Demo mode fallback ONLY (never mix mock or local products when online)
+  if (isBackendOffline()) {
+    const overrides = getStockBalanceOverrides()
+    const storedLocalProducts = mapStoredProductToPurchaseProducts(getStoredProductsList(), overrides)
 
-  if (products.length > 0) {
-    const existingProductIds = new Set(products.map(p => p.product_id))
-    const existingVariantIds = new Set(products.map(p => p.product_variant_id))
-    const existingSkus = new Set(products.map(p => (p.sku || '').toLowerCase()).filter(Boolean))
+    if (products.length === 0 && Array.isArray(MOCK_PRODUCTS) && MOCK_PRODUCTS.length > 0) {
+      const baseProducts: PurchaseProduct[] = MOCK_PRODUCTS.map((p) => {
+        const ov = overrides[p.id]
+        const onHand = ov?.available_quantity !== undefined ? ov.available_quantity : Number(p.available_quantity ?? 25)
+        const unitCost = ov?.weighted_average_cost !== undefined ? ov.weighted_average_cost : Number(p.cost_price ?? (p.retail_price ? p.retail_price * 0.72 : 1000))
+        const retailPrice = ov?.retail_price !== undefined ? ov.retail_price : Number(p.retail_price ?? 1500)
+        return {
+          company_id: 'company-babybloom',
+          product_variant_id: p.id,
+          product_id: p.product_id || p.id,
+          product_code: p.sku ? p.sku.split('-').slice(0, 2).join('-') : p.id,
+          product_name: p.product_name || (p as { name?: string }).name || 'Product Item',
+          variant_name: p.variant_name || 'Standard Pack',
+          sku: p.sku || `SKU-${p.id}`,
+          barcode: p.barcode || null,
+          base_unit_id: 'unit-pcs',
+          unit_name: 'Pcs',
+          preferred_vendor_id: 'vend-softlogic',
+          preferred_vendor_name: 'Softlogic Baby Essentials Ltd',
+          reorder_level: ov?.reorder_level !== undefined ? ov.reorder_level : 10,
+          retail_price: retailPrice,
+          wholesale_price: Math.round(retailPrice * 0.88),
+          last_purchase_cost: unitCost,
+          available_quantity: onHand,
+          company_available_quantity: onHand,
+        }
+      })
 
-    // Only prepend custom/newly created local products that are not already in the DB result set
-    const unsyncedLocal = storedLocalProducts.filter(
-      (lp) =>
-        lp.product_id.startsWith('prod-') &&
-        !existingProductIds.has(lp.product_id) &&
-        !existingVariantIds.has(lp.product_variant_id) &&
-        !existingSkus.has((lp.sku || '').toLowerCase())
-    )
-    if (unsyncedLocal.length > 0) {
-      products = [...unsyncedLocal, ...products]
+      const dedupedLocal = storedLocalProducts.filter(
+        (lp) => !baseProducts.some((bp) => bp.product_id === lp.product_id || bp.sku === lp.sku)
+      )
+      products = [...dedupedLocal, ...baseProducts]
     }
-  } else if (Array.isArray(MOCK_PRODUCTS) && MOCK_PRODUCTS.length > 0) {
-    // Offline or empty database fallback
-    const baseProducts: PurchaseProduct[] = MOCK_PRODUCTS.map((p) => {
-      const ov = overrides[p.id]
-      const onHand = ov?.available_quantity !== undefined ? ov.available_quantity : Number(p.available_quantity ?? 25)
-      const unitCost = ov?.weighted_average_cost !== undefined ? ov.weighted_average_cost : Number(p.cost_price ?? (p.retail_price ? p.retail_price * 0.72 : 1000))
-      const retailPrice = ov?.retail_price !== undefined ? ov.retail_price : Number(p.retail_price ?? 1500)
-      return {
-        company_id: 'company-babybloom',
-        product_variant_id: p.id,
-        product_id: p.product_id || p.id,
-        product_code: p.sku ? p.sku.split('-').slice(0, 2).join('-') : p.id,
-        product_name: p.product_name || (p as { name?: string }).name || 'Product Item',
-        variant_name: p.variant_name || 'Standard Pack',
-        sku: p.sku || `SKU-${p.id}`,
-        barcode: p.barcode || null,
-        base_unit_id: 'unit-pcs',
-        unit_name: 'Pcs',
-        preferred_vendor_id: 'vend-softlogic',
-        preferred_vendor_name: 'Softlogic Baby Essentials Ltd',
-        reorder_level: ov?.reorder_level !== undefined ? ov.reorder_level : 10,
-        retail_price: retailPrice,
-        wholesale_price: Math.round(retailPrice * 0.88),
-        last_purchase_cost: unitCost,
-        available_quantity: onHand,
-        company_available_quantity: onHand,
-      }
-    })
-
-    const dedupedLocal = storedLocalProducts.filter(
-      (lp) => !baseProducts.some((bp) => bp.product_id === lp.product_id || bp.sku === lp.sku)
-    )
-    products = [...dedupedLocal, ...baseProducts]
   }
 
   // Apply search filter across all merged rows (DB + product_barcodes + local)
@@ -2397,63 +2384,14 @@ export function getStoredSupplierPayments(): PurchasePayment[] {
     const raw = localStorage.getItem(CUSTOM_SUPPLIER_PAYMENTS_KEY)
     if (raw) {
       const parsed = JSON.parse(raw)
-      if (Array.isArray(parsed) && parsed.length > 0) return parsed
+      if (Array.isArray(parsed)) {
+        return (parsed as PurchasePayment[]).filter((p) => !String(p.id || '').startsWith('sp-mock-'))
+      }
     }
   } catch (err) {
     console.warn('Could not read stored supplier payments from localStorage:', err)
   }
-
-  const defaultPayments: PurchasePayment[] = [
-    {
-      id: 'sp-mock-01',
-      payment_number: 'SP-2026-0012',
-      payment_date: new Date(Date.now() - 24 * 3600 * 1000).toISOString().split('T')[0] || '',
-      payment_method: 'bank',
-      amount: 125000,
-      status: 'posted',
-      reference_number: 'TXN-COMBANK-98102',
-      notes: 'Settlement for Avent Bottles consignment',
-      vendor_id: 'vend-avent',
-      vendor_name: 'Philips Avent Sri Lanka (Pvt) Ltd',
-      vendor_code: 'VEND-001',
-      branch_id: 'branch-colombo',
-      branch_name: 'Main Flagship Store - Colombo 03',
-      purchase_id: 'pur-01',
-      purchase_number: 'PO-2026-0048',
-      bank_account_name: 'Commercial Bank Operating A/C 8001928374',
-      clearing_status: 'cleared',
-      created_user: 'Zaid (System Administrator)',
-      created_at: new Date(Date.now() - 24 * 3600 * 1000).toISOString(),
-    },
-    {
-      id: 'sp-mock-02',
-      payment_number: 'SP-2026-0011',
-      payment_date: new Date(Date.now() - 3 * 24 * 3600 * 1000).toISOString().split('T')[0] || '',
-      payment_method: 'cheque',
-      amount: 85000,
-      status: 'posted',
-      reference_number: 'CHQ-890123',
-      notes: 'Advance for Pampers shipment',
-      vendor_id: 'vend-pampers',
-      vendor_name: 'P&G Distribution Lanka',
-      vendor_code: 'VEND-002',
-      branch_id: 'branch-colombo',
-      branch_name: 'Main Flagship Store - Colombo 03',
-      purchase_id: 'pur-02',
-      purchase_number: 'PO-2026-0045',
-      bank_account_name: 'Commercial Bank Operating A/C 8001928374',
-      clearing_status: 'cleared',
-      created_user: 'Zaid (System Administrator)',
-      created_at: new Date(Date.now() - 3 * 24 * 3600 * 1000).toISOString(),
-    },
-  ]
-
-  try {
-    localStorage.setItem(CUSTOM_SUPPLIER_PAYMENTS_KEY, JSON.stringify(defaultPayments))
-  } catch (err) {
-    console.warn('Could not initialize default supplier payments in localStorage:', err)
-  }
-  return defaultPayments
+  return []
 }
 
 export function saveStoredSupplierPayments(payments: PurchasePayment[]) {

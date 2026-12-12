@@ -1,6 +1,6 @@
-import React, { useState, useMemo } from 'react'
+import React, { useState, useMemo, useEffect } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   History,
   Search,
@@ -57,6 +57,7 @@ const MOVEMENT_TYPE_CONFIG: Record<
 
 export function StockMovementPage() {
   const [searchParams] = useSearchParams()
+  const queryClient = useQueryClient()
   const globalBranchId = useBranchStore((s) => s.branchId)
   const userPermissions = useAuthStore((s) => s.user?.permissions)
 
@@ -173,9 +174,37 @@ export function StockMovementPage() {
     [page, pageSize, debouncedSearch, dateFrom, dateTo, branch, warehouse, location, movementType]
   )
 
+  // Live Supabase Realtime subscription for stock_movements
+  useEffect(() => {
+    let client: ReturnType<typeof requireSupabase>
+    try {
+      client = requireSupabase()
+    } catch (err) {
+      console.error('Realtime stock_movements init failed:', err)
+      return
+    }
+    const channel = client
+      .channel('stock-movements-history-live')
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'stock_movements' },
+        () => {
+          void queryClient.invalidateQueries({ queryKey: ['stock-movements-history'] })
+          void queryClient.invalidateQueries({ queryKey: ['stock-movements-summary-kpis'] })
+        }
+      )
+      .subscribe()
+
+    return () => {
+      void client.removeChannel(channel)
+    }
+  }, [queryClient])
+
   const movementsQuery = useQuery({
     queryKey: ['stock-movements-history', filters],
     queryFn: () => listStockMovements(filters),
+    staleTime: 0,
+    refetchOnWindowFocus: true,
   })
 
   // ── Aggregate Summary / KPI Query ────────────────────────────────────────────
@@ -190,63 +219,40 @@ export function StockMovementPage() {
       dateTo,
       debouncedSearch,
     ],
+    staleTime: 0,
+    refetchOnWindowFocus: true,
     queryFn: async () => {
-      try {
-        const client = requireSupabase()
-        let query = client
-          .from('stock_movements')
-          .select('quantity_in, quantity_out, total_cost, movement_type')
+      const client = requireSupabase()
+      let query = client
+        .from('stock_movement_history')
+        .select('quantity_in, quantity_out, total_cost, movement_type')
 
-        if (branch && branch !== 'all') query = query.eq('branch_id', branch)
-        if (warehouse) query = query.eq('warehouse_id', warehouse)
-        if (location) query = query.eq('stock_location_id', location)
-        if (movementType) query = query.eq('movement_type', movementType)
-        if (dateFrom) query = query.gte('movement_date', dateFrom)
-        if (dateTo) query = query.lte('movement_date', dateTo)
+      if (branch && branch !== 'all') query = query.eq('branch_id', branch)
+      if (warehouse) query = query.eq('warehouse_id', warehouse)
+      if (location) query = query.eq('stock_location_id', location)
+      if (movementType) query = query.eq('movement_type', movementType)
+      if (dateFrom) query = query.gte('movement_date', dateFrom)
+      if (dateTo) query = query.lte('movement_date', dateTo)
 
-        if (debouncedSearch) {
-          const safe = debouncedSearch.replaceAll(',', ' ').replaceAll('%', '\\%')
-          query = query.or(
-            `product_code.ilike.%${safe}%,product_name.ilike.%${safe}%,sku.ilike.%${safe}%,barcode.ilike.%${safe}%,reference_number.ilike.%${safe}%`
-          )
-        }
-
-        const { data, error } = await query
-        if (!error && data && data.length > 0) {
-          let totalIn = 0
-          let totalOut = 0
-          let totalValueDelta = 0
-          const types = new Set<string>()
-
-          for (const row of data as Array<{ quantity_in: number; quantity_out: number; total_cost: number; movement_type?: string }>) {
-            const qIn = Number(row.quantity_in || 0)
-            const qOut = Number(row.quantity_out || 0)
-            totalIn += qIn
-            totalOut += qOut
-            totalValueDelta += (qIn > 0 ? Number(row.total_cost || 0) : -Number(row.total_cost || 0))
-            if (row.movement_type) types.add(row.movement_type)
-          }
-
-          return {
-            totalIn,
-            totalOut,
-            netMovement: totalIn - totalOut,
-            totalValueDelta,
-            activeTypesCount: types.size,
-          }
-        }
-      } catch {
-        // Fallback to table data computation below
+      if (debouncedSearch) {
+        const safe = debouncedSearch.replaceAll(',', ' ').replaceAll('%', '\\%')
+        query = query.or(
+          `product_code.ilike.%${safe}%,product_name.ilike.%${safe}%,sku.ilike.%${safe}%,barcode.ilike.%${safe}%,reference_number.ilike.%${safe}%`
+        )
       }
 
-      // Compute from current query rows if supabase view direct query is unavailable
-      const currentRows = movementsQuery.data?.rows || []
+      const { data, error } = await query
+      if (error) {
+        console.error('stock_movement_history summary failed:', error)
+        throw new Error(error.message)
+      }
+
       let totalIn = 0
       let totalOut = 0
       let totalValueDelta = 0
       const types = new Set<string>()
 
-      for (const row of currentRows) {
+      for (const row of (data ?? []) as Array<{ quantity_in: number; quantity_out: number; total_cost: number | null; movement_type?: string }>) {
         const qIn = Number(row.quantity_in || 0)
         const qOut = Number(row.quantity_out || 0)
         totalIn += qIn
@@ -260,7 +266,7 @@ export function StockMovementPage() {
         totalOut,
         netMovement: totalIn - totalOut,
         totalValueDelta,
-        activeTypesCount: types.size || 6,
+        activeTypesCount: types.size,
       }
     },
   })
@@ -334,192 +340,158 @@ export function StockMovementPage() {
 
   return (
     <div
-      className="min-h-screen text-slate-100 p-4 md:p-6"
+      className="min-h-screen text-[#e2f1ef] p-6 space-y-6"
       style={{
         background: 'radial-gradient(circle at 50% 20%, #0e3b37 0%, #082321 55%, #031413 100%)',
       }}
     >
-      <div className="max-w-7xl mx-auto space-y-6">
+      <div className="space-y-6">
         {/* Main Header */}
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-teal-900/40 pb-5">
-          <div className="flex items-center gap-3">
-            <div className="p-3 bg-gradient-to-br from-teal-500/20 to-emerald-500/20 border border-teal-500/30 rounded-2xl shadow-lg shadow-teal-950/30">
-              <History className="w-8 h-8 text-teal-300" />
+        <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4 border-b border-[#164e48]/70 pb-5">
+          <div>
+            <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-teal-400/80 mb-1">
+              <span>Inventory</span>
+              <span>/</span>
+              <span className="text-teal-200">Stock Ledger</span>
             </div>
-            <div>
-              <div className="flex items-center gap-2 flex-wrap">
-                <h1 className="text-2xl font-bold tracking-tight text-white">Stock Movement History</h1>
-                <span className="px-2.5 py-0.5 text-xs font-semibold rounded-full bg-teal-500/20 border border-teal-500/40 text-teal-300">
-                  Perpetual Stock Ledger
-                </span>
-                <span className="px-2 py-0.5 text-[11px] font-medium rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-300">
-                  Real-Time Audit Trail
-                </span>
-              </div>
-              <p className="text-sm text-teal-200/70 mt-0.5">
-                Deterministic chronological running quantities, transaction references, and storage bin balances.
-              </p>
-            </div>
+            <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-white flex items-center gap-3 flex-wrap">
+              Stock Movement History
+              <span className="text-xs px-2.5 py-1 rounded-md bg-[#164e48]/60 text-teal-300 font-mono font-medium border border-teal-500/30">
+                Perpetual Ledger
+              </span>
+            </h1>
+            <p className="text-sm text-slate-400 mt-1 max-w-3xl">
+              Chronological stock inflows, outflows, running quantities, transaction references, and storage bin balances.
+            </p>
           </div>
 
-          {/* Action buttons & module sub-nav */}
-          <div className="flex items-center gap-2 flex-wrap">
-            <Link
-              to="/inventory/products"
-              className="px-3 py-1.5 rounded-lg text-xs font-medium text-teal-300 bg-teal-950/40 border border-teal-800/40 hover:bg-teal-900/50 hover:text-white transition"
-            >
-              Product Details
-            </Link>
-            <Link
-              to="/inventory/current-stock"
-              className="px-3 py-1.5 rounded-lg text-xs font-medium text-teal-300 bg-teal-950/40 border border-teal-800/40 hover:bg-teal-900/50 hover:text-white transition"
-            >
-              Current Stock
-            </Link>
-            <Link
-              to="/inventory/stock-locations"
-              className="px-3 py-1.5 rounded-lg text-xs font-medium text-teal-300 bg-teal-950/40 border border-teal-800/40 hover:bg-teal-900/50 hover:text-white transition"
-            >
-              Locations
-            </Link>
-            <Link
-              to="/inventory/stock-transfer"
-              className="px-3 py-1.5 rounded-lg text-xs font-medium text-teal-300 bg-teal-950/40 border border-teal-800/40 hover:bg-teal-900/50 hover:text-white transition"
-            >
-              Transfers
-            </Link>
-            <Link
-              to="/inventory/stock-adjustment"
-              className="px-3 py-1.5 rounded-lg text-xs font-medium text-teal-300 bg-teal-950/40 border border-teal-800/40 hover:bg-teal-900/50 hover:text-white transition"
-            >
-              Adjustments
-            </Link>
-            <Link
-              to="/inventory/damaged-stock"
-              className="px-3 py-1.5 rounded-lg text-xs font-medium text-teal-300 bg-teal-950/40 border border-teal-800/40 hover:bg-teal-900/50 hover:text-white transition"
-            >
-              Damages
-            </Link>
-            <Link
-              to="/inventory/stock-write-off"
-              className="px-3 py-1.5 rounded-lg text-xs font-medium text-teal-300 bg-teal-950/40 border border-teal-800/40 hover:bg-teal-900/50 hover:text-white transition"
-            >
-              Write-offs
-            </Link>
-
-            <div className="h-4 w-px bg-teal-800/60 mx-1 hidden sm:block" />
-
-            {/* Refresh */}
-            <button
-              onClick={() => {
-                movementsQuery.refetch()
-                summaryQuery.refetch()
-              }}
-              className="p-1.5 rounded-xl bg-teal-900/40 hover:bg-teal-800/60 border border-teal-700/50 text-teal-200 text-xs font-semibold flex items-center gap-1 transition"
-              title="Refresh ledger data"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 text-teal-400 ${movementsQuery.isFetching ? 'animate-spin' : ''}`} />
-            </button>
-
-            {/* Export CSV Button */}
+          {/* Action Toolbar */}
+          <div className="flex items-center gap-2.5 flex-wrap">
             {canExport && (
               <button
+                type="button"
                 onClick={handleExportCsv}
                 disabled={movementsQuery.isLoading || (movementsQuery.data?.rows?.length ?? 0) === 0}
-                className="px-3 py-1.5 rounded-xl bg-teal-900/40 hover:bg-teal-800/60 border border-teal-700/50 text-teal-200 text-xs font-semibold flex items-center gap-1.5 transition disabled:opacity-40"
+                className="flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold bg-[#061e1c] hover:bg-[#0c312e] text-teal-300 border border-[#164e48] hover:border-teal-500/50 transition-all cursor-pointer shadow-sm disabled:opacity-40"
                 title="Download CSV report"
               >
-                <Download className="w-3.5 h-3.5 text-teal-400" />
+                <Download size={14} className="text-teal-400" />
                 <span>Export CSV</span>
               </button>
             )}
 
-            {/* Print Register */}
             <button
+              type="button"
               onClick={() => setIsPrintModalOpen(true)}
               disabled={movementsQuery.isLoading || (movementsQuery.data?.rows?.length ?? 0) === 0}
-              className="px-3.5 py-1.5 rounded-xl bg-emerald-600/90 hover:bg-emerald-500 text-slate-950 font-bold text-xs flex items-center gap-1.5 transition shadow-lg shadow-emerald-950/50 disabled:opacity-40"
+              className="flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold bg-gradient-to-r from-[#10b981] to-[#059669] hover:from-[#059669] hover:to-[#047857] text-white shadow-md transition-all cursor-pointer disabled:opacity-40"
               title="Print movement register report"
             >
-              <Printer className="w-3.5 h-3.5 text-slate-950" />
+              <Printer size={14} />
               <span>Print Ledger</span>
+            </button>
+
+            <Link
+              to="/inventory/current-stock"
+              className="flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-medium bg-[#061e1c] hover:bg-[#0c312e] text-teal-300 border border-[#164e48] transition-all"
+            >
+              <Boxes size={14} /> Current Stock
+            </Link>
+
+            <Link
+              to="/inventory/stock-adjustment"
+              className="flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-medium bg-[#061e1c] hover:bg-[#0c312e] text-teal-300 border border-[#164e48] transition-all"
+            >
+              <History size={14} /> Adjustments
+            </Link>
+
+            <button
+              type="button"
+              onClick={() => {
+                movementsQuery.refetch()
+                summaryQuery.refetch()
+              }}
+              className="p-2 rounded-xl bg-[#061e1c] hover:bg-[#0c312e] border border-[#164e48] text-teal-300 transition-all cursor-pointer"
+              title="Refresh ledger data"
+            >
+              <RefreshCw size={15} className={movementsQuery.isFetching ? 'animate-spin' : ''} />
             </button>
           </div>
         </div>
 
-        {/* ── 6 Executive KPI Summary Cards ───────────────────────────────────── */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
+        {/* ── Executive KPI Summary Cards ───────────────────────────────────── */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-4">
           {/* Card 1: Total Movements */}
-          <div className="bg-gradient-to-br from-[#123834]/70 to-[#0a2321]/90 border border-teal-800/40 rounded-2xl p-3.5 shadow-xl backdrop-blur-md">
+          <div className="bg-[#061e1c]/90 border border-[#164e48] rounded-2xl p-4 shadow-lg backdrop-blur-md">
             <div className="flex items-center justify-between">
-              <span className="text-[11px] font-semibold text-teal-300/80 uppercase tracking-wider">
+              <span className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
                 Total Movements
               </span>
-              <div className="p-1.5 bg-teal-500/10 rounded-xl border border-teal-500/20 text-teal-400">
+              <div className="p-1.5 bg-[#041816] rounded-xl border border-[#164e48] text-teal-400">
                 <Activity className="w-3.5 h-3.5" />
               </div>
             </div>
-            <div className="text-xl font-black text-white mt-2">
+            <div className="text-2xl font-bold text-white mt-2">
               {movementsQuery.isLoading ? '...' : movementsQuery.data?.count?.toLocaleString() ?? 0}
             </div>
-            <div className="text-[11px] text-teal-300/60 mt-0.5 truncate">
+            <div className="text-[11px] text-slate-400 mt-0.5 truncate">
               Transactions in period
             </div>
           </div>
 
           {/* Card 2: Stock Inflow */}
-          <div className="bg-gradient-to-br from-[#123834]/70 to-[#0a2321]/90 border border-teal-800/40 rounded-2xl p-3.5 shadow-xl backdrop-blur-md">
+          <div className="bg-[#061e1c]/90 border border-[#164e48] rounded-2xl p-4 shadow-lg backdrop-blur-md">
             <div className="flex items-center justify-between">
-              <span className="text-[11px] font-semibold text-emerald-300/80 uppercase tracking-wider">
+              <span className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
                 Gross Inflow
               </span>
-              <div className="p-1.5 bg-emerald-500/10 rounded-xl border border-emerald-500/20 text-emerald-400">
+              <div className="p-1.5 bg-[#041816] rounded-xl border border-emerald-500/30 text-emerald-400">
                 <TrendingUp className="w-3.5 h-3.5" />
               </div>
             </div>
-            <div className="text-xl font-black text-emerald-300 mt-2">
+            <div className="text-2xl font-bold text-emerald-400 mt-2">
               {summaryQuery.isLoading
                 ? '...'
                 : (summaryQuery.data?.totalIn ?? 0).toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 2 })}
             </div>
-            <div className="text-[11px] text-emerald-400/70 mt-0.5 truncate">
+            <div className="text-[11px] text-slate-400 mt-0.5 truncate">
               Units received (+)
             </div>
           </div>
 
           {/* Card 3: Stock Outflow */}
-          <div className="bg-gradient-to-br from-[#123834]/70 to-[#0a2321]/90 border border-teal-800/40 rounded-2xl p-3.5 shadow-xl backdrop-blur-md">
+          <div className="bg-[#061e1c]/90 border border-[#164e48] rounded-2xl p-4 shadow-lg backdrop-blur-md">
             <div className="flex items-center justify-between">
-              <span className="text-[11px] font-semibold text-rose-300/80 uppercase tracking-wider">
+              <span className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
                 Gross Outflow
               </span>
-              <div className="p-1.5 bg-rose-500/10 rounded-xl border border-rose-500/20 text-rose-400">
+              <div className="p-1.5 bg-[#041816] rounded-xl border border-rose-500/30 text-rose-400">
                 <TrendingDown className="w-3.5 h-3.5" />
               </div>
             </div>
-            <div className="text-xl font-black text-rose-300 mt-2">
+            <div className="text-2xl font-bold text-rose-400 mt-2">
               {summaryQuery.isLoading
                 ? '...'
                 : (summaryQuery.data?.totalOut ?? 0).toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 2 })}
             </div>
-            <div className="text-[11px] text-rose-400/70 mt-0.5 truncate">
+            <div className="text-[11px] text-slate-400 mt-0.5 truncate">
               Units deducted (-)
             </div>
           </div>
 
           {/* Card 4: Net Flow Volume */}
-          <div className="bg-gradient-to-br from-[#123834]/70 to-[#0a2321]/90 border border-teal-800/40 rounded-2xl p-3.5 shadow-xl backdrop-blur-md">
+          <div className="bg-[#061e1c]/90 border border-[#164e48] rounded-2xl p-4 shadow-lg backdrop-blur-md">
             <div className="flex items-center justify-between">
-              <span className="text-[11px] font-semibold text-cyan-300/80 uppercase tracking-wider">
+              <span className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
                 Net Flow Balance
               </span>
-              <div className="p-1.5 bg-cyan-500/10 rounded-xl border border-cyan-500/20 text-cyan-400">
+              <div className="p-1.5 bg-[#041816] rounded-xl border border-cyan-500/30 text-cyan-400">
                 <Layers className="w-3.5 h-3.5" />
               </div>
             </div>
             <div
-              className={`text-xl font-black mt-2 ${
-                (summaryQuery.data?.netMovement ?? 0) >= 0 ? 'text-emerald-300' : 'text-rose-300'
+              className={`text-2xl font-bold mt-2 ${
+                (summaryQuery.data?.netMovement ?? 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'
               }`}
             >
               {summaryQuery.isLoading
@@ -528,24 +500,24 @@ export function StockMovementPage() {
                     summaryQuery.data?.netMovement ?? 0
                   ).toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`}
             </div>
-            <div className="text-[11px] text-cyan-300/60 mt-0.5 truncate">
+            <div className="text-[11px] text-slate-400 mt-0.5 truncate">
               Net unit inventory variance
             </div>
           </div>
 
           {/* Card 5: Valuation Delta */}
-          <div className="bg-gradient-to-br from-[#123834]/70 to-[#0a2321]/90 border border-teal-800/40 rounded-2xl p-3.5 shadow-xl backdrop-blur-md">
+          <div className="bg-[#061e1c]/90 border border-[#164e48] rounded-2xl p-4 shadow-lg backdrop-blur-md">
             <div className="flex items-center justify-between">
-              <span className="text-[11px] font-semibold text-amber-300/80 uppercase tracking-wider">
+              <span className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
                 Ledger Impact
               </span>
-              <div className="p-1.5 bg-amber-500/10 rounded-xl border border-amber-500/20 text-amber-400">
+              <div className="p-1.5 bg-[#041816] rounded-xl border border-amber-500/30 text-amber-400">
                 <DollarSign className="w-3.5 h-3.5" />
               </div>
             </div>
             <div
-              className={`text-xl font-black mt-2 font-mono ${
-                (summaryQuery.data?.totalValueDelta ?? 0) >= 0 ? 'text-emerald-300' : 'text-rose-300'
+              className={`text-2xl font-bold mt-2 font-mono ${
+                (summaryQuery.data?.totalValueDelta ?? 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'
               }`}
             >
               {canCost
@@ -556,42 +528,42 @@ export function StockMovementPage() {
                     )}`
                 : 'Restricted'}
             </div>
-            <div className="text-[11px] text-amber-300/60 mt-0.5 truncate">
+            <div className="text-[11px] text-slate-400 mt-0.5 truncate">
               Financial cost delta
             </div>
           </div>
 
           {/* Card 6: Active Movement Types */}
-          <div className="bg-gradient-to-br from-[#123834]/70 to-[#0a2321]/90 border border-teal-800/40 rounded-2xl p-3.5 shadow-xl backdrop-blur-md">
+          <div className="bg-[#061e1c]/90 border border-[#164e48] rounded-2xl p-4 shadow-lg backdrop-blur-md">
             <div className="flex items-center justify-between">
-              <span className="text-[11px] font-semibold text-purple-300/80 uppercase tracking-wider">
+              <span className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
                 Active Channels
               </span>
-              <div className="p-1.5 bg-purple-500/10 rounded-xl border border-purple-500/20 text-purple-400">
+              <div className="p-1.5 bg-[#041816] rounded-xl border border-purple-500/30 text-purple-400">
                 <Boxes className="w-3.5 h-3.5" />
               </div>
             </div>
-            <div className="text-xl font-black text-purple-300 mt-2">
-              {summaryQuery.isLoading ? '...' : (summaryQuery.data?.activeTypesCount ?? 6)}
+            <div className="text-2xl font-bold text-purple-300 mt-2">
+              {summaryQuery.isLoading ? '...' : (summaryQuery.data?.activeTypesCount ?? 0)}
             </div>
-            <div className="text-[11px] text-purple-300/60 mt-0.5 truncate">
+            <div className="text-[11px] text-slate-400 mt-0.5 truncate">
               Distinct movement types
             </div>
           </div>
         </div>
 
         {/* ── Toolbar & Multi-Filter Control ──────────────────────────────────── */}
-        <div className="bg-[#0b2926]/70 border border-teal-800/40 rounded-2xl p-4 shadow-lg backdrop-blur-md space-y-3">
+        <div className="bg-[#061e1c]/90 border border-[#164e48] rounded-2xl p-4 shadow-lg backdrop-blur-md space-y-3">
           <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
             {/* Search Input */}
             <div className="lg:col-span-2 relative">
-              <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-teal-400/60" />
+              <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
               <input
                 type="text"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="Product name, code, SKU, barcode, or ref #..."
-                className="w-full pl-10 pr-9 py-2 text-sm bg-teal-950/60 border border-teal-800/60 rounded-xl text-white placeholder-teal-300/40 focus:outline-none focus:border-teal-400 transition"
+                className="w-full pl-10 pr-9 py-2 text-sm bg-[#041816] border border-[#164e48] rounded-xl text-white placeholder-slate-500 focus:outline-none focus:border-teal-400 transition"
               />
               {search && (
                 <button
@@ -613,7 +585,7 @@ export function StockMovementPage() {
                   setLocation('')
                   setPage(1)
                 }}
-                className="w-full px-3 py-2 text-sm bg-teal-950/60 border border-teal-800/60 rounded-xl text-white focus:outline-none focus:border-teal-400 transition"
+                className="w-full px-3 py-2 text-sm bg-[#041816] border border-[#164e48] rounded-xl text-white focus:outline-none focus:border-teal-400 transition"
               >
                 <option value="all">All Branches</option>
                 {branchesQuery.data?.map((b) => (
@@ -633,7 +605,7 @@ export function StockMovementPage() {
                   setLocation('')
                   setPage(1)
                 }}
-                className="w-full px-3 py-2 text-sm bg-teal-950/60 border border-teal-800/60 rounded-xl text-white focus:outline-none focus:border-teal-400 transition"
+                className="w-full px-3 py-2 text-sm bg-[#041816] border border-[#164e48] rounded-xl text-white focus:outline-none focus:border-teal-400 transition"
               >
                 <option value="">All Warehouses</option>
                 {warehousesQuery.data?.map((w) => (
@@ -652,7 +624,7 @@ export function StockMovementPage() {
                   setLocation(e.target.value)
                   setPage(1)
                 }}
-                className="w-full px-3 py-2 text-sm bg-teal-950/60 border border-teal-800/60 rounded-xl text-white focus:outline-none focus:border-teal-400 transition"
+                className="w-full px-3 py-2 text-sm bg-[#041816] border border-[#164e48] rounded-xl text-white focus:outline-none focus:border-teal-400 transition"
               >
                 <option value="">All Stock Bins</option>
                 {locationsQuery.data?.map((loc) => (
@@ -671,7 +643,7 @@ export function StockMovementPage() {
                   setMovementType((e.target.value as StockMovementType) || '')
                   setPage(1)
                 }}
-                className="w-full px-3 py-2 text-sm bg-teal-950/60 border border-teal-800/60 rounded-xl text-white focus:outline-none focus:border-teal-400 transition font-medium"
+                className="w-full px-3 py-2 text-sm bg-[#041816] border border-[#164e48] rounded-xl text-white focus:outline-none focus:border-teal-400 transition font-medium"
               >
                 <option value="">All Movement Types</option>
                 <optgroup label="── Inflow Categories ──">
@@ -801,10 +773,10 @@ export function StockMovementPage() {
         </div>
 
         {/* ── Main Stock Movement Ledger Table ─────────────────────────────────── */}
-        <div className="bg-[#0b2926]/70 border border-teal-800/40 rounded-2xl shadow-xl backdrop-blur-md overflow-hidden">
+        <div className="bg-[#061e1c]/90 border border-[#164e48] rounded-2xl shadow-xl backdrop-blur-md overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-left text-sm">
-              <thead className="bg-teal-950/80 text-teal-300/80 uppercase text-xs tracking-wider border-b border-teal-800/50">
+              <thead className="bg-[#041816] text-slate-400 uppercase text-[11px] font-semibold tracking-wider border-b border-[#164e48]">
                 <tr>
                   <th className="px-4 py-3.5">Date / Time</th>
                   <th className="px-4 py-3.5">Reference #</th>
@@ -826,6 +798,15 @@ export function StockMovementPage() {
                     <td colSpan={canCost ? 12 : 10} className="text-center py-16 text-teal-300/60">
                       <RefreshCw className="w-6 h-6 animate-spin mx-auto mb-2 text-teal-400" />
                       Loading movement ledger...
+                    </td>
+                  </tr>
+                ) : movementsQuery.isError ? (
+                  <tr>
+                    <td colSpan={canCost ? 12 : 10} className="text-center py-16 text-rose-300">
+                      <div className="font-semibold mb-1">Failed to load stock movement history</div>
+                      <div className="text-xs text-rose-400/80">
+                        {movementsQuery.error instanceof Error ? movementsQuery.error.message : 'Unexpected database error'}
+                      </div>
                     </td>
                   </tr>
                 ) : (movementsQuery.data?.rows?.length ?? 0) === 0 ? (

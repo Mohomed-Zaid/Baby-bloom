@@ -2,6 +2,7 @@ import { requireSupabase, throwOnError } from './client'
 import { isBackendOffline } from '../lib/supabase'
 import { findAccount } from '../lib/coaLookup'
 import { currentCompanyId, listLookup } from './masterData'
+import { createJournalEntry, postJournalEntryService } from './accountingService'
 import { recordActiveShiftTransactionIfCash } from './shiftService'
 import {
   MOCK_VENDORS,
@@ -1526,6 +1527,85 @@ export async function createAndPostSupplierPayment(payload: {
 }
 
 export async function fetchSupplierPaymentsHistory(limit = 100) {
+  if (!isBackendOffline()) {
+    const companyId = await currentCompanyId()
+    const [
+      { data: payRows, error: payErr },
+      { data: vendRows },
+      { data: brRows },
+      { data: purRows },
+    ] = await Promise.all([
+      getTable('purchase_payments')
+        .select('*')
+        .eq('company_id', companyId)
+        .order('payment_date', { ascending: false })
+        .order('created_at', { ascending: false })
+        .limit(limit),
+      getTable('vendors').select('id, name, vendor_code, phone').eq('company_id', companyId),
+      getTable('branches').select('id, name').eq('company_id', companyId),
+      getTable('purchase_history').select('id, purchase_number, grand_total').eq('company_id', companyId),
+    ])
+
+    if (payErr) {
+      console.error('fetchSupplierPaymentsHistory failed:', payErr)
+      throw new Error(payErr.message)
+    }
+
+    const vendMap = new Map(
+      ((vendRows ?? []) as unknown as Array<{ id: string; name: string; vendor_code: string; phone?: string | null }>).map(
+        (v) => [v.id, v]
+      )
+    )
+    const brMap = new Map(
+      ((brRows ?? []) as unknown as Array<{ id: string; name: string }>).map((b) => [b.id, b])
+    )
+    const purMap = new Map(
+      ((purRows ?? []) as unknown as Array<{ id: string; purchase_number: string; grand_total: number }>).map(
+        (p) => [p.id, p]
+      )
+    )
+
+    return ((payRows ?? []) as unknown as Array<{
+      id: string
+      payment_number: string
+      payment_date: string
+      payment_method: string
+      amount: number
+      status: string
+      reference_number: string | null
+      notes: string | null
+      vendor_id: string
+      branch_id: string
+      purchase_id: string | null
+    }>).map((p) => {
+      const v = vendMap.get(p.vendor_id)
+      const b = brMap.get(p.branch_id)
+      const pur = p.purchase_id ? purMap.get(p.purchase_id) : undefined
+      return {
+        id: p.id,
+        payment_number: p.payment_number,
+        payment_date: p.payment_date,
+        payment_method: p.payment_method,
+        amount: Number(p.amount || 0),
+        status: p.status,
+        reference_number: p.reference_number,
+        notes: p.notes,
+        vendor: {
+          id: p.vendor_id,
+          name: v?.name || 'Supplier',
+          vendor_code: v?.vendor_code || 'VEND',
+        },
+        branch: {
+          id: p.branch_id,
+          name: b?.name || 'Main Store',
+        },
+        purchase: pur
+          ? { id: pur.id, purchase_number: pur.purchase_number, grand_total: Number(pur.grand_total || 0) }
+          : undefined,
+      }
+    })
+  }
+
   const localMapped = getStoredSupplierPayments().map((p) => ({
     id: p.id,
     payment_number: p.payment_number,
@@ -1548,35 +1628,6 @@ export async function fetchSupplierPaymentsHistory(limit = 100) {
       ? { id: p.purchase_id, purchase_number: p.purchase_id, grand_total: Number(p.amount || 0) }
       : undefined,
   }))
-
-  if (!isBackendOffline()) {
-    try {
-      const companyId = await currentCompanyId().catch(() => 'company-babybloom')
-      const { data, error } = await getTable('purchase_payments')
-        .select(`
-          *,
-          vendor:vendor_id (id, name, vendor_code, phone),
-          branch:branch_id (id, name),
-          purchase:purchase_id (id, purchase_number, grand_total)
-        `)
-        .eq('company_id', companyId)
-        .order('payment_date', { ascending: false })
-        .limit(limit)
-
-      if (!error && data && data.length > 0) {
-        const remote = data as unknown as typeof localMapped
-        const remoteIds = new Set(remote.map((r) => r.id))
-        const remoteNums = new Set(remote.map((r) => r.payment_number))
-        const localOnly = localMapped.filter((l) => !remoteIds.has(l.id) && !remoteNums.has(l.payment_number))
-        return [...remote, ...localOnly]
-          .sort((a, b) => (b.payment_date || '').localeCompare(a.payment_date || ''))
-          .slice(0, limit)
-      }
-    } catch (err) {
-      console.error('fetchCustomerReceipts failed:', err)
-    }
-  }
-
   return localMapped.slice(0, limit)
 }
 
@@ -2066,42 +2117,58 @@ export async function fetchIncomeExpenseEntries(
   type?: 'income' | 'expense',
   limit = 100
 ): Promise<IncomeAndExpenseEntry[]> {
-  const localEntries = getStoredIncomeExpenseEntries()
-
   if (!isBackendOffline()) {
-    try {
-      const companyId = await currentCompanyId().catch(() => 'company-babybloom')
-      let query = getTable('income_and_expense_entries')
-        .select(`
-          *,
-          category_account:category_account_id (id, account_name, account_code),
-          paid_through_account:paid_through_account_id (id, account_name, account_code),
-          branch:branch_id (id, name)
-        `)
-        .eq('company_id', companyId)
-        .order('created_at', { ascending: false })
-        .limit(limit)
+    const companyId = await currentCompanyId()
+    let query = getTable('income_and_expense_entries')
+      .select('*')
+      .eq('company_id', companyId)
+      .order('entry_date', { ascending: false })
+      .order('created_at', { ascending: false })
+      .limit(limit)
 
-      if (type) {
-        query = query.eq('transaction_type', type)
-      }
-
-      const { data, error } = await query
-      if (!error && data && data.length > 0) {
-        const remote = data as unknown as IncomeAndExpenseEntry[]
-        const remoteIds = new Set(remote.map((r) => r.id))
-        const remoteNums = new Set(remote.map((r) => r.entry_number))
-        const localOnly = localEntries.filter((l) => !remoteIds.has(l.id) && !remoteNums.has(l.entry_number))
-        const merged = [...remote, ...localOnly]
-          .filter((e) => !type || e.transaction_type === type)
-          .sort((a, b) => new Date(b.created_at || b.entry_date).getTime() - new Date(a.created_at || a.entry_date).getTime())
-        return merged.slice(0, limit)
-      }
-    } catch (err) {
-      console.error('fetchIncomeExpenseEntries failed:', err)
+    if (type) {
+      query = query.eq('transaction_type', type)
     }
+
+    const [{ data: rows, error }, { data: coaRows }, { data: brRows }] = await Promise.all([
+      query,
+      getTable('chart_of_accounts').select('id, account_name, account_code').eq('company_id', companyId),
+      getTable('branches').select('id, name').eq('company_id', companyId),
+    ])
+
+    if (error) {
+      console.error('fetchIncomeExpenseEntries failed:', error)
+      throw new Error(error.message)
+    }
+
+    const coaMap = new Map(
+      ((coaRows ?? []) as unknown as Array<{ id: string; account_name: string; account_code: string }>).map(
+        (a) => [a.id, a]
+      )
+    )
+    const brMap = new Map(
+      ((brRows ?? []) as unknown as Array<{ id: string; name: string }>).map((b) => [b.id, b])
+    )
+
+    return ((rows ?? []) as unknown as IncomeAndExpenseEntry[]).map((row) => {
+      const catAcc = coaMap.get(row.category_account_id)
+      const paidAcc = coaMap.get(row.paid_through_account_id)
+      const br = brMap.get(row.branch_id)
+      return {
+        ...row,
+        amount: Number(row.amount || 0),
+        category_account: catAcc
+          ? { id: catAcc.id, account_name: catAcc.account_name, account_code: catAcc.account_code }
+          : undefined,
+        paid_through_account: paidAcc
+          ? { id: paidAcc.id, account_name: paidAcc.account_name, account_code: paidAcc.account_code }
+          : undefined,
+        branch: br ? { id: br.id, name: br.name } : undefined,
+      }
+    })
   }
 
+  const localEntries = getStoredIncomeExpenseEntries()
   return localEntries
     .filter((e) => !type || e.transaction_type === type)
     .sort((a, b) => new Date(b.created_at || b.entry_date).getTime() - new Date(a.created_at || a.entry_date).getTime())
@@ -2395,15 +2462,14 @@ export async function fetchCashAndBankAccounts() {
       }
       if (data && data.length > 0) {
         const filtered = (data as Array<{ id: string; account_code: string; account_name: string; account_type: string }>).filter(isCashOrBank)
-        if (filtered.length > 0) {
-          return filtered.map((row) => ({
-            id: row.id,
-            account_code: row.account_code,
-            account_name: row.account_name,
-            subtype: toSubtype(row),
-          }))
-        }
+        return filtered.map((row) => ({
+          id: row.id,
+          account_code: row.account_code,
+          account_name: row.account_name,
+          subtype: toSubtype(row),
+        }))
       }
+      return []
     } catch (err) {
       console.error('fetchCashAndBankAccounts failed:', err)
       throw err
@@ -2443,6 +2509,76 @@ export interface CashBankContraInput {
 }
 
 export async function recordCashBankContraTransfer(input: CashBankContraInput) {
+  const amt = Number(input.amount || 0)
+  if (amt <= 0) {
+    throw new Error('Contra transfer amount must be greater than zero.')
+  }
+
+  const entryDate = (input.transfer_date || new Date().toISOString().slice(0, 10)).slice(0, 10)
+  const narration = input.narration || `Contra Transfer ${input.reference_number || ''}`.trim()
+
+  if (!isBackendOffline()) {
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+    if (!uuidRe.test(input.from_account_id) || !uuidRe.test(input.to_account_id)) {
+      throw new Error('Valid Cash and Bank Chart of Accounts are required for a contra transfer.')
+    }
+    if (input.from_account_id === input.to_account_id) {
+      throw new Error('Source and destination accounts cannot be the same.')
+    }
+
+    let resolvedBranchId = input.branch_id && uuidRe.test(input.branch_id)
+      ? input.branch_id
+      : useBranchStore.getState().branchId || ''
+
+    if (!uuidRe.test(resolvedBranchId)) {
+      const companyId = await currentCompanyId()
+      const { data: brData } = await getTable('branches')
+        .select('id')
+        .eq('company_id', companyId)
+        .eq('is_active', true)
+        .order('is_head_office', { ascending: false })
+        .limit(1)
+      resolvedBranchId = ((brData as Array<{ id?: string }> | null)?.[0]?.id) || ''
+    }
+
+    if (!uuidRe.test(resolvedBranchId)) {
+      throw new Error('No active branch found for contra transfer.')
+    }
+
+    const je = await createJournalEntry({
+      branch_id: resolvedBranchId,
+      entry_date: entryDate,
+      reference_type: 'contra_transfer',
+      description: input.reference_number ? `${narration} (${input.reference_number})` : narration,
+      lines: [
+        {
+          account_id: input.to_account_id,
+          description: narration,
+          debit: amt,
+          credit: 0,
+        },
+        {
+          account_id: input.from_account_id,
+          description: narration,
+          debit: 0,
+          credit: amt,
+        },
+      ],
+    })
+
+    const actorId = useAuthStore.getState().user?.id || '00000000-0000-0000-0000-000000000000'
+    await postJournalEntryService(je.id, actorId)
+
+    return {
+      id: je.id,
+      ...input,
+      branch_id: resolvedBranchId,
+      reference_number: je.entry_number,
+      created_at: je.created_at,
+    }
+  }
+
+  // Offline / demo mode fallback
   const contraRecord = {
     id: `contra-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
     ...input,
@@ -2457,90 +2593,6 @@ export async function recordCashBankContraTransfer(input: CashBankContraInput) {
   } catch (e) {
     console.warn('Could not persist contra transfer in localStorage', e)
   }
-
-  // Post double-entry lines to General Ledger & update Chart of Accounts
-  try {
-    const amt = Number(input.amount || 0)
-    if (amt > 0) {
-      const coaList = getStoredChartAccountsList()
-      const cashCoa = findAccount(coaList, { codes: ['1010', '1000'], nameIncludes: ['cash'], accountTypes: ['asset'] })
-      const bankCoa = findAccount(coaList, { codes: ['1020', '1300'], nameIncludes: ['bank'], accountTypes: ['asset'] })
-      const isCashToBank = input.from_account_id?.includes('cash') || input.to_account_id?.includes('bank')
-      const drAcc = isCashToBank ? bankCoa : cashCoa
-      const crAcc = isCashToBank ? cashCoa : bankCoa
-
-      if (drAcc && crAcc && drAcc.id !== crAcc.id) {
-        const entryDate = (input.transfer_date || new Date().toISOString().slice(0, 10)).slice(0, 10)
-        const narration = input.narration || `Contra Transfer ${input.reference_number || contraRecord.id}`
-        const existingGl = getStoredGlEntries().filter(
-          (g) => !(g.reference_type === 'contra_transfer' && g.reference_id === contraRecord.id)
-        )
-        saveStoredGlEntries([
-          {
-            id: `gl-contra-${contraRecord.id}-dr`,
-            entry_date: entryDate,
-            entry_type: 'contra_transfer',
-            reference_type: 'contra_transfer',
-            reference_id: contraRecord.id,
-            reference_number: input.reference_number || contraRecord.id,
-            account_id: drAcc.id,
-            account_code: drAcc.account_code,
-            account_name: drAcc.account_name,
-            account_type: drAcc.account_type,
-            normal_balance: drAcc.normal_balance,
-            branch_id: input.branch_id || 'branch-colombo',
-            branch_name: input.branch_id || 'Main Store',
-            debit: amt,
-            credit: 0,
-            narration,
-            created_at: contraRecord.created_at,
-          },
-          {
-            id: `gl-contra-${contraRecord.id}-cr`,
-            entry_date: entryDate,
-            entry_type: 'contra_transfer',
-            reference_type: 'contra_transfer',
-            reference_id: contraRecord.id,
-            reference_number: input.reference_number || contraRecord.id,
-            account_id: crAcc.id,
-            account_code: crAcc.account_code,
-            account_name: crAcc.account_name,
-            account_type: crAcc.account_type,
-            normal_balance: crAcc.normal_balance,
-            branch_id: input.branch_id || 'branch-colombo',
-            branch_name: input.branch_id || 'Main Store',
-            debit: 0,
-            credit: amt,
-            narration,
-            created_at: contraRecord.created_at,
-          },
-          ...existingGl,
-        ])
-
-        drAcc.balance = Number(drAcc.balance || 0) + (drAcc.normal_balance === 'debit' ? amt : -amt)
-        crAcc.balance = Number(crAcc.balance || 0) + (crAcc.normal_balance === 'credit' ? amt : -amt)
-        saveStoredChartAccountsList(coaList)
-      }
-    }
-  } catch (err) {
-    console.warn('Could not sync contra transfer GL lines locally:', err)
-  }
-
-  await logSystemAction({
-    branchId: input.branch_id || null,
-    eventType: 'other',
-    severity: 'info',
-    targetTable: 'cash_bank_contra',
-    targetId: contraRecord.id,
-    action: 'cash_bank_contra_posted',
-    title: `Contra Transfer ${input.reference_number || contraRecord.id} (Rs. ${Number(input.amount || 0).toLocaleString()})`,
-    newValues: {
-      from_account_id: input.from_account_id,
-      to_account_id: input.to_account_id,
-      amount: input.amount,
-      reference_number: input.reference_number,
-    },
-  })
 
   return contraRecord
 }
@@ -3016,36 +3068,40 @@ export async function fetchCashBankLedger(
 
 export async function fetchBankAccountsLookup() {
   if (!isBackendOffline()) {
-    try {
-      const companyId = await currentCompanyId().catch(() => 'company-babybloom')
-      const { data, error } = await getTable('bank_accounts')
-        .select('id, account_number, account_name, ledger_account_id, bank:banks(name)')
+    const companyId = await currentCompanyId()
+    const [{ data, error }, { data: bankRows }] = await Promise.all([
+      getTable('bank_accounts')
+        .select('id, account_number, account_name, ledger_account_id, bank_id, deleted_at')
         .eq('company_id', companyId)
-        .eq('is_active', true)
+        .eq('is_active', true),
+      getTable('banks').select('id, name').eq('company_id', companyId),
+    ])
 
-      if (error) {
-        console.error('Failed to fetch bank accounts:', error)
-        throw error
-      }
-      if (data && data.length > 0) {
-        return (data as unknown as Array<{
-          id: string
-          account_number: string
-          account_name: string
-          ledger_account_id?: string | null
-          bank?: { name?: string } | null
-        }>).map((row) => ({
-          id: row.id,
-          bank_name: row.bank?.name || row.account_name,
-          account_number: row.account_number,
-          account_name: row.account_name,
-          gl_account_id: row.ledger_account_id ?? undefined,
-        }))
-      }
-    } catch (err) {
-      console.error('fetchBankAccounts failed:', err)
-      throw err
+    if (error) {
+      console.error('Failed to fetch bank accounts:', error)
+      throw new Error(error.message)
     }
+
+    const bankMap = new Map(
+      ((bankRows ?? []) as unknown as Array<{ id: string; name: string }>).map((b) => [b.id, b.name])
+    )
+
+    return ((data ?? []) as unknown as Array<{
+      id: string
+      account_number: string
+      account_name: string
+      ledger_account_id?: string | null
+      bank_id?: string | null
+      deleted_at?: string | null
+    }>)
+      .filter((row) => !row.deleted_at)
+      .map((row) => ({
+      id: row.id,
+      bank_name: (row.bank_id ? bankMap.get(row.bank_id) : undefined) || row.account_name,
+      account_number: row.account_number,
+      account_name: row.account_name,
+      gl_account_id: row.ledger_account_id ?? undefined,
+    }))
   }
 
   const coaBanks = (await fetchCashAndBankAccounts()).filter((a) => a.subtype === 'bank')
@@ -3164,21 +3220,19 @@ export async function fetchUnreconciledGLTransactions(
   statementDate: string
 ): Promise<GeneralLedgerEntry[]> {
   if (!isBackendOffline()) {
-    try {
-      const companyId = await currentCompanyId().catch(() => 'company-babybloom')
-      const { data, error } = await getTable('general_ledger_entries')
-        .select('*')
-        .eq('company_id', companyId)
-        .eq('account_id', glAccountId)
-        .lte('entry_date', statementDate)
-        .order('entry_date', { ascending: true })
+    const companyId = await currentCompanyId()
+    const { data, error } = await getTable('general_ledger_entries')
+      .select('*')
+      .eq('company_id', companyId)
+      .eq('account_id', glAccountId)
+      .lte('entry_date', statementDate)
+      .order('entry_date', { ascending: true })
 
-      if (!error && data && data.length > 0) {
-        return data as unknown as GeneralLedgerEntry[]
-      }
-    } catch (err) {
-      console.error('fetchUnmatchedLedgerTransactions failed:', err)
+    if (error) {
+      console.error('fetchUnreconciledGLTransactions failed:', error)
+      throw new Error(error.message)
     }
+    return (data ?? []) as unknown as GeneralLedgerEntry[]
   }
 
   // Pull real live Bank Book transactions up to statementDate

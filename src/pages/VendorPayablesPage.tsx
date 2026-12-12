@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react'
+import React, { useState, useMemo, useEffect } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
@@ -37,6 +37,7 @@ import {
 } from '../services/financeService'
 import { createCheque, fetchCheques } from '../services/bankingService'
 import { fetchBranchesLookup } from '../services/orderService'
+import { requireSupabase } from '../services/client'
 import {
   ChequePayablesEditor,
   type ChequePayableLine,
@@ -147,6 +148,41 @@ export function VendorPayablesPage() {
     queryFn: fetchBankAccountsLookup,
   })
 
+  // Live Supabase Realtime subscription for Vendor Payables & Payment Settlements
+  useEffect(() => {
+    let client: ReturnType<typeof requireSupabase>
+    try {
+      client = requireSupabase()
+    } catch (err) {
+      console.error('Realtime vendor-payables init failed:', err)
+      return
+    }
+    const channel = client
+      .channel('vendor-payables-live')
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'purchase_payments' },
+        () => {
+          void queryClient.invalidateQueries({ queryKey: ['vendor-payables'] })
+          void queryClient.invalidateQueries({ queryKey: ['supplier-payments-history'] })
+          void queryClient.invalidateQueries({ queryKey: ['unpaid-purchases'] })
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'purchases' },
+        () => {
+          void queryClient.invalidateQueries({ queryKey: ['vendor-payables'] })
+          void queryClient.invalidateQueries({ queryKey: ['unpaid-purchases'] })
+        }
+      )
+      .subscribe()
+
+    return () => {
+      void client.removeChannel(channel)
+    }
+  }, [queryClient])
+
   // Vendor Payables Summary
   const {
     data: payables,
@@ -158,15 +194,16 @@ export function VendorPayablesPage() {
     queryFn: fetchVendorPayablesSummary,
     staleTime: 0,
     refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
   })
 
   // Supplier Payments History
   const { data: paymentsHistory, isLoading: loadingHistory } = useQuery({
     queryKey: ['supplier-payments-history'],
     queryFn: () => fetchSupplierPaymentsHistory(50),
-    enabled: activeTab === 'payments',
     staleTime: 0,
     refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
   })
 
   // Unpaid Purchases for Selected Vendor
@@ -389,9 +426,9 @@ export function VendorPayablesPage() {
       showToast('Please select a supplier.', 'error')
       return
     }
-    const targetBranchId = branchId || activeBranchId
+    const targetBranchId = branchId || activeBranchId || branches?.[0]?.id || ''
     if (!targetBranchId) {
-      showToast('Please select a disbursing branch.', 'error')
+      showToast('No active branch found. Please select a branch from the top bar.', 'error')
       return
     }
 
@@ -1325,61 +1362,41 @@ export function VendorPayablesPage() {
             </div>
 
             <form onSubmit={handleFormSubmit} className="space-y-4">
-              {/* Supplier & Branch */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-xs font-semibold text-[#8fa89e] mb-1">
-                    Supplier Account <span className="text-[#fb7185]">*</span>
-                  </label>
-                  <select
-                    value={selectedVendorId}
-                    onChange={(e) => {
-                      const vid = e.target.value
-                      setSelectedVendorId(vid)
-                      setSelectedPurchaseId('')
-                      const v = payables?.find((item) => item.vendor_id === vid)
-                      const nextAmt = v ? Math.max(0, Number(v.total_outstanding)) : 0
-                      setAmount(nextAmt)
-                      setChequeLines([
-                        {
-                          id: `chq-vp-${Date.now()}`,
-                          chequeDate: paymentDate,
-                          chequeNumber: '',
-                          amount: nextAmt,
-                          bankCode: '',
-                          bankName: '',
-                        },
-                      ])
-                    }}
-                    className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white focus:outline-none focus:border-[#38d4c5]"
-                    required
-                  >
-                    <option value="">-- Choose Supplier --</option>
-                    {payables?.map((v) => (
-                      <option key={v.vendor_id} value={v.vendor_id}>
-                        {v.vendor_name} ({v.vendor_code}) — Due: {formatLkr(v.total_outstanding)}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-[#8fa89e] mb-1">
-                    Disbursing Branch <span className="text-[#fb7185]">*</span>
-                  </label>
-                  <select
-                    value={branchId || (branches?.[0]?.id ?? '')}
-                    onChange={(e) => setBranchId(e.target.value)}
-                    className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white focus:outline-none focus:border-[#38d4c5]"
-                    required
-                  >
-                    {branches?.map((b) => (
-                      <option key={b.id} value={b.id}>
-                        {b.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+              {/* Supplier */}
+              <div>
+                <label className="block text-xs font-semibold text-[#8fa89e] mb-1">
+                  Supplier Account <span className="text-[#fb7185]">*</span>
+                </label>
+                <select
+                  value={selectedVendorId}
+                  onChange={(e) => {
+                    const vid = e.target.value
+                    setSelectedVendorId(vid)
+                    setSelectedPurchaseId('')
+                    const v = payables?.find((item) => item.vendor_id === vid)
+                    const nextAmt = v ? Math.max(0, Number(v.total_outstanding)) : 0
+                    setAmount(nextAmt)
+                    setChequeLines([
+                      {
+                        id: `chq-vp-${Date.now()}`,
+                        chequeDate: paymentDate,
+                        chequeNumber: '',
+                        amount: nextAmt,
+                        bankCode: '',
+                        bankName: '',
+                      },
+                    ])
+                  }}
+                  className="w-full px-3 py-2 bg-[#061e1c] border border-[#164e48] rounded-xl text-sm text-white focus:outline-none focus:border-[#38d4c5]"
+                  required
+                >
+                  <option value="">-- Choose Supplier --</option>
+                  {payables?.map((v) => (
+                    <option key={v.vendor_id} value={v.vendor_id}>
+                      {v.vendor_name} ({v.vendor_code}) — Due: {formatLkr(v.total_outstanding)}
+                    </option>
+                  ))}
+                </select>
               </div>
 
               {/* Supplier Live Stats Banner */}

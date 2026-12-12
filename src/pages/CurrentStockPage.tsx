@@ -39,6 +39,7 @@ import {
   postStockAdjustmentImmediate,
 } from '../services/inventory'
 import { listLookup } from '../services/masterData'
+import { requireSupabase } from '../services/client'
 import { logSystemAction } from '../services/auditService'
 import { useAuthStore } from '../stores/authStore'
 import { useBranchStore } from '../stores/branchStore'
@@ -181,9 +182,43 @@ export function CurrentStockPage({ mode = 'current' }: { mode?: 'current' | 'low
     pageSize,
   }
 
+  // Live Supabase Realtime subscription for stock_movements & stock_reservations
+  useEffect(() => {
+    let client: ReturnType<typeof requireSupabase>
+    try {
+      client = requireSupabase()
+    } catch (err) {
+      console.error('Realtime current-stock init failed:', err)
+      return
+    }
+    const channel = client
+      .channel('current-stock-live')
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'stock_movements' },
+        () => {
+          void queryClient.invalidateQueries({ queryKey: ['current-stock'] })
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'stock_reservations' },
+        () => {
+          void queryClient.invalidateQueries({ queryKey: ['current-stock'] })
+        }
+      )
+      .subscribe()
+
+    return () => {
+      void client.removeChannel(channel)
+    }
+  }, [queryClient])
+
   const stock = useQuery({
     queryKey: ['current-stock', mode, filters],
     queryFn: () => (isLowStockQuery ? listLowStock(filters) : listCurrentStock(filters)),
+    staleTime: 0,
+    refetchOnWindowFocus: true,
   })
 
   const allRows = useMemo(() => stock.data?.rows ?? [], [stock.data?.rows])
@@ -1855,6 +1890,15 @@ export function CurrentStockPage({ mode = 'current' }: { mode?: 'current' | 'low
                   <tr>
                     <td colSpan={canCost ? 12 : 10} style={{ padding: '40px', textAlign: 'center', color: '#94a3b8' }}>
                       Loading live stock balances...
+                    </td>
+                  </tr>
+                ) : stock.isError ? (
+                  <tr>
+                    <td colSpan={canCost ? 12 : 10} style={{ padding: '40px', textAlign: 'center', color: '#fda4af' }}>
+                      <div style={{ fontWeight: 700, marginBottom: '4px' }}>Failed to load live stock balances</div>
+                      <div style={{ fontSize: '12px', opacity: 0.85 }}>
+                        {stock.error instanceof Error ? stock.error.message : 'Unexpected database error'}
+                      </div>
                     </td>
                   </tr>
                 ) : displayedRows.length === 0 ? (

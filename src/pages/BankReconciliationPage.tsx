@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react'
+import { useState, useMemo, useEffect } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
@@ -35,6 +35,7 @@ import {
   finalizeBankReconciliation,
   fetchChartOfAccounts,
 } from '../services/financeService'
+import { requireSupabase } from '../services/client'
 import type { GeneralLedgerEntry } from '../types/finance'
 
 function numberToWords(num: number): string {
@@ -108,15 +109,48 @@ export function BankReconciliationPage() {
 
   const currentBankAccount = bankAccounts?.find((ba) => ba.id === activeBankAccountId)
 
-  // Find associated GL account
+  // Live Supabase Realtime subscription for Bank Reconciliation Engine
+  useEffect(() => {
+    let client: ReturnType<typeof requireSupabase>
+    try {
+      client = requireSupabase()
+    } catch (err) {
+      console.error('Realtime bank-reconciliation init failed:', err)
+      return
+    }
+    const invalidate = () => {
+      void queryClient.invalidateQueries({ queryKey: ['bank-statements'] })
+      void queryClient.invalidateQueries({ queryKey: ['unreconciled-gl'] })
+      void queryClient.invalidateQueries({ queryKey: ['lookup', 'bank-accounts'] })
+    }
+    const channel = client
+      .channel('bank-reconciliation-live')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'bank_statements' }, invalidate)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'bank_statement_lines' }, invalidate)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'bank_accounts' }, invalidate)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'journal_entries' }, invalidate)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'journal_entry_lines' }, invalidate)
+      .subscribe()
+
+    return () => {
+      void client.removeChannel(channel)
+    }
+  }, [queryClient])
+
+  // Find associated GL account (using real ledger_account_id or asset bank account in COA)
   const linkedGlAccount =
     currentBankAccount?.gl_account_id ||
     coa?.find(
       (a) =>
-        a.subtype === 'bank' &&
+        a.account_type === 'asset' &&
+        (a.account_code.startsWith('102') ||
+          a.account_code.startsWith('103') ||
+          a.account_code === '1300' ||
+          a.account_name.toLowerCase().includes('bank')) &&
         (a.account_name.toLowerCase().includes(currentBankAccount?.bank_name?.toLowerCase() || '') ||
-          a.account_code.startsWith('1020'))
-    )?.id || 'acc-combank-main'
+          a.account_code.startsWith('1020') ||
+          a.account_code === '1300')
+    )?.id || ''
 
   // Bank statements for this account
   const {
@@ -129,6 +163,7 @@ export function BankReconciliationPage() {
     enabled: !!activeBankAccountId,
     staleTime: 0,
     refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
   })
 
   // Active statement
@@ -149,6 +184,7 @@ export function BankReconciliationPage() {
     enabled: !!linkedGlAccount && !!activeStatement,
     staleTime: 0,
     refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
   })
 
   // Restore saved cleared items for reconciled statements

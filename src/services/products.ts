@@ -135,24 +135,7 @@ export async function listProductsFiltered(params: ListProductsParams): Promise<
           brand_id,
           image_url,
           notes,
-          category:categories(id, name),
-          variants:product_variants(
-            id,
-            sku,
-            barcode,
-            retail_price,
-            purchase_price,
-            average_cost,
-            wholesale_price,
-            special_price,
-            minimum_price,
-            commission_percentage,
-            default_discount_percentage,
-            colour,
-            attributes,
-            is_default,
-            is_active
-          )
+          category:categories(id, name)
         `, { count: 'exact' })
 
       if (categoryFilter !== 'all') {
@@ -176,9 +159,39 @@ export async function listProductsFiltered(params: ListProductsParams): Promise<
 
       const { data, count, error } = await query
       if (!error && data) {
+        const productRows = data as unknown as ProductRowItem[]
+        const productIds = productRows.map((p) => p.id).filter(Boolean)
+        const variantsByProduct = new Map<string, ProductRowItem['variants']>()
+
+        if (productIds.length > 0) {
+          const { data: variantRows, error: varErr } = await requireSupabase()
+            .from('product_variants_secure')
+            .select(
+              'id, product_id, sku, barcode, retail_price, purchase_price, average_cost, wholesale_price, special_price, minimum_price, commission_percentage, default_discount_percentage, colour, attributes, is_default, is_active'
+            )
+            .in('product_id', productIds)
+
+          if (varErr) {
+            console.error('listProducts product_variants_secure lookup failed:', varErr)
+          } else if (Array.isArray(variantRows)) {
+            for (const v of variantRows as unknown as Array<
+              NonNullable<ProductRowItem['variants']>[number] & { product_id: string }
+            >) {
+              const bucket = variantsByProduct.get(v.product_id) ?? []
+              bucket.push(v)
+              variantsByProduct.set(v.product_id, bucket)
+            }
+          }
+        }
+
+        const enriched = productRows.map((p) => ({
+          ...p,
+          variants: variantsByProduct.get(p.id) ?? [],
+        }))
+
         return {
-          rows: data as ProductRowItem[],
-          count: count ?? data.length,
+          rows: enriched,
+          count: count ?? enriched.length,
         }
       }
       if (error) {
@@ -291,20 +304,46 @@ export async function saveNewProduct(input: CreateProductInput): Promise<string>
         const { data: unitRow } = await supabase
           .from('units')
           .select('id')
-          .is('deleted_at', null)
           .eq('is_active', true)
           .limit(1)
           .maybeSingle()
         if (unitRow && (unitRow as { id?: string }).id) {
           resolvedUnitId = (unitRow as { id: string }).id
+        } else {
+          // Auto-create default PCS unit if units table was cleared
+          const { data: companyId } = await supabase.rpc('current_user_company_id')
+          if (typeof companyId === 'string' && isUuidValue(companyId)) {
+            const { data: createdUnit } = await supabase
+              .from('units')
+              .insert({
+                company_id: companyId,
+                code: 'PCS',
+                name: 'Pieces',
+                symbol: 'pcs',
+                decimal_places: 0,
+                is_active: true,
+              } as never)
+              .select('id')
+              .maybeSingle()
+            if (createdUnit && (createdUnit as { id?: string }).id) {
+              resolvedUnitId = (createdUnit as { id: string }).id
+            }
+          }
         }
+      }
+
+      if (!isUuidValue(resolvedCategoryId)) {
+        throw new Error('Please create and select a valid Category first (Master Data → Categories) before adding a product.')
+      }
+      if (!isUuidValue(resolvedUnitId)) {
+        throw new Error('Please create and select a valid Unit first (Master Data → Units) before adding a product.')
       }
 
       const sanitizedProduct = {
         ...input.product,
-        category_id: resolvedCategoryId || input.product.category_id,
+        category_id: resolvedCategoryId,
         brand_id: resolvedBrandId,
-        base_unit_id: resolvedUnitId || input.product.base_unit_id,
+        base_unit_id: resolvedUnitId,
         preferred_vendor_id: resolvedVendorId,
       }
       const sanitizedVariant = {
@@ -315,26 +354,44 @@ export async function saveNewProduct(input: CreateProductInput): Promise<string>
       const { data, error } = await (supabase.rpc as unknown as (
         name: string,
         args: Record<string, unknown>
-      ) => Promise<{ data: unknown; error: unknown }>)('create_product_with_default_variant', {
+      ) => Promise<{ data: unknown; error: { message?: string } | null }>)('create_product_with_default_variant', {
         p_product: sanitizedProduct as unknown as Record<string, unknown>,
         p_variant: sanitizedVariant as unknown as Record<string, unknown>,
       })
 
-      if (!error && typeof data === 'string' && data) {
-        createdId = data
-        // Fetch the real created variant UUID so local cache & purchase lookups share the exact DB variant ID
-        const { data: varRow } = await supabase
-          .from('product_variants')
-          .select('id')
-          .eq('product_id', createdId)
-          .limit(1)
-          .maybeSingle()
-        if (varRow && (varRow as { id?: string }).id) {
-          variantId = (varRow as { id: string }).id
+      if (error || typeof data !== 'string' || !data) {
+        console.error('create_product_with_default_variant failed:', error)
+        throw new Error(error?.message || 'Failed to save product to database.')
+      }
+
+      createdId = data
+      // Fetch the real created variant UUID from product_variants_secure
+      const { data: varRow } = await supabase
+        .from('product_variants_secure')
+        .select('id, company_id')
+        .eq('product_id', createdId)
+        .limit(1)
+        .maybeSingle()
+      if (varRow && (varRow as { id?: string; company_id?: string }).id) {
+        const vr = varRow as { id: string; company_id?: string }
+        variantId = vr.id
+        if (cleanBarcode && vr.company_id) {
+          const { error: bcErr } = await supabase.from('product_barcodes').insert({
+            company_id: vr.company_id,
+            product_variant_id: variantId,
+            barcode: cleanBarcode,
+            barcode_type: 'CODE128',
+            pack_quantity: 1,
+            is_primary: true,
+          } as never)
+          if (bcErr) {
+            console.warn('Could not sync primary barcode to product_barcodes:', bcErr.message)
+          }
         }
       }
-    } catch {
-      // fallback to local save
+    } catch (err) {
+      console.error('saveNewProduct failed:', err)
+      throw err
     }
   }
 

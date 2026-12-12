@@ -33,6 +33,8 @@ import {
   CashBankContraInput,
 } from '../services/financeService'
 import { fetchBranchesLookup } from '../services/orderService'
+import { requireSupabase } from '../services/client'
+import { useBranchStore } from '../stores/branchStore'
 import type { CashBankLedgerTransaction } from '../types/finance'
 
 function numberToWords(num: number): string {
@@ -113,16 +115,47 @@ export function CashBankBookPage() {
   }, [location.pathname])
 
   // Lookups
+  const storeBranchId = useBranchStore((s) => s.branchId)
   const { data: branches } = useQuery({
-    queryKey: ['lookup', 'branches'],
+    queryKey: ['cash-bank-branches'],
     queryFn: fetchBranchesLookup,
   })
+
+  // Live Supabase Realtime subscription for Cash & Bank Book Subledger
+  useEffect(() => {
+    let client: ReturnType<typeof requireSupabase>
+    try {
+      client = requireSupabase()
+    } catch (err) {
+      console.error('Realtime cash-bank-ledger init failed:', err)
+      return
+    }
+    const invalidate = () => {
+      void queryClient.invalidateQueries({ queryKey: ['cash-bank-ledger'] })
+      void queryClient.invalidateQueries({ queryKey: ['cash-bank-accounts'] })
+    }
+    const channel = client
+      .channel('cash-bank-book-live')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'journal_entries' }, invalidate)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'journal_entry_lines' }, invalidate)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'income_and_expense_entries' }, invalidate)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'purchase_payments' }, invalidate)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'invoice_payments' }, invalidate)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'bank_accounts' }, invalidate)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'cheques' }, invalidate)
+      .subscribe()
+
+    return () => {
+      void client.removeChannel(channel)
+    }
+  }, [queryClient])
 
   const { data: accounts, isLoading: loadingAccounts } = useQuery({
     queryKey: ['cash-bank-accounts'],
     queryFn: fetchCashAndBankAccounts,
     staleTime: 0,
     refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
   })
 
   // Filter accounts by tab
@@ -142,12 +175,15 @@ export function CashBankBookPage() {
   const {
     data: ledgerReport,
     isLoading: loadingLedger,
+    isError: ledgerIsError,
+    error: ledgerError,
     refetch,
     isRefetching,
   } = useQuery({
     queryKey: ['cash-bank-ledger', selectedBranchId, activeAccountId, dateFrom, dateTo],
     staleTime: 0,
     refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
     queryFn: () =>
       activeAccountId
         ? fetchCashBankLedger(
@@ -183,8 +219,8 @@ export function CashBankBookPage() {
       setContraRef(`CONTRA-2026-${Math.floor(1000 + Math.random() * 9000)}`)
       showToast('Cash / Bank Contra Transfer recorded successfully.')
     },
-    onError: (err: any) => {
-      showToast(err?.message || 'Failed to record contra transfer.')
+    onError: (err: unknown) => {
+      showToast(err instanceof Error ? err.message : 'Failed to record contra transfer.')
     },
   })
 
@@ -197,14 +233,24 @@ export function CashBankBookPage() {
 
     const cashAcc = (accounts || []).find((a) => a.subtype === 'cash')
     const bankAcc = (accounts || []).find((a) => a.subtype === 'bank')
+    if (!cashAcc?.id || !bankAcc?.id) {
+      showToast('Both a Cash account and a Bank account must exist in Chart of Accounts.')
+      return
+    }
+
+    const targetBranchId =
+      selectedBranchId !== 'all'
+        ? selectedBranchId
+        : storeBranchId || branches?.[0]?.id || ''
 
     contraMutation.mutate({
       transfer_date: contraDate,
       direction: contraDirection,
-      from_account_id: contraDirection === 'cash_to_bank' ? (cashAcc?.id || 'acc-cash-colombo') : (bankAcc?.id || 'acc-combank-main'),
-      to_account_id: contraDirection === 'cash_to_bank' ? (bankAcc?.id || 'acc-combank-main') : (cashAcc?.id || 'acc-cash-colombo'),
+      from_account_id: contraDirection === 'cash_to_bank' ? cashAcc.id : bankAcc.id,
+      to_account_id: contraDirection === 'cash_to_bank' ? bankAcc.id : cashAcc.id,
       amount: Number(contraAmount),
       reference_number: contraRef,
+      branch_id: targetBranchId || undefined,
       branch_name: contraBranch,
       narration: contraNarration || (contraDirection === 'cash_to_bank' ? 'Cash Deposited to Bank' : 'Cash Withdrawn from Bank'),
     })
@@ -713,6 +759,14 @@ export function CashBankBookPage() {
             <div className="text-center py-16 text-sm text-[#9cbab6] flex flex-col items-center gap-3">
               <RefreshCw className="w-6 h-6 animate-spin text-[#38d4c5]" />
               <span>Calculating continuous subledger running balances...</span>
+            </div>
+          ) : ledgerIsError ? (
+            <div className="text-center py-12 text-sm text-rose-300 flex flex-col items-center gap-2">
+              <AlertCircle className="w-7 h-7 text-rose-400" />
+              <span className="font-semibold">Failed to load Cash / Bank Book subledger</span>
+              <span className="text-xs text-rose-300/80">
+                {ledgerError instanceof Error ? ledgerError.message : 'Unexpected database error'}
+              </span>
             </div>
           ) : transactions.length === 0 ? (
             <div className="text-center py-16 text-sm text-[#9cbab6] flex flex-col items-center gap-3">

@@ -154,6 +154,8 @@ export function SalesInvoicesPage() {
       setActionModal({ open: false, type: 'reverse', row: null, reason: '' })
       await queryClient.invalidateQueries({ queryKey: ['sales'] })
       await queryClient.invalidateQueries({ queryKey: ['current-stock'] })
+      await queryClient.invalidateQueries({ queryKey: ['stock-movements-history'] })
+      await queryClient.invalidateQueries({ queryKey: ['stock-movements-summary-kpis'] })
     },
     onError: (e) => notify(getErrorMessage(e), true),
   })

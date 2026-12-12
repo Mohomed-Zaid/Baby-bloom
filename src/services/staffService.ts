@@ -343,63 +343,88 @@ export async function createStaff(input: CreateStaffInput): Promise<StaffProfile
     full_name: `${input.first_name.trim()}${input.last_name?.trim() ? ' ' + input.last_name.trim() : ''}`,
   }
 
-  // If online & authenticated, attempt Supabase insertion
+  // If online & authenticated, insert into Supabase (and surface any error)
   if (!isBackendOffline() && session) {
-    try {
-      const insertPayload: Record<string, unknown> = {
-        company_id: companyId,
-        staff_code: code,
-        first_name: input.first_name.trim(),
-        last_name: input.last_name?.trim() || null,
-        mobile_number: input.mobile_number.trim(),
-        address: input.address?.trim() || null,
-        designation: input.designation?.trim() || input.role_level || 'Staff',
-        role_level: input.role_level?.trim() || 'LEVEL 1',
-        commission_rate: input.commission_rate ?? 0,
-        branch_id: input.branch_id || null,
-        is_active: input.is_active ?? true,
-        created_by: currentUserId,
-        nick_name: input.nick_name?.trim() || null,
-        nic: input.nic?.trim() || null,
-        dob: input.dob || null,
-        gender: input.gender || 'MALE',
-        area: input.area?.trim() || null,
-        telephone_no: input.telephone_no?.trim() || null,
-        email: input.email?.trim() || null,
-        sales_in: input.sales_in ?? true,
-        sales_target: input.sales_target ?? false,
-        branches: input.branches ?? [],
-        joined_date: input.joined_date || null,
-        department_name: input.department_name?.trim() || null,
-        salary_type: input.salary_type?.trim() || null,
-        vehicle_no: input.vehicle_no?.trim() || null,
-        staff_short_key: input.staff_short_key?.trim() || null,
-      }
+    const { data: existingCodes } = await supabase
+      .from('staff_profiles')
+      .select('staff_code')
+      .eq('company_id', companyId)
 
-      const { data, error } = await supabase
-        .from('staff_profiles')
-        .insert(insertPayload)
-        .select()
-        .single()
-
-      if (!error && data) {
-        const created = mapStaffRow(data as Record<string, unknown>)
-        saveStoredStaffList([created, ...localList.filter((s) => s.id !== created.id)])
-        await logSystemAction({
-          branchId: created.branch_id || null,
-          eventType: 'other',
-          severity: 'info',
-          targetTable: 'staff_profiles',
-          targetId: created.id,
-          action: 'staff_created',
-          title: `Registered Staff ${created.staff_code} — ${created.full_name}`,
-          newValues: { staff_code: created.staff_code, role_level: created.role_level, department_name: created.department_name },
-        })
-        return created
+    if (Array.isArray(existingCodes) && existingCodes.length > 0) {
+      const codeSet = new Set(
+        (existingCodes as Array<{ staff_code?: string }>)
+          .map((row) => String(row.staff_code || '').trim().toUpperCase())
+          .filter(Boolean)
+      )
+      if (!code || codeSet.has(code.trim().toUpperCase())) {
+        let nextNum = (existingCodes as Array<{ staff_code?: string }>).reduce((max, row) => {
+          const parsed = parseInt(String(row.staff_code || '').replace(/\D/g, ''), 10)
+          return Number.isFinite(parsed) && parsed > max ? parsed : max
+        }, 0) + 1
+        while (codeSet.has(String(nextNum).padStart(3, '0'))) {
+          nextNum++
+        }
+        code = String(nextNum).padStart(3, '0')
       }
-    } catch {
-      // Supabase table missing or unmigrated; gracefully persist locally
     }
+
+    const isUuidVal = (val: string | null | undefined): boolean =>
+      Boolean(val && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(val))
+
+    const insertPayload: Record<string, unknown> = {
+      company_id: companyId,
+      staff_code: code,
+      first_name: input.first_name.trim(),
+      last_name: input.last_name?.trim() || null,
+      mobile_number: input.mobile_number.trim(),
+      address: input.address?.trim() || null,
+      designation: input.designation?.trim() || input.role_level || 'Staff',
+      role_level: input.role_level?.trim() || 'LEVEL 1',
+      commission_rate: input.commission_rate ?? 0,
+      branch_id: isUuidVal(input.branch_id) ? input.branch_id : null,
+      is_active: input.is_active ?? true,
+      created_by: currentUserId,
+      nick_name: input.nick_name?.trim() || null,
+      nic: input.nic?.trim() || null,
+      dob: input.dob || null,
+      gender: input.gender || 'MALE',
+      area: input.area?.trim() || null,
+      telephone_no: input.telephone_no?.trim() || null,
+      email: input.email?.trim() || null,
+      sales_in: input.sales_in ?? true,
+      sales_target: input.sales_target ?? false,
+      branches: input.branches ?? [],
+      joined_date: input.joined_date || null,
+      department_name: input.department_name?.trim() || null,
+      salary_type: input.salary_type?.trim() || null,
+      vehicle_no: input.vehicle_no?.trim() || null,
+      staff_short_key: input.staff_short_key?.trim() || null,
+    }
+
+    const { data, error } = await supabase
+      .from('staff_profiles')
+      .insert(insertPayload)
+      .select()
+      .single()
+
+    if (error || !data) {
+      console.error('createStaff Supabase insert failed:', error)
+      throw new Error(error?.message || 'Failed to save staff member to database.')
+    }
+
+    const created = mapStaffRow(data as Record<string, unknown>)
+    saveStoredStaffList([created, ...localList.filter((s) => s.id !== created.id)])
+    await logSystemAction({
+      branchId: created.branch_id || null,
+      eventType: 'other',
+      severity: 'info',
+      targetTable: 'staff_profiles',
+      targetId: created.id,
+      action: 'staff_created',
+      title: `Registered Staff ${created.staff_code} — ${created.full_name}`,
+      newValues: { staff_code: created.staff_code, role_level: created.role_level, department_name: created.department_name },
+    })
+    return created
   }
 
   // Save to persistent local storage so UI is fully functional
@@ -490,22 +515,26 @@ export async function updateStaff(id: string, input: Partial<UpdateStaffInput>):
         .update(payload)
         .eq('id', id)
 
-      if (!error) {
-        saveStoredStaffList(localList.map((s) => (s.id === id ? updatedLocally : s)))
-        await logSystemAction({
-          branchId: updatedLocally.branch_id || null,
-          eventType: 'other',
-          severity: 'info',
-          targetTable: 'staff_profiles',
-          targetId: id,
-          action: input.is_active !== undefined && Object.keys(input).length === 1 ? 'staff_status_changed' : 'staff_updated',
-          title: `Updated Staff ${updatedLocally.staff_code} — ${updatedLocally.full_name}`,
-          newValues: { role_level: updatedLocally.role_level, is_active: updatedLocally.is_active },
-        })
-        return updatedLocally
+      if (error) {
+        console.error('updateStaff Supabase update failed:', error)
+        throw new Error(error.message)
       }
-    } catch {
-      // fallback
+
+      saveStoredStaffList(localList.map((s) => (s.id === id ? updatedLocally : s)))
+      await logSystemAction({
+        branchId: updatedLocally.branch_id || null,
+        eventType: 'other',
+        severity: 'info',
+        targetTable: 'staff_profiles',
+        targetId: id,
+        action: input.is_active !== undefined && Object.keys(input).length === 1 ? 'staff_status_changed' : 'staff_updated',
+        title: `Updated Staff ${updatedLocally.staff_code} — ${updatedLocally.full_name}`,
+        newValues: { role_level: updatedLocally.role_level, is_active: updatedLocally.is_active },
+      })
+      return updatedLocally
+    } catch (err) {
+      console.error('updateStaff error:', err)
+      throw err
     }
   }
 

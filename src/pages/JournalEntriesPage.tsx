@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react'
+import React, { useState, useMemo, useEffect } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
@@ -17,17 +17,15 @@ import {
   Printer,
   Eye,
   Building2,
-  Calendar,
   Layers,
   Sparkles,
   Search,
   Wallet,
   Banknote,
-  User,
-  Truck,
   Plus,
 } from 'lucide-react'
 import { listLookup } from '../services/masterData'
+import { requireSupabase } from '../services/client'
 import { getErrorMessage } from '../lib/errors'
 import { useAuthStore } from '../stores/authStore'
 import {
@@ -121,10 +119,53 @@ export const JournalEntriesPage: React.FC = () => {
     queryFn: async () => (await listLookup('vendors', 'name')) || [],
   })
 
+  // ── Live Supabase Realtime subscription for Journal Entries & Notes ─────────
+  useEffect(() => {
+    let client: ReturnType<typeof requireSupabase>
+    try {
+      client = requireSupabase()
+    } catch (err) {
+      console.error('Realtime journal_entries init failed:', err)
+      return
+    }
+    const channel = client
+      .channel('journal-entries-live')
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'journal_entries' },
+        () => {
+          void queryClient.invalidateQueries({ queryKey: ['journal-entries'] })
+          void queryClient.invalidateQueries({ queryKey: ['general-ledger-report'] })
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'journal_entry_lines' },
+        () => {
+          void queryClient.invalidateQueries({ queryKey: ['journal-entries'] })
+          void queryClient.invalidateQueries({ queryKey: ['general-ledger-report'] })
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'debit_credit_notes' },
+        () => {
+          void queryClient.invalidateQueries({ queryKey: ['debit-credit-notes'] })
+        }
+      )
+      .subscribe()
+
+    return () => {
+      void client.removeChannel(channel)
+    }
+  }, [queryClient])
+
   // ── Journal & Note Queries ─────────────────────────────────────────────────
   const {
     data: journals = [],
     isLoading: loadingJournals,
+    isError: journalsIsError,
+    error: journalsError,
     refetch: refetchJournals,
     isFetching: fetchingJournals,
   } = useQuery({
@@ -132,6 +173,7 @@ export const JournalEntriesPage: React.FC = () => {
     queryFn: () => fetchJournalEntries(),
     staleTime: 0,
     refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
   })
 
   const { data: notes = [], refetch: refetchNotes } = useQuery({
@@ -139,6 +181,7 @@ export const JournalEntriesPage: React.FC = () => {
     queryFn: () => fetchDebitCreditNotes(),
     staleTime: 0,
     refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
   })
 
   // ── KPIs ───────────────────────────────────────────────────────────────────
@@ -650,6 +693,12 @@ export const JournalEntriesPage: React.FC = () => {
             <div className="p-16 text-center text-[#8fa89e] bg-[#061e1c]/85 border border-[#164e48] rounded-2xl">
               <RefreshCw className="w-6 h-6 animate-spin mx-auto text-[#38d4c5] mb-2" />
               Loading journal vouchers...
+            </div>
+          ) : journalsIsError ? (
+            <div className="p-10 text-center text-rose-300 bg-rose-950/30 border border-rose-500/40 rounded-2xl">
+              <AlertTriangle className="w-6 h-6 mx-auto mb-2 text-rose-400" />
+              <div className="font-bold">Failed to load journal entries</div>
+              <div className="text-xs text-rose-300/80 mt-1">{getErrorMessage(journalsError)}</div>
             </div>
           ) : filteredJournals.length > 0 ? (
             <div className="space-y-3">
