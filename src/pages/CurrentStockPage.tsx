@@ -43,6 +43,7 @@ import { requireSupabase } from '../services/client'
 import { logSystemAction } from '../services/auditService'
 import { useAuthStore } from '../stores/authStore'
 import { useBranchStore } from '../stores/branchStore'
+import { BarcodePrintModal } from '../components/inventory/BarcodePrintModal'
 import type { CurrentStockRow } from '../types/inventory'
 
 export function CurrentStockPage({ mode = 'current' }: { mode?: 'current' | 'low' | 'valuation' }) {
@@ -78,6 +79,7 @@ export function CurrentStockPage({ mode = 'current' }: { mode?: 'current' | 'low
   // ── Modals & Toast State ───────────────────────────────────────────────────
   const [selectedStockRow, setSelectedStockRow] = useState<CurrentStockRow | null>(null)
   const [binCardPrintRow, setBinCardPrintRow] = useState<CurrentStockRow | null>(null)
+  const [barcodePrintRow, setBarcodePrintRow] = useState<CurrentStockRow | null>(null)
   const [printModalOpen, setPrintModalOpen] = useState(false)
   const [copiedSku, setCopiedSku] = useState<string | null>(null)
   const [toast, setToast] = useState<{ text: string; type: 'success' | 'info' | 'error' } | null>(null)
@@ -2236,15 +2238,15 @@ export function CurrentStockPage({ mode = 'current' }: { mode?: 'current' | 'low
                               <History size={13} />
                             </button>
 
-                            {/* Barcode Label Designer */}
+                            {/* Print Barcode Label (Xprinter XP-246B) */}
                             <button
                               type="button"
-                              title="Generate Barcode Labels"
-                              onClick={() => navigate('/inventory/generate-barcode')}
+                              title="Print Barcode Label (Xprinter XP-246B)"
+                              onClick={() => setBarcodePrintRow(row)}
                               style={{
-                                backgroundColor: '#334155',
+                                backgroundColor: '#0f766e',
                                 color: '#ffffff',
-                                border: 'none',
+                                border: '1px solid #14b8a6',
                                 borderRadius: '4px',
                                 padding: '5px 7px',
                                 display: 'grid',
@@ -3061,6 +3063,30 @@ export function CurrentStockPage({ mode = 'current' }: { mode?: 'current' | 'low
                   <button
                     type="button"
                     onClick={() => {
+                      const row = selectedStockRow
+                      setSelectedStockRow(null)
+                      setBarcodePrintRow(row)
+                    }}
+                    style={{
+                      backgroundColor: '#0f766e',
+                      color: '#ffffff',
+                      border: '1px solid #14b8a6',
+                      borderRadius: '6px',
+                      padding: '8px 14px',
+                      fontWeight: 700,
+                      fontSize: '12px',
+                      cursor: 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '6px',
+                    }}
+                  >
+                    <Barcode size={14} /> Print Barcode (XP-246B)
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
                       const code = selectedStockRow.sku || selectedStockRow.product_code
                       setSelectedStockRow(null)
                       navigate(`/inventory/stock-movement?search=${encodeURIComponent(code)}`)
@@ -3155,6 +3181,15 @@ export function CurrentStockPage({ mode = 'current' }: { mode?: 'current' | 'low
           </div>
         )
       })()}
+
+      {/* ════════════════════════════════════════════════════════════════════════
+          BARCODE LABEL PRINT MODAL (Xprinter XP-246B Direct USB / Driver)
+         ════════════════════════════════════════════════════════════════════════ */}
+      <BarcodePrintModal
+        row={barcodePrintRow}
+        onClose={() => setBarcodePrintRow(null)}
+        onNotify={showToast}
+      />
 
       {/* ════════════════════════════════════════════════════════════════════════
           SINGLE SKU BIN CARD PRINTABLE MODAL (#single-stock-card-printable)

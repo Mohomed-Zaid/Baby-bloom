@@ -4,8 +4,8 @@ import { useAuthStore } from '../stores/authStore'
 import { recordActiveShiftTransactionIfCash } from './shiftService'
 import { isBackendOffline } from '../lib/supabase'
 import { getStoredProductsList } from './products'
-import { getStockBalanceOverrides, saveStockBalanceOverride, type StockBalanceOverride } from './inventory'
-import { MOCK_PRODUCTS, MOCK_CUSTOMERS, MOCK_INVOICES, MOCK_BRANCHES, type MockProductVariant } from './mockData'
+import { getStockBalanceOverrides, saveStockBalanceOverride } from './inventory'
+import { MOCK_CUSTOMERS, MOCK_INVOICES, MOCK_BRANCHES } from './mockData'
 import type {
   CustomerBalance, CustomerStatement, InvoicePaymentRow,
   PosProduct, SalesActionResult, SalesFilters, SalesInvoiceItemRow,
@@ -20,7 +20,7 @@ type RpcResult = { data: unknown; error: { message: string } | null }
 const db = () => requireSupabase() as unknown as ReturnType<typeof requireSupabase>
 const rpc = (name: string, args: Record<string, unknown>) =>
   (requireSupabase().rpc as unknown as (n: string, a: Record<string, unknown>) => Promise<RpcResult>)(name, args)
-const safe = (v: string) => v.replaceAll(',', ' ').replaceAll('%', '\\%')
+const safe = (v: string) => v.replaceAll(',', ' ').replaceAll('(', ' ').replaceAll(')', ' ').replaceAll('%', '\\%')
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const isUuid = (v?: string | null): v is string => Boolean(v && UUID_RE.test(v))
 
@@ -66,27 +66,6 @@ async function ensureWalkInCustomerId(branchId: string): Promise<string> {
   }
   return (created as unknown as { id: string }).id
 }
-
-const mapMockToPos = (p: MockProductVariant): PosProduct => ({
-  product_variant_id: p.id,
-  product_id: p.product_id,
-  product_code: p.sku.split('-')[0] || 'PROD',
-  product_name: p.product_name,
-  variant_name: p.variant_name,
-  sku: p.sku,
-  barcode: p.barcode,
-  base_unit_id: 'unit-pcs',
-  unit_name: 'Pcs',
-  retail_price: p.retail_price,
-  wholesale_price: Math.round(p.retail_price * 0.85),
-  special_price: p.retail_price,
-  last_cost: p.cost_price,
-  available_quantity: p.available_quantity,
-  company_available_quantity: p.available_quantity,
-  track_stock: true,
-  allow_negative_stock: true,
-  tax_rate: 0,
-})
 
 const mapMockInvoiceToRow = (inv: typeof MOCK_INVOICES[0]): SalesInvoiceRow => ({
   id: inv.id,
@@ -224,209 +203,150 @@ export function saveStoredInvoices(list: StoredSalesInvoice[]) {
   }
 }
 
-// ─── Product lookup ───────────────────────────────────────────────────────────
-
-function applyStockOverrideToPosProduct(
-  p: PosProduct,
-  overrides: Record<string, StockBalanceOverride>,
-  locationId?: string
-): PosProduct {
-  const ov =
-    (locationId ? overrides[`${locationId}:${p.product_variant_id}`] : undefined) ||
-    overrides[`:${p.product_variant_id}`] ||
-    overrides[p.product_variant_id] ||
-    Object.entries(overrides).find(([k]) => k.endsWith(`:${p.product_variant_id}`))?.[1]
-
-  if (!ov) return p
-
-  const avail = Number(ov.available_quantity ?? Math.max(0, Number(ov.quantity_on_hand) - Number(ov.reserved_quantity ?? 0)))
-  return {
-    ...p,
-    available_quantity: avail,
-    company_available_quantity: avail,
-    retail_price: ov.retail_price !== undefined ? Number(ov.retail_price) : p.retail_price,
-    wholesale_price: ov.wholesale_price !== undefined ? Number(ov.wholesale_price) : p.wholesale_price,
-    last_cost: ov.weighted_average_cost !== undefined ? Number(ov.weighted_average_cost) : p.last_cost,
-  }
-}
+// ─── Product lookup (strictly live Supabase — no mock/localStorage fallback) ─
 
 export async function listPosProducts(search = '', locationId?: string): Promise<PosProduct[]> {
-  const overrides = getStockBalanceOverrides()
-  if (!isBackendOffline()) {
-    try {
-      const trimmed = search.trim()
-      let q = requireSupabase().from('pos_product_search').select('*').order('product_name').limit(200)
+  try {
+    const trimmed = search.trim()
+    let q = requireSupabase().from('pos_product_search').select('*').order('product_name').limit(200)
 
-      if (trimmed) {
-        const s = safe(trimmed)
-        const { data: pbMatches } = await db()
-          .from('product_barcodes')
-          .select('product_variant_id')
-          .ilike('barcode', `%${s}%`)
-          .limit(30)
+    if (trimmed) {
+      const s = safe(trimmed)
+      const { data: pbMatches, error: pbError } = await db()
+        .from('product_barcodes')
+        .select('product_variant_id')
+        .ilike('barcode', `%${s}%`)
+        .limit(30)
 
-        const extraVariantIds = ((pbMatches ?? []) as unknown as Array<{ product_variant_id: string }>).map(m => m.product_variant_id)
-
-        let orClause = `product_code.ilike.%${s}%,product_name.ilike.%${s}%,variant_name.ilike.%${s}%,sku.ilike.%${s}%,barcode.ilike.%${s}%`
-        if (extraVariantIds.length > 0) {
-          orClause += `,product_variant_id.in.(${extraVariantIds.join(',')})`
-        }
-        q = q.or(orClause)
+      if (pbError) {
+        console.error('listPosProducts barcode lookup failed:', pbError)
       }
 
-      const { data, error } = await q
-      if (error) {
-        console.error('listPosProducts failed:', error)
-        throw new Error(error.message)
-      }
-      if (data) {
-        if (data.length === 0) return []
-        const products = (data ?? []) as unknown as PosProduct[]
-        if (isUuid(locationId) && products.length > 0) {
-          const variantIds = products.map(p => p.product_variant_id)
-          const { data: stockData, error: stockError } = await requireSupabase()
-            .from('current_stock')
-            .select('product_variant_id, available_quantity')
-            .eq('stock_location_id', locationId)
-            .in('product_variant_id', variantIds)
+      const extraVariantIds = ((pbMatches ?? []) as unknown as Array<{ product_variant_id: string }>).map(m => m.product_variant_id)
 
-          if (!stockError && stockData) {
-            const map = new Map(
-              (stockData as unknown as Array<{ product_variant_id: string; available_quantity: number }>).map(
-                s => [s.product_variant_id, Number(s.available_quantity ?? 0)]
-              )
-            )
-            return products.map(p => ({
-              ...p,
-              company_available_quantity: Number(p.available_quantity ?? 0),
-              available_quantity: map.get(p.product_variant_id) ?? 0,
-            }))
-          }
-          if (stockError) {
-            console.error('listPosProducts current_stock lookup failed:', stockError)
-          }
-        }
+      let orClause = `product_code.ilike.%${s}%,product_name.ilike.%${s}%,variant_name.ilike.%${s}%,sku.ilike.%${s}%,barcode.ilike.%${s}%`
+      if (extraVariantIds.length > 0) {
+        orClause += `,product_variant_id.in.(${extraVariantIds.join(',')})`
+      }
+      q = q.or(orClause)
+    }
+
+    const { data, error } = await q
+    if (error) {
+      console.error('listPosProducts failed:', error)
+      throw new Error(error.message)
+    }
+
+    const products = (data ?? []) as unknown as PosProduct[]
+    if (products.length === 0) return []
+
+    if (isUuid(locationId)) {
+      const variantIds = products.map(p => p.product_variant_id)
+      const { data: stockData, error: stockError } = await requireSupabase()
+        .from('current_stock')
+        .select('product_variant_id, available_quantity')
+        .eq('stock_location_id', locationId)
+        .in('product_variant_id', variantIds)
+
+      if (!stockError && stockData) {
+        const map = new Map(
+          (stockData as unknown as Array<{ product_variant_id: string; available_quantity: number }>).map(
+            s => [s.product_variant_id, Number(s.available_quantity ?? 0)]
+          )
+        )
         return products.map(p => ({
           ...p,
           company_available_quantity: Number(p.available_quantity ?? 0),
-          available_quantity: Number(p.available_quantity ?? 0),
+          available_quantity: map.get(p.product_variant_id) ?? 0,
         }))
       }
-    } catch (err) {
-      console.error('listPosProducts failed:', err)
-      throw err
+      if (stockError) {
+        console.error('listPosProducts current_stock lookup failed:', stockError)
+      }
     }
+
+    return products.map(p => ({
+      ...p,
+      company_available_quantity: Number(p.available_quantity ?? 0),
+      available_quantity: Number(p.available_quantity ?? 0),
+    }))
+  } catch (err) {
+    console.error('listPosProducts failed:', err)
+    throw err
   }
-
-  // Merge stored products with MOCK_PRODUCTS
-  const storedProdRows = getStoredProductsList()
-  const allPos: PosProduct[] = []
-
-  for (const p of storedProdRows) {
-    for (const v of p.variants || []) {
-      allPos.push({
-        product_variant_id: v.id,
-        product_id: p.id,
-        product_code: p.product_code,
-        product_name: p.name,
-        variant_name: v.colour || 'Default',
-        sku: v.sku,
-        barcode: v.barcode,
-        base_unit_id: 'unit-pcs',
-        unit_name: 'Pcs',
-        retail_price: v.retail_price,
-        wholesale_price: v.wholesale_price || Math.round(v.retail_price * 0.85),
-        special_price: v.special_price || v.retail_price,
-        last_cost: v.purchase_price,
-        available_quantity: 50,
-        company_available_quantity: 50,
-        track_stock: true,
-        allow_negative_stock: true,
-        tax_rate: 0,
-      })
-    }
-  }
-
-  if (allPos.length === 0) {
-    allPos.push(...MOCK_PRODUCTS.map(mapMockToPos))
-  }
-
-  const withOverrides = allPos.map(p => applyStockOverrideToPosProduct(p, overrides, locationId))
-
-  if (search.trim()) {
-    const s = search.toLowerCase().trim()
-    return withOverrides.filter(
-      p =>
-        p.product_name.toLowerCase().includes(s) ||
-        p.sku.toLowerCase().includes(s) ||
-        (p.barcode && p.barcode.includes(s)) ||
-        p.product_code.toLowerCase().includes(s)
-    )
-  }
-  return withOverrides
 }
 
 export async function findPosByBarcode(barcode: string, _locationId?: string): Promise<PosProduct | null> {
   const cleanCode = barcode.trim()
   if (!cleanCode) return null
 
-  if (!isBackendOffline()) {
-    try {
-      // 1. Direct exact match on variant barcode in pos_product_search
-      const { data: initialData, error: initialErr } = await requireSupabase()
-        .from('pos_product_search')
-        .select('*')
+  try {
+    // 1. Direct exact match on variant barcode in pos_product_search
+    const { data: initialData, error: initialErr } = await requireSupabase()
+      .from('pos_product_search')
+      .select('*')
+      .eq('barcode', cleanCode)
+      .limit(1)
+      .maybeSingle()
+
+    if (initialErr) {
+      console.error('findPosByBarcode failed:', initialErr)
+      throw new Error(initialErr.message)
+    }
+
+    let data = initialData
+
+    // 2. Check secondary/pack barcodes in product_barcodes table
+    if (!data) {
+      const { data: pbData, error: pbErr } = await db()
+        .from('product_barcodes')
+        .select('product_variant_id')
         .eq('barcode', cleanCode)
         .limit(1)
         .maybeSingle()
 
-      let data = initialData
+      if (pbErr) {
+        console.error('findPosByBarcode product_barcodes lookup failed:', pbErr)
+      }
 
-      // 2. Check secondary/pack barcodes in product_barcodes table
-      if (!data && !initialErr) {
-        const { data: pbData } = await db()
-          .from('product_barcodes')
-          .select('product_variant_id')
-          .eq('barcode', cleanCode)
+      const matchedVariantId = (pbData as { product_variant_id?: string } | null)?.product_variant_id
+      if (matchedVariantId) {
+        const { data: vData, error: vErr } = await requireSupabase()
+          .from('pos_product_search')
+          .select('*')
+          .eq('product_variant_id', matchedVariantId)
           .limit(1)
           .maybeSingle()
-
-        const matchedVariantId = (pbData as { product_variant_id?: string } | null)?.product_variant_id
-        if (matchedVariantId) {
-          const { data: vData } = await requireSupabase()
-            .from('pos_product_search')
-            .select('*')
-            .eq('product_variant_id', matchedVariantId)
-            .limit(1)
-            .maybeSingle()
-          data = vData
+        if (vErr) {
+          console.error('findPosByBarcode variant lookup failed:', vErr)
+          throw new Error(vErr.message)
         }
+        data = vData
       }
-
-      if (data) {
-        const p = { ...(data as unknown as PosProduct) }
-        p.company_available_quantity = Number(p.available_quantity ?? 0)
-        if (isUuid(_locationId)) {
-          const { data: locRow } = await requireSupabase()
-            .from('current_stock')
-            .select('available_quantity')
-            .eq('stock_location_id', _locationId)
-            .eq('product_variant_id', p.product_variant_id)
-            .maybeSingle()
-          p.available_quantity = Number((locRow as { available_quantity?: number } | null)?.available_quantity ?? 0)
-        }
-        return p
-      }
-      return null
-    } catch (err) {
-      console.error('findPosProductByBarcode failed:', err)
-      throw err
     }
-  }
 
-  const all = await listPosProducts('', _locationId)
-  const match = all.find(p => p.barcode === cleanCode || p.sku.toLowerCase() === cleanCode.toLowerCase())
-  return match || null
+    if (!data) return null
+
+    const p = { ...(data as unknown as PosProduct) }
+    p.company_available_quantity = Number(p.available_quantity ?? 0)
+    if (isUuid(_locationId)) {
+      const { data: locRow, error: locErr } = await requireSupabase()
+        .from('current_stock')
+        .select('available_quantity')
+        .eq('stock_location_id', _locationId)
+        .eq('product_variant_id', p.product_variant_id)
+        .maybeSingle()
+      if (locErr) {
+        console.error('findPosByBarcode current_stock lookup failed:', locErr)
+      } else {
+        p.available_quantity = Number((locRow as { available_quantity?: number } | null)?.available_quantity ?? 0)
+      }
+    }
+    return p
+  } catch (err) {
+    console.error('findPosByBarcode failed:', err)
+    throw err
+  }
 }
 
 // ─── Draft / hold / recall ───────────────────────────────────────────────────

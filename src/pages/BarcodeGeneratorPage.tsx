@@ -32,6 +32,7 @@ import {
   DEFAULT_BARCODE_SVG_FONT_SIZE,
   DEFAULT_BARCODE_SVG_HEIGHT,
   DEFAULT_BARCODE_SVG_MARGIN,
+  openBarcodeLabelsPdf,
   printBarcodeLabelsIframe,
   type BarcodePrintLabelItem,
 } from '../lib/barcodeLabelPrint'
@@ -85,7 +86,7 @@ export const BarcodeGeneratorPage: React.FC = () => {
   const [singleCopies, setSingleCopies] = useState<number>(1)
 
   // ── Label Layout & Elements Options ──────────────────────────────────────────
-  const [storeHeader, setStoreHeader] = useState('BABY BLOOM')
+  const [storeHeader, setStoreHeader] = useState('NEW BABY BLOOM')
   const [footerTagline, setFooterTagline] = useState('AUTHENTIC')
   const [currencySymbol, setCurrencySymbol] = useState<'Rs.' | 'LKR ' | '$' | ''>('Rs.')
   const [borderStyle, setBorderStyle] = useState<'dashed' | 'solid' | 'none'>('dashed')
@@ -623,6 +624,39 @@ export const BarcodeGeneratorPage: React.FC = () => {
       barcodeHeight,
       barcodeFontSize,
     })
+  }
+
+  const openLabelsAsCleanPdf = (labels: BarcodePrintLabelItem[]) => {
+    openBarcodeLabelsPdf(labels, {
+      template: currentTemplate,
+      storeHeader,
+      footerTagline,
+      currencySymbol,
+      borderStyle,
+      showCompany,
+      showBarcode,
+      showPrice,
+      showMfgExp,
+      showBatch,
+      showHumanReadable,
+      barcodeHeight,
+      barcodeFontSize,
+    })
+  }
+
+  const handleOpenSingleCleanPdf = () => {
+    const count = Math.max(1, Number(singleCopies) || 1)
+    openLabelsAsCleanPdf(
+      Array.from({ length: count }).map(() => ({
+        title: activeTitle,
+        barcode: activeBarcode,
+        sku: selectedProduct?.sku || activeBarcode,
+        price: activePrice,
+        mfg_date: mfgDate || undefined,
+        exp_date: expDate || undefined,
+        batch_number: batchNo || undefined,
+      }))
+    )
   }
 
   const handlePrintSingle = () => {
@@ -1294,7 +1328,7 @@ export const BarcodeGeneratorPage: React.FC = () => {
                       type="text"
                       value={storeHeader}
                       onChange={(e) => setStoreHeader(e.target.value)}
-                      placeholder="BABY BLOOM"
+                      placeholder="NEW BABY BLOOM"
                       className="w-full px-3 py-1.5 text-xs bg-teal-950/70 border border-teal-800/70 rounded-xl text-white focus:outline-none focus:border-teal-400"
                     />
                   </div>
@@ -1471,6 +1505,15 @@ export const BarcodeGeneratorPage: React.FC = () => {
                   >
                     <Printer className="w-4 h-4" />
                     Print {singleCopies} {singleCopies === 1 ? 'Label' : 'Labels'} Now
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleOpenSingleCleanPdf}
+                    className="w-full py-2.5 bg-emerald-950/60 hover:bg-emerald-900/70 border border-emerald-500/40 text-emerald-300 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition"
+                  >
+                    <Download className="w-4 h-4" />
+                    Open Clean PDF (Label Only — No Header/Footer)
                   </button>
 
                   <div className="grid grid-cols-3 gap-2">

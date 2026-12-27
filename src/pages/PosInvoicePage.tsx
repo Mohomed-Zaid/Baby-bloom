@@ -729,11 +729,40 @@ export function PosInvoicePage() {
     return () => clearTimeout(timer)
   }, [])
 
+  // ── Realtime Product & Stock Sync for POS Invoice Search ────────────────────
+  useEffect(() => {
+    let client: ReturnType<typeof requireSupabase>
+    try {
+      client = requireSupabase()
+    } catch (err) {
+      console.error('Realtime POS catalog init failed:', err)
+      return
+    }
+    const invalidateCatalog = () => {
+      void qc.invalidateQueries({ queryKey: ['pos-product-autocomplete'] })
+      void qc.invalidateQueries({ queryKey: ['pos-search-modal'] })
+    }
+    const channel = client
+      .channel('pos-invoice-catalog-live')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'products' }, invalidateCatalog)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'product_variants' }, invalidateCatalog)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'product_barcodes' }, invalidateCatalog)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'stock_movements' }, invalidateCatalog)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'stock_reservations' }, invalidateCatalog)
+      .subscribe()
+
+    return () => {
+      void client.removeChannel(channel)
+    }
+  }, [qc])
+
   // ── Product Selection & Barcode Flow ────────────────────────────────────────
   const liveProductsQuery = useQuery({
     queryKey: ['pos-product-autocomplete', entryName, currentEntryLocationId],
     queryFn: () => listPosProducts(entryName, currentEntryLocationId),
     enabled: entryName.trim().length >= 2 && showProductNameDropdown,
+    staleTime: 0,
+    refetchOnWindowFocus: true,
   })
 
   const handleProductSelect = (product: PosProduct, focusQty = false) => {
@@ -859,8 +888,9 @@ export function PosInvoicePage() {
           } else {
             notify(`Express shortcut item "${sc.description || sc.function_or_product_id}" not found in active catalog`, 'error')
           }
-        } catch {
-          notify('Unable to load express shortcut item', 'error')
+        } catch (err) {
+          console.error('POS shortcut product lookup failed:', err)
+          notify(getErrorMessage(err), 'error')
         }
         return
       }
@@ -1001,7 +1031,9 @@ export function PosInvoicePage() {
       setProductSearchTerm(code)
       setShowProductNameDropdown(true)
       nameInputRef.current?.focus()
-    } catch {
+    } catch (err) {
+      console.error('POS barcode lookup failed:', err)
+      notify(getErrorMessage(err), 'error')
       nameInputRef.current?.focus()
     }
   }
@@ -1981,6 +2013,10 @@ export function PosInvoicePage() {
                         >
                           {liveProductsQuery.isLoading ? (
                             <div className="px-3 py-2 text-xs text-teal-400">Searching products...</div>
+                          ) : liveProductsQuery.isError ? (
+                            <div className="px-3 py-2 text-xs text-rose-400">
+                              Failed to load live products: {getErrorMessage(liveProductsQuery.error)}
+                            </div>
                           ) : (liveProductsQuery.data || []).length === 0 ? (
                             <div className="px-3 py-2 text-xs text-teal-600">No matching products found</div>
                           ) : (
@@ -3156,13 +3192,23 @@ function ProductSearchResults({
   locationId: string
   onSelect: (p: PosProduct) => void
 }) {
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, isError, error } = useQuery({
     queryKey: ['pos-search-modal', searchTerm, locationId],
     queryFn: () => listPosProducts(searchTerm, locationId),
+    staleTime: 0,
+    refetchOnWindowFocus: true,
   })
 
   if (isLoading) {
     return <div className="py-8 text-center text-emerald-400">Searching products...</div>
+  }
+
+  if (isError) {
+    return (
+      <div className="py-8 text-center text-rose-400">
+        Failed to load live products: {getErrorMessage(error)}
+      </div>
+    )
   }
 
   if (!data || data.length === 0) {
