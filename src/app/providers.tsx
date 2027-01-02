@@ -13,6 +13,7 @@ import {
   isCashierEmail as checkCashierEmail,
   resolveUserRoleForAuth,
 } from '../services/adminService'
+import { PwaPrompt } from '../components/common/PwaPrompt'
 import type { AuthUser } from '../types/auth'
 
 interface AppProvidersProps {
@@ -34,6 +35,7 @@ export function AppProviders({ children }: AppProvidersProps) {
     <QueryClientProvider client={queryClient}>
       <AuthBootstrap />
       {children}
+      <PwaPrompt />
     </QueryClientProvider>
   )
 }

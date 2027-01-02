@@ -300,27 +300,27 @@ function BarcodePrintModalInner({
 
   return (
     <div
-      className="no-print fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
+      className="no-print fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-2 sm:p-4 backdrop-blur-sm"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-2xl rounded-2xl border border-[#164e48] bg-[#061e1c] text-[#e2f1ef] shadow-2xl overflow-hidden"
+        className="w-full max-w-2xl max-h-[94dvh] flex flex-col rounded-2xl border border-[#164e48] bg-[#061e1c] text-[#e2f1ef] shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-[#164e48] bg-[#041816] px-5 py-4">
-          <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-[#38d4c5]/30 bg-[#0c2f2c] text-[#38d4c5]">
+        <div className="flex items-center justify-between gap-2 border-b border-[#164e48] bg-[#041816] px-3.5 py-3 sm:px-5 sm:py-4 shrink-0">
+          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+            <div className="flex h-9 w-9 sm:h-10 sm:w-10 shrink-0 items-center justify-center rounded-xl border border-[#38d4c5]/30 bg-[#0c2f2c] text-[#38d4c5]">
               <Barcode className="h-5 w-5" />
             </div>
-            <div>
-              <h2 className="text-base font-bold text-white flex items-center gap-2">
+            <div className="min-w-0">
+              <h2 className="text-sm sm:text-base font-bold text-white flex flex-wrap items-center gap-1.5 sm:gap-2">
                 Print Barcode Label
                 <span className="rounded-md border border-[#38d4c5]/30 bg-[#0d332e] px-2 py-0.5 text-[10px] font-mono font-semibold text-[#38d4c5]">
                   Xprinter XP-246B
                 </span>
               </h2>
-              <p className="text-xs text-[#8fa89e] truncate max-w-md">
+              <p className="text-xs text-[#8fa89e] truncate max-w-[220px] sm:max-w-md">
                 {labelTitle} · On Hand: {row.quantity_on_hand}
               </p>
             </div>
@@ -336,7 +336,7 @@ function BarcodePrintModalInner({
         </div>
 
         {/* Body */}
-        <div className="max-h-[78vh] overflow-y-auto p-5 space-y-5">
+        <div className="flex-1 overflow-y-auto p-3.5 sm:p-5 space-y-4 sm:space-y-5">
           {/* Xprinter XP-246B Connection Card */}
           <div className="rounded-xl border border-[#164e48] bg-[#041816] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="flex items-start gap-3">
@@ -728,20 +728,20 @@ function BarcodePrintModalInner({
         </div>
 
         {/* Footer Actions */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#164e48] bg-[#041816] px-5 py-3.5">
+        <div className="flex flex-col-reverse sm:flex-row sm:flex-wrap sm:items-center sm:justify-between gap-2.5 sm:gap-3 border-t border-[#164e48] bg-[#041816] px-3.5 py-3 sm:px-5 sm:py-3.5 shrink-0 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
           <button
             type="button"
             onClick={onClose}
-            className="rounded-xl border border-[#164e48] bg-[#061e1c] px-4 py-2 text-xs font-semibold text-[#8fa89e] hover:text-white transition cursor-pointer"
+            className="w-full sm:w-auto rounded-xl border border-[#164e48] bg-[#061e1c] px-4 py-2.5 sm:py-2 text-xs font-semibold text-[#8fa89e] hover:text-white transition cursor-pointer"
           >
             Close
           </button>
 
-          <div className="flex flex-wrap items-center gap-2.5">
+          <div className="grid grid-cols-1 sm:flex sm:flex-wrap items-center gap-2 sm:gap-2.5">
             <button
               type="button"
               onClick={handleOpenCleanPdf}
-              className="flex items-center gap-2 rounded-xl border border-emerald-500/40 bg-emerald-950/50 px-4 py-2 text-xs font-bold text-emerald-300 hover:bg-emerald-900/50 transition cursor-pointer"
+              className="flex w-full sm:w-auto items-center justify-center gap-2 rounded-xl border border-emerald-500/40 bg-emerald-950/50 px-4 py-2.5 sm:py-2 text-xs font-bold text-emerald-300 hover:bg-emerald-900/50 transition cursor-pointer"
             >
               <FileDown className="h-4 w-4" />
               Clean PDF (Label Only)
@@ -750,7 +750,7 @@ function BarcodePrintModalInner({
             <button
               type="button"
               onClick={handleDriverPrint}
-              className="flex items-center gap-2 rounded-xl border border-[#38d4c5]/40 bg-[#0c2f2c] px-4 py-2 text-xs font-bold text-[#38d4c5] hover:bg-[#13423e] transition cursor-pointer"
+              className="flex w-full sm:w-auto items-center justify-center gap-2 rounded-xl border border-[#38d4c5]/40 bg-[#0c2f2c] px-4 py-2.5 sm:py-2 text-xs font-bold text-[#38d4c5] hover:bg-[#13423e] transition cursor-pointer"
             >
               <Printer className="h-4 w-4" />
               Driver / System Print
@@ -761,7 +761,7 @@ function BarcodePrintModalInner({
                 type="button"
                 disabled={isPrintingUsb}
                 onClick={() => void handleUsbPrint(false)}
-                className="flex items-center gap-2 rounded-xl bg-gradient-to-r from-[#10b981] to-[#059669] px-5 py-2 text-xs font-bold text-white shadow-lg shadow-emerald-950/50 hover:from-[#059669] hover:to-[#047857] transition cursor-pointer disabled:opacity-50"
+                className="flex w-full sm:w-auto items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-[#10b981] to-[#059669] px-5 py-2.5 sm:py-2 text-xs font-bold text-white shadow-lg shadow-emerald-950/50 hover:from-[#059669] hover:to-[#047857] transition cursor-pointer disabled:opacity-50"
               >
                 <Printer className="h-4 w-4" />
                 {isPrintingUsb
